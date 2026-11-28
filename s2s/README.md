@@ -1,20 +1,26 @@
 # s2s : service conversation
 
-Ce dossier porte le serveur speech-to-speech de Hugging Face qui sert le mode appel vocal d'Open WebUI. Il enchaîne VAD, transcription, LLM et synthèse vocale, les trois derniers appelant LiteLLM.
+Ce dossier porte le serveur speech-to-speech de Hugging Face qui sert le mode appel vocal d'Open WebUI. Il enchaîne VAD, transcription, LLM et synthèse vocale. La transcription appelle directement le serveur CrispASR du compose (`http://crispasr:8080/v1`), la synthèse appelle directement le serveur de voix (`http://phonon:8880/v1`), et seul le LLM passe par LiteLLM. Ni l'une ni l'autre ne passe par dictee : le glossaire et les réglages d'un compte dictee ne s'appliquent donc pas à un appel.
 
 - `Dockerfile` construit l'image. La référence de speech-to-speech (commit, branche ou tag de `huggingface/speech-to-speech`, installée depuis l'archive GitHub) est l'argument de build `S2S_REF`, sans valeur par défaut. Dokploy construit depuis `#main:s2s`.
-- `conversation.yaml` est la configuration du pipeline, montée dans `/config/conversation.yaml`. Ce dossier en est la source. Le taux d'échantillonnage de la synthèse (24000) est celui que renvoie MAI-Voice-2.1-Flash via OpenRouter (en-tête `audio/pcm;rate=24000;channels=1`).
+- `conversation.yaml` est la configuration du pipeline, montée dans `/config/conversation.yaml`. Ce dossier en est la source. Le taux d'échantillonnage de la synthèse (24000) est celui du PCM que rend le serveur de voix (phonon, type `audio/pcm`, 16 bits mono).
 - `gate/` est le relais devant le service : c'est un petit serveur Python (`gate/gate.py`, `aiohttp` en version exacte dans `gate/requirements.txt`) qui écoute sur le port 8080 du service `conversation-gate`. Dokploy construit son image depuis `#main:s2s/gate`.
-- Variables : `LITELLM_URL`, `CONVERSATION_LITELLM_KEY`, `CONVERSATION_GATE_KEY`.
-- `mounts-conversation.json` décrit le montage de fichier Dokploy de `conversation.yaml` dans le compose `dictee`. Après une modification de `conversation.yaml`, on écrit le montage avec `python3 ../dokployconfig/deploy/mounts.py --catalog s2s/mounts-conversation.json --apply` (variables `DOKPLOY_URL` et `DOKPLOY_API_KEY`), puis on redémarre le service. Le relais n'a aucun montage : sa seule configuration est la variable `CONVERSATION_GATE_KEY`.
+- Variables : `LITELLM_URL` et `CONVERSATION_LITELLM_KEY` pour le LLM, `CRISPASR_API_KEY` pour la transcription (la clé que dictee présente déjà au serveur CrispASR), `CONVERSATION_GATE_KEY` pour le relais. Le serveur de voix ne demande pas de clé : le champ `openai_tts_api_key` porte une valeur factice, parce que le client en lirait une dans `OPENAI_API_KEY` sans elle.
+- `mounts-conversation.json` décrit le montage de fichier Dokploy de `conversation.yaml` dans le compose `dictee`. Après une modification de `conversation.yaml`, on écrit le montage avec `python3 ../dokployconfig/deploy/mounts.py --catalog s2s/mounts-conversation.json --apply` (variables `DOKPLOY_URL` et `DOKPLOY_API_KEY`), puis on redémarre le service. Quand le compose tourne sur un serveur distant de Dokploy, cet outil ne trouve pas le conteneur, parce qu'il n'envoie pas le serveur : l'écriture passe alors par l'API de Dokploy (`mounts.update`), et un redémarrage du seul conteneur `conversation` suffit à prendre le nouveau fichier. Le relais n'a aucun montage : sa seule configuration est la variable `CONVERSATION_GATE_KEY`.
 
 Vérification : `S2S_REF=4d067e7977f05920daa13c089adc396b51a27384 make s2s-check` construit l'image, valide la configuration dedans, puis construit l'image du relais et y lance ses tests.
 
-La sonde `probe_litellm.py` mesure ce que LiteLLM renvoie pour la transcription et la synthèse, et ses tests sont dans `tests/test_probe.py`.
+La sonde `probe_litellm.py` mesure ce que LiteLLM renvoie pour les alias hébergés de transcription et de synthèse, que le service n'utilise plus mais que le test de compatibilité emploie encore pour fabriquer son audio d'entrée. Ses tests sont dans `tests/test_probe.py`.
 
-`openai_tts_voice_override` impose la voix `fr-FR-Marc:MAI-Voice-2.1-Flash` au serveur, quelle que soit la voix qu'Open WebUI envoie dans `session.update`. `openai_tts_voice` reste la voix par défaut.
+`openai_tts_voice_override` impose la voix `Lucien` au serveur, quelle que soit la voix qu'Open WebUI envoie dans `session.update`. `openai_tts_voice` reste la voix par défaut.
 
-`openai_stt_language: fr` envoie `language=fr` à chaque transcription. Au téléphone, la voix arrive faible, et MAI-Transcribe 2 a reconnu du français comme du danois quand il devinait la langue (appel du 25 novembre 2026).
+`openai_stt_language: fr` envoie `language=fr` à chaque transcription, pour que le moteur ne devine pas la langue sur une voix faible.
+
+`openai_stt_model` n'a pas d'effet : le serveur CrispASR ne charge que le modèle de son `.env` (`ASR_MODEL_URL`) et ignore le nom reçu. Le champ porte le nom du modèle chargé pour que le fichier dise ce qui tourne.
+
+`openai_stt_max_window_s: 6` borne à 6 secondes l'audio envoyé à chaque transcription. Sans ce réglage, le service renvoie tout l'audio du tour de parole à chaque transcription partielle, et sur un moteur sans carte graphique le délai monte avec la durée de la prise de parole (2,6 s pour un tour d'environ 15 s). Avec lui, le service coupe le tour au creux le plus calme de la dernière seconde et demie de chaque fenêtre, transcrit chaque fenêtre close une seule fois et ne retranscrit que la fin : sur un tour de 25 s, la transcription finale prend 0,5 s et aucune requête ne dépasse 1,4 s. Une coupe peut tomber dans un mot quand la parole ne marque pas de pause, et la ponctuation change aux coupes ; une fenêtre de 8 secondes coupe moins souvent, pour 0,15 s de plus.
+
+Mesuré sur le serveur visé à travers le relais, le délai entre la fin de l'audio et le premier son de la réponse est de 2,8 s à la médiane (2,2 à 3,2 s). Une transcription courte prend 0,3 s, le premier son de la voix arrive en 0,1 s, et le LLM met 0,7 à 3,1 s : c'est lui qui fait le délai d'un tour.
 
 ## Relais
 
