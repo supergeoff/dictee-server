@@ -3,11 +3,10 @@ from pathlib import Path
 
 import pytest
 
-from dictee.engines.nemo import SPEAKER_KEY
 from dictee.speakers import build_segments, label_speakers
 from dictee.types import Segment, Word
 
-FIXTURES = Path(__file__).parent / "fixtures" / "nemo"
+FIXTURES = Path(__file__).parent / "fixtures" / "crispasr"
 
 
 def words_of(*speakers):
@@ -65,15 +64,18 @@ def test_no_words_gives_an_empty_list():
     assert label_speakers([]) == []
 
 
-def test_recorded_session_words_get_their_labels_and_group_into_segments():
-    events = [json.loads(line) for line in (FIXTURES / "realtime_speakers_events.jsonl").read_text().splitlines()]
-    completed = next(event for event in events if event["type"].endswith(".completed"))
-    # La session numérote les personnes à partir de 1.
-    words = [Word(w["word"], float(w["start"]), float(w["end"]), str(w[SPEAKER_KEY])) for w in completed["words"]]
-    assert {word.speaker for word in words} == {"1", "2"}
+def test_recorded_transcription_words_get_their_labels_and_group_into_segments():
+    body = json.loads((FIXTURES / "diarized.json").read_text())
+    # Le serveur nomme la personne de chaque segment, que l'adaptateur reporte sur les mots du segment.
+    words = [
+        Word(word["word"], float(word["start"]), float(word["end"]), str(segment["speaker"]))
+        for segment in body["segments"]
+        for word in segment["words"]
+    ]
+    assert {word.speaker for word in words} == {"A", "B"}
     assert build_segments(label_speakers(words)) == [
-        Segment("seg_0", 0.4, 5.12, "A", "Bonjour, je teste la transcription d'une motron et de sort former ce matin."),
-        Segment("seg_1", 6.8, 10.0, "B", "Très bien, parlons maintenant de la synthèse vocale en français"),
+        Segment("seg_0", 0.0, 6.24, "A", body["segments"][0]["text"]),
+        Segment("seg_1", 6.32, 12.16, "B", body["segments"][1]["text"]),
     ]
 
 

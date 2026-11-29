@@ -250,7 +250,7 @@ async def _render_index(request: Request, user_id: int, *, new_key: str | None =
     try:
         voices = await list_voices(state)
     except ENGINE_ERRORS as error:
-        # La page reste utile sans la liste des voix : clés, glossaire et consignes ne dépendent pas de NeMo.
+        # La page reste utile sans la liste des voix : clés, glossaire et consignes ne dépendent pas du moteur.
         logger.warning("voices unavailable class=%s", type(error).__name__)
         voices = ()
     context = {
@@ -440,7 +440,7 @@ async def voice_preview(request: Request) -> Response:
     """Aperçu d'une voix : `PREVIEW_TEXT` en français, en mp3. Le texte est fixe et n'est pas journalisé.
 
     L'aperçu de chaque voix est synthétisé une fois, puis gardé (`PreviewCache`) : relire un aperçu ou en lire les
-    plages ne sollicite plus NeMo.
+    plages ne sollicite plus le moteur de voix.
     """
     if _session_user(request) is None:
         raise WebError(401, "Connectez-vous pour écouter les voix.", LOGIN_LINK)

@@ -59,7 +59,7 @@ class Trace(RequestTrace):
     model: str = "-"
     mode: str = "-"
     audio_s: float | None = None
-    nemo_ms: int | None = None
+    engine_ms: int | None = None
     llm_ms: int | None = None
     decision: str = "-"
     mismatch: int | None = None
@@ -70,14 +70,14 @@ class Trace(RequestTrace):
             return "-" if value is None else template.format(value)
 
         logger.info(
-            "user=%s route=%s model=%s mode=%s audio_s=%s nemo_ms=%s llm_ms=%s decision=%s mismatch=%s status=%d"
+            "user=%s route=%s model=%s mode=%s audio_s=%s engine_ms=%s llm_ms=%s decision=%s mismatch=%s status=%d"
             " task=%s",
             self.user,
             self.route,
             self.model,
             self.mode,
             show(self.audio_s, "{:.1f}"),
-            show(self.nemo_ms),
+            show(self.engine_ms),
             show(self.llm_ms),
             self.decision,
             show(self.mismatch),
@@ -105,7 +105,7 @@ def spawn(coro: Coroutine[Any, Any, Any]) -> asyncio.Task:
 
     Starlette annule une réponse en continu avec une portée d'annulation d'anyio, qui renouvelle l'annulation à
     chaque attente : le nettoyage d'un générateur annulé de cette façon est interrompu à sa première attente, et la
-    session de NeMo resterait ouverte. Une tâche annulée par `Task.cancel` n'est annulée qu'une fois : son nettoyage
+    session du moteur resterait ouverte. Une tâche annulée par `Task.cancel` n'est annulée qu'une fois : son nettoyage
     va jusqu'au bout, dans sa propre tâche. Le code qui attend le résultat n'a plus qu'à appeler `cancel_once`.
     """
     task = asyncio.create_task(coro)
@@ -118,7 +118,7 @@ def cancel_once(task: asyncio.Task) -> None:
     """Annule `task` si elle tourne et si personne ne l'a déjà annulée.
 
     Un second `Task.cancel` pendant le nettoyage d'une tâche déjà annulée l'interrompt à sa prochaine attente : la
-    session de NeMo resterait ouverte. Plusieurs chemins d'une réponse peuvent vouloir arrêter la même tâche (le
+    session du moteur resterait ouverte. Plusieurs chemins d'une réponse peuvent vouloir arrêter la même tâche (le
     générateur qui finit, le filet de la réponse) ; tous passent par ici.
     """
     if not task.done() and not task.cancelling():
@@ -130,7 +130,7 @@ async def abandon_stream(task: asyncio.Task, trace: RequestTrace) -> None:
 
     Si le client raccroche entre la création de la réponse et le premier octet, le générateur du flux ne démarre
     jamais et ses `finally` ne courent pas : `task`, déjà lancée (la reconnaissance ou l'encodage), serait seule à
-    continuer et garderait sa place ou ses appels à NeMo. Le filet l'annule, et écrit la ligne de la requête avec le
+    continuer et garderait sa place ou ses appels au moteur. Le filet l'annule, et écrit la ligne de la requête avec le
     statut 499 si personne ne l'a encore écrite.
     """
     cancel_once(task)

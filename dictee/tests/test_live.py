@@ -76,7 +76,7 @@ def test_an_unknown_key_gets_an_error_and_the_socket_closes(live_client):
         assert ws.receive()["code"] == 1008
 
 
-def test_the_session_in_force_reaches_nemo(live_client, fake_nemo, db):
+def test_the_session_in_force_reaches_the_engine(live_client, fake_engine, db):
     headers, owner = personal_headers(db, "alice@example.test")
     db.save_settings(owner, glossary="Nemotron")
     with open_live(live_client, headers) as ws:
@@ -91,12 +91,12 @@ def test_the_session_in_force_reaches_nemo(live_client, fake_nemo, db):
         ws.send_json({"type": "input_audio_buffer.append", "audio": pcm_b64(0.5, 16000)})
         ws.send_json({"type": "input_audio_buffer.commit"})
         until(ws, COMPLETED)
-    options = fake_nemo.live_sessions[0].options
-    assert (options["sample_rate"], options["language"]) == (16000, "en-US")
+    options = fake_engine.live_sessions[0].options
+    assert (options["sample_rate"], options["language"]) == (16000, "en")
     assert options["phrases"] == ["Nemotron", "x", "Kubernetes"] and "prompt" not in options
 
 
-def test_prompt_term_already_known_is_not_repeated(live_client, fake_nemo, db):
+def test_prompt_term_already_known_is_not_repeated(live_client, fake_engine, db):
     headers, owner = personal_headers(db, "alice@example.test")
     db.save_settings(owner, glossary="Nemotron")
     with open_live(live_client, headers) as ws:
@@ -106,10 +106,10 @@ def test_prompt_term_already_known_is_not_repeated(live_client, fake_nemo, db):
         ws.send_json({"type": "input_audio_buffer.append", "audio": pcm_b64(0.5, 24000)})
         ws.send_json({"type": "input_audio_buffer.commit"})
         until(ws, COMPLETED)
-    assert fake_nemo.live_sessions[0].options["phrases"] == ["Nemotron", "Magpie"]
+    assert fake_engine.live_sessions[0].options["phrases"] == ["Nemotron", "Magpie"]
 
 
-def test_invalid_prompt_is_refused(live_client, service_headers, fake_nemo):
+def test_invalid_prompt_is_refused(live_client, service_headers, fake_engine):
     param = "session.audio.input.transcription.prompt"
     with open_live(live_client, service_headers) as ws:
         until(ws, "session.created")
@@ -122,11 +122,11 @@ def test_invalid_prompt_is_refused(live_client, service_headers, fake_nemo):
         ws.send_json({"type": "input_audio_buffer.append", "audio": pcm_b64(0.5, 24000)})
         ws.send_json({"type": "input_audio_buffer.commit"})
         until(ws, COMPLETED)
-    options = fake_nemo.live_sessions[0].options
-    assert (options["language"], options["phrases"]) == ("en-US", ["Magpie"])
+    options = fake_engine.live_sessions[0].options
+    assert (options["language"], options["phrases"]) == ("en", ["Magpie"])
 
 
-def test_a_live_session_detects_the_language_by_default(live_client, service_headers, fake_nemo):
+def test_a_live_session_detects_the_language_by_default(live_client, service_headers, fake_engine):
     with open_live(live_client, service_headers) as ws:
         until(ws, "session.created")
         update(ws)
@@ -135,14 +135,14 @@ def test_a_live_session_detects_the_language_by_default(live_client, service_hea
         ws.send_json({"type": "input_audio_buffer.commit"})
         until(ws, COMPLETED)
     assert session["transcription"]["language"] is None
-    assert fake_nemo.live_sessions[0].options["language"] == "auto"
+    assert fake_engine.live_sessions[0].options["language"] == "auto"
 
 
 @pytest.mark.parametrize(
     "transcription",
     [{"languages": ["auto"]}, {"language": "auto"}, {"language": None}, {"language": "und"}],
 )
-def test_a_live_session_asked_for_auto_detects_the_language(live_client, service_headers, fake_nemo, transcription):
+def test_a_live_session_asked_for_auto_detects_the_language(live_client, service_headers, fake_engine, transcription):
     with open_live(live_client, service_headers) as ws:
         until(ws, "session.created")
         update(ws, transcription=transcription)
@@ -151,10 +151,10 @@ def test_a_live_session_asked_for_auto_detects_the_language(live_client, service
         ws.send_json({"type": "input_audio_buffer.commit"})
         until(ws, COMPLETED)
     assert session["transcription"]["language"] is None
-    assert fake_nemo.live_sessions[0].options["language"] == "auto"
+    assert fake_engine.live_sessions[0].options["language"] == "auto"
 
 
-def test_appended_audio_reaches_nemo_decoded(live_client, service_headers, fake_nemo):
+def test_appended_audio_reaches_the_engine_decoded(live_client, service_headers, fake_engine):
     pcm = bytes(range(256)) * 8
     with open_live(live_client, service_headers) as ws:
         until(ws, "session.created")
@@ -162,7 +162,7 @@ def test_appended_audio_reaches_nemo_decoded(live_client, service_headers, fake_
         ws.send_json({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm[1000:]).decode()})
         ws.send_json({"type": "input_audio_buffer.commit"})
         until(ws, COMPLETED)
-    assert bytes(fake_nemo.live_sessions[0].audio) == pcm
+    assert bytes(fake_engine.live_sessions[0].audio) == pcm
 
 
 def test_a_commit_gives_committed_with_its_item_then_completed(live_client, service_headers):
@@ -182,9 +182,9 @@ def test_a_commit_gives_committed_with_its_item_then_completed(live_client, serv
     assert completed["usage"] == {"type": "duration", "seconds": 1.4}
 
 
-def test_the_final_texts_of_a_turn_reach_the_client_as_one_completed_text(live_client, service_headers, fake_nemo):
-    # NeMo peut rendre plusieurs textes finals pour un même commit, dont un vide : aucun ne se perd.
-    fake_nemo.live_turns = [
+def test_the_final_texts_of_a_turn_reach_the_client_as_one_completed_text(live_client, service_headers, fake_engine):
+    # Le moteur peut rendre plusieurs textes finals pour un même commit, dont un vide : aucun ne se perd.
+    fake_engine.live_turns = [
         [Partial("Bonjour"), Final("Bonjour à tous.", ()), Final("", ()), Final("On commence.", ())],
         [Partial("Salut"), Final("Salut.", ())],
     ]
@@ -231,18 +231,18 @@ def test_each_turn_gets_its_own_item_and_links_to_the_previous_one(live_client, 
     assert (events[-1]["item_id"], events[-1]["transcript"]) == ("item_2", "Salut.")
 
 
-def test_clear_is_passed_on_and_acknowledged(live_client, service_headers, fake_nemo):
+def test_clear_is_passed_on_and_acknowledged(live_client, service_headers, fake_engine):
     with open_live(live_client, service_headers) as ws:
         until(ws, "session.created")
         ws.send_json({"type": "input_audio_buffer.append", "audio": pcm_b64(0.5, 24000)})
         ws.send_json({"type": "input_audio_buffer.clear"})
         until(ws, "input_audio_buffer.cleared")
-    assert fake_nemo.live_sessions[0].clears == 1
+    assert fake_engine.live_sessions[0].clears == 1
 
 
 @pytest.mark.parametrize("server_vad", [True, False])
-def test_semantic_vad_is_always_refused(live_client, service_headers, fake_nemo, server_vad):
-    fake_nemo.server_vad = server_vad
+def test_semantic_vad_is_always_refused(live_client, service_headers, fake_engine, server_vad):
+    fake_engine.server_vad = server_vad
     with open_live(live_client, service_headers) as ws:
         until(ws, "session.created")
         update(ws, turn_detection={"type": "semantic_vad"})
@@ -255,8 +255,8 @@ def test_semantic_vad_is_always_refused(live_client, service_headers, fake_nemo,
 
 
 @pytest.mark.parametrize("server_vad", [True, False])
-def test_server_vad_follows_what_nemo_can_do(live_client, service_headers, fake_nemo, server_vad):
-    fake_nemo.server_vad = server_vad
+def test_server_vad_follows_what_the_engine_can_do(live_client, service_headers, fake_engine, server_vad):
+    fake_engine.server_vad = server_vad
     with open_live(live_client, service_headers) as ws:
         until(ws, "session.created")
         update(ws, turn_detection={"type": "server_vad", "silence_duration_ms": 700})
@@ -264,33 +264,35 @@ def test_server_vad_follows_what_nemo_can_do(live_client, service_headers, fake_
         if server_vad:
             turn_detection = answer["session"]["audio"]["input"]["turn_detection"]
             assert turn_detection == {"type": "server_vad", "silence_duration_ms": 700}
-            # Aucun commit : NeMo ferme seul la prise de parole après le silence.
+            # Aucun commit : le moteur ferme seul la prise de parole après le silence.
             ws.send_json({"type": "input_audio_buffer.append", "audio": pcm_b64(0.5, 24000)})
             events = until(ws, COMPLETED)
     if server_vad:
         assert [event["type"] for event in events][-2:] == ["input_audio_buffer.committed", COMPLETED]
         assert (events[-2]["item_id"], events[-1]["item_id"]) == ("item_1", "item_1")
-        session = fake_nemo.live_sessions[0]
+        session = fake_engine.live_sessions[0]
         assert (session.options["endpointing_ms"], session.commits) == (700, 0)
     else:
         assert (answer["type"], answer["error"]["code"]) == ("error", "unsupported_turn_detection")
         assert answer["error"]["param"] == "session.audio.input.turn_detection"
 
 
-def test_server_vad_without_a_silence_takes_the_default_one(live_client, service_headers, fake_nemo):
-    fake_nemo.server_vad = True
+def test_server_vad_without_a_silence_takes_the_default_one(live_client, service_headers, fake_engine):
+    fake_engine.server_vad = True
     with open_live(live_client, service_headers) as ws:
         until(ws, "session.created")
         update(ws, turn_detection={"type": "server_vad"})
         until(ws, "session.updated")
         ws.send_json({"type": "input_audio_buffer.append", "audio": pcm_b64(0.5, 24000)})
         until(ws, COMPLETED)
-    assert fake_nemo.live_sessions[0].options["endpointing_ms"] == live.DEFAULT_SILENCE_MS == 500
+    assert fake_engine.live_sessions[0].options["endpointing_ms"] == live.DEFAULT_SILENCE_MS == 500
 
 
 @pytest.mark.parametrize("many_commits", [True, False])
-def test_nemo_sessions_follow_the_turns_as_nemo_requires(live_client, service_headers, fake_nemo, many_commits):
-    fake_nemo.many_commits = many_commits
+def test_engine_sessions_follow_the_turns_as_the_engine_requires(
+    live_client, service_headers, fake_engine, many_commits
+):
+    fake_engine.many_commits = many_commits
     transcripts = []
     with open_live(live_client, service_headers) as ws:
         until(ws, "session.created")
@@ -299,9 +301,9 @@ def test_nemo_sessions_follow_the_turns_as_nemo_requires(live_client, service_he
             ws.send_json({"type": "input_audio_buffer.commit"})
             transcripts.append(until(ws, COMPLETED)[-1]["transcript"])
             if not many_commits:
-                # Une session NeMo n'accepte alors qu'un commit : elle se ferme après son `Committed`.
-                wait_for(lambda: fake_nemo.live_sessions[-1].closed)
-        sessions = list(fake_nemo.live_sessions)
+                # Une session du moteur n'accepte alors qu'un commit : elle se ferme après son `Committed`.
+                wait_for(lambda: fake_engine.live_sessions[-1].closed)
+        sessions = list(fake_engine.live_sessions)
         if many_commits:
             assert not sessions[0].closed and sessions[0].commits == 2
     assert transcripts == ["Bonjour à tous.", "Salut."]
@@ -309,8 +311,8 @@ def test_nemo_sessions_follow_the_turns_as_nemo_requires(live_client, service_he
     wait_for(lambda: all(session.closed for session in sessions))
 
 
-def test_a_nemo_error_becomes_an_error_event_and_closes(live_client, service_headers, fake_nemo):
-    fake_nemo.live_error = EngineOverloaded("queue full")
+def test_an_engine_error_becomes_an_error_event_and_closes(live_client, service_headers, fake_engine):
+    fake_engine.live_error = EngineOverloaded("queue full")
     with open_live(live_client, service_headers) as ws:
         until(ws, "session.created")
         ws.send_json({"type": "input_audio_buffer.append", "audio": pcm_b64(0.5, 24000)})
@@ -319,15 +321,15 @@ def test_a_nemo_error_becomes_an_error_event_and_closes(live_client, service_hea
         assert ws.receive()["code"] == 1011
 
 
-def test_a_client_leaving_mid_turn_closes_the_nemo_session_and_writes_its_line(
-    live_client, service_headers, fake_nemo, caplog
+def test_a_client_leaving_mid_turn_closes_the_engine_session_and_writes_its_line(
+    live_client, service_headers, fake_engine, caplog
 ):
     caplog.set_level(logging.INFO)
     with open_live(live_client, service_headers) as ws:
         until(ws, "session.created")
         ws.send_json({"type": "input_audio_buffer.append", "audio": pcm_b64(0.5, 24000)})
-        wait_for(lambda: fake_nemo.live_sessions)
-    wait_for(lambda: fake_nemo.live_sessions[0].closed)
+        wait_for(lambda: fake_engine.live_sessions)
+    wait_for(lambda: fake_engine.live_sessions[0].closed)
     wait_for(lambda: lines(caplog))
     assert "route=realtime user=default audio_s=0.5 turns=0 status=closed" in caplog.text
 
@@ -351,7 +353,7 @@ def test_audio_over_the_limit_ends_the_session(live_client, service_headers, mon
 
 
 def test_an_odd_number_of_bytes_is_refused_and_leaves_the_session_as_it_was(
-    live_client, service_headers, fake_nemo, monkeypatch
+    live_client, service_headers, fake_engine, monkeypatch
 ):
     # Avec 0,6 s comptée en trop, la seconde moitié dépasserait la limite d'une seconde et fermerait la session.
     monkeypatch.setattr(live, "MAX_AUDIO_S", 1.0)
@@ -360,15 +362,15 @@ def test_an_odd_number_of_bytes_is_refused_and_leaves_the_session_as_it_was(
         until(ws, "session.created")
         ws.send_json({"type": "input_audio_buffer.append", "event_id": "evt_client_1", "audio": odd})
         error = until(ws, "error")[-1]["error"]
-        assert fake_nemo.live_sessions == []
+        assert fake_engine.live_sessions == []
         ws.send_json({"type": "input_audio_buffer.append", "audio": pcm_b64(0.6, 24000)})
         ws.send_json({"type": "input_audio_buffer.commit"})
         assert until(ws, COMPLETED)[-1]["item_id"] == "item_1"
     assert (error["code"], error["param"], error["event_id"]) == ("invalid_value", "audio", "evt_client_1")
-    assert bytes(fake_nemo.live_sessions[0].audio) == bytes(2 * 14_400)
+    assert bytes(fake_engine.live_sessions[0].audio) == bytes(2 * 14_400)
 
 
-def test_the_session_line_never_carries_any_text(live_client, fake_nemo, db, caplog):
+def test_the_session_line_never_carries_any_text(live_client, fake_engine, db, caplog):
     caplog.set_level(logging.DEBUG)
     headers, owner = personal_headers(db, "alice@example.test")
     db.save_settings(owner, glossary="Nemotron")
@@ -390,12 +392,12 @@ def test_the_session_line_never_carries_any_text(live_client, fake_nemo, db, cap
     [({"IDLE_TIMEOUT_S": 0.05}, "idle"), ({"MAX_AUDIO_S": 0.1}, "limit"), ({}, "overloaded")],
 )
 def test_the_session_line_says_how_the_session_ended(
-    live_client, service_headers, fake_nemo, monkeypatch, caplog, limits, status
+    live_client, service_headers, fake_engine, monkeypatch, caplog, limits, status
 ):
     caplog.set_level(logging.INFO)
     for name, value in limits.items():
         monkeypatch.setattr(live, name, value)
-    fake_nemo.live_error = EngineOverloaded("queue full")
+    fake_engine.live_error = EngineOverloaded("queue full")
     with open_live(live_client, service_headers) as ws:
         until(ws, "session.created")
         if status != "idle":
@@ -413,10 +415,10 @@ def test_the_session_line_says_how_the_session_ended(
     ],
 )
 def test_a_failure_reaches_neither_the_client_nor_the_log_with_its_message(
-    live_client, service_headers, fake_nemo, caplog, error, status
+    live_client, service_headers, fake_engine, caplog, error, status
 ):
     caplog.set_level(logging.DEBUG)
-    fake_nemo.live_error = error
+    fake_engine.live_error = error
     with open_live(live_client, service_headers) as ws:
         until(ws, "session.created")
         ws.send_json({"type": "input_audio_buffer.append", "audio": pcm_b64(0.5, 24000)})
@@ -480,7 +482,7 @@ def test_a_commit_without_audio_is_refused_and_the_session_goes_on(live_client, 
 # Le SDK d'OpenAI ouvre sa connexion par `websockets.sync` hors d'un bloc `with`, ce que `websockets` 17 déprécie :
 # l'avertissement vient du SDK, pas de dictee.
 @pytest.mark.filterwarnings("ignore:connect\\(\\) must be used as a context manager:DeprecationWarning")
-def test_the_openai_sdk_runs_a_transcription_session(live_server, settings, fake_nemo):
+def test_the_openai_sdk_runs_a_transcription_session(live_server, settings, fake_engine):
     client = OpenAI(api_key=settings.openwebui_service_key, base_url=f"{live_server}/v1", max_retries=0)
     with client.realtime.connect(extra_query={"intent": "transcription"}) as connection:
         connection.send(
@@ -500,10 +502,10 @@ def test_the_openai_sdk_runs_a_transcription_session(live_server, settings, fake
     assert events[-1].transcript == "Bonjour à tous."
 
 
-def test_final_texts_are_corrected_with_the_account_and_prompt_glossaries(live_client, fake_nemo, db):
+def test_final_texts_are_corrected_with_the_account_and_prompt_glossaries(live_client, fake_engine, db):
     headers, owner = personal_headers(db, "alice@example.test")
     db.save_settings(owner, glossary="Tarvel (souvent entendu : tarvél)")
-    fake_nemo.live_turns = [[Final("le projet tarvél et nemo tron", ())]]
+    fake_engine.live_turns = [[Final("le projet tarvél et nemo tron", ())]]
     with open_live(live_client, headers) as ws:
         until(ws, "session.created")
         update(ws, transcription={"prompt": "Nemotron (souvent entendu : nemo tron)"})
@@ -515,9 +517,9 @@ def test_final_texts_are_corrected_with_the_account_and_prompt_glossaries(live_c
 
 
 @pytest.fixture
-def crispasr_live(settings, fake_nemo, fake_llm, monkeypatch, tmp_path):
+def crispasr_live(settings, fake_engine, fake_llm, monkeypatch, tmp_path):
     """`crispasr_live(max_sessions)` rend le client d'une app dont la dictée en direct passe par `CrispasrLive`, joué
-    par le faux binaire de `fixtures/fake_crispasr_stream.py` ; les autres rôles restent sur le faux NeMo."""
+    par le faux binaire de `fixtures/fake_crispasr_stream.py` ; les autres rôles restent sur le faux moteur."""
     scenario = {"utterances": [{"partials": ["Bonjour", "Bonjour à", "Bonjour à tous"], "final": "Bonjour à tous."}]}
     monkeypatch.setenv("FAKE_CRISPASR_SCENARIO", json.dumps(scenario))
     clients = []
@@ -534,7 +536,9 @@ def crispasr_live(settings, fake_nemo, fake_llm, monkeypatch, tmp_path):
             max_sessions=max_sessions,
             threads=1,
         )
-        app = create_app(settings, engines=Engines(stt=fake_nemo, live=live_engine, tts=fake_nemo), http=fake_llm.http)
+        app = create_app(
+            settings, engines=Engines(stt=fake_engine, live=live_engine, tts=fake_engine), http=fake_llm.http
+        )
         clients.append(TestClient(app, base_url="https://testserver"))
         return clients[-1].__enter__()
 

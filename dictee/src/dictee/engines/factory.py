@@ -7,7 +7,6 @@ import httpx
 from dictee.engines import Engines
 from dictee.engines.crispasr import CrispasrTranscriber
 from dictee.engines.crispasr_stream import CrispasrLive
-from dictee.engines.nemo import NemoClient
 from dictee.engines.openai_tts import OpenAISpeech
 from dictee.settings import ENGINE_NAMES, Settings
 
@@ -24,14 +23,10 @@ def _check(engines: Engines) -> Engines:
 def build_engines(settings: Settings, http: httpx.AsyncClient) -> Engines:
     """Construit les adaptateurs que les réglages nomment ; `ValueError` si un nom est inconnu ou le choix incohérent.
 
-    Un adaptateur n'est construit que si un rôle le choisit. Le moteur « nemo » est un seul client, partagé par les
-    rôles qui le choisissent. Le moteur « crispasr » ne joue que le rôle de transcription de fichier (`STT_ENGINE`),
-    le moteur « crispasr-stream » que celui de dictée en direct (`LIVE_ENGINE`), et le moteur « openai » que celui de
-    synthèse (`TTS_ENGINE`).
+    Un adaptateur n'est construit que si un rôle le choisit. Le moteur « crispasr » ne joue que le rôle de
+    transcription de fichier (`STT_ENGINE`), le moteur « crispasr-stream » que celui de dictée en direct
+    (`LIVE_ENGINE`), et le moteur « openai » que celui de synthèse (`TTS_ENGINE`).
     """
-
-    def nemo() -> NemoClient:
-        return NemoClient(settings.nemo_url, settings.nemo_api_key, http)
 
     def crispasr() -> CrispasrTranscriber:
         return CrispasrTranscriber(
@@ -57,9 +52,9 @@ def build_engines(settings: Settings, http: httpx.AsyncClient) -> Engines:
         )
 
     factories = {
-        "STT_ENGINE": {"nemo": nemo, "crispasr": crispasr},
-        "LIVE_ENGINE": {"nemo": nemo, "crispasr-stream": crispasr_stream},
-        "TTS_ENGINE": {"nemo": nemo, "openai": openai_speech},
+        "STT_ENGINE": {"crispasr": crispasr},
+        "LIVE_ENGINE": {"crispasr-stream": crispasr_stream},
+        "TTS_ENGINE": {"openai": openai_speech},
     }
     built: dict[str, object] = {}
     chosen = []

@@ -400,13 +400,13 @@ def test_a_post_with_a_session_whose_account_number_now_belongs_to_another_sub_i
 
 
 def test_the_preview_with_a_session_whose_account_number_now_belongs_to_another_sub_is_a_401_page(
-    logged_in, db, db_path, fake_nemo
+    logged_in, db, db_path, fake_engine
 ):
     reset_database_and_sign_up(db, db_path, logged_in)
-    r = logged_in.client.get("/voice/preview", params={"voice": "Leo"})
+    r = logged_in.client.get("/voice/preview", params={"voice": "Lucien"})
     assert r.status_code == 401 and r.headers["content-type"].startswith("text/html")
     assert logged_in.client.cookies.get("session") is None
-    assert fake_nemo.speak_calls == []
+    assert fake_engine.speak_calls == []
 
 
 def test_a_session_that_names_no_sub_is_refused(settings, logged_in):
@@ -421,12 +421,12 @@ def test_a_session_that_names_no_sub_is_refused(settings, logged_in):
     assert logged_in.client.cookies.get("session") is None
 
 
-def test_the_preview_with_a_session_whose_account_is_gone_is_a_401_page(logged_in, fake_nemo, db_path):
+def test_the_preview_with_a_session_whose_account_is_gone_is_a_401_page(logged_in, fake_engine, db_path):
     delete_account(db_path, logged_in.user_id)
-    r = logged_in.client.get("/voice/preview", params={"voice": "Leo"})
+    r = logged_in.client.get("/voice/preview", params={"voice": "Lucien"})
     assert r.status_code == 401 and r.headers["content-type"].startswith("text/html")
     assert logged_in.client.cookies.get("session") is None
-    assert fake_nemo.speak_calls == []
+    assert fake_engine.speak_calls == []
 
 
 # --- La page ---
@@ -441,7 +441,7 @@ def test_page_shows_the_four_blocks_and_the_default_instructions(logged_in):
 
 
 def test_page_shows_the_saved_settings_and_the_chosen_voice(logged_in):
-    assert re.search(r'value="Leo" checked', logged_in.client.get("/").text)  # la voix par défaut avant tout choix
+    assert re.search(r'value="Lucien" checked', logged_in.client.get("/").text)  # la voix par défaut avant tout choix
     logged_in.post(
         "/settings",
         {
@@ -453,7 +453,7 @@ def test_page_shows_the_saved_settings_and_the_chosen_voice(logged_in):
     page = html.unescape(logged_in.client.get("/").text)
     assert "Nemotron (souvent entendu : némo tronc)" in page and "Corrige la ponctuation." in page
     assert DEFAULT_INSTRUCTIONS not in page
-    assert re.search(r'value="Sofia" checked', page) and not re.search(r'value="Leo" checked', page)
+    assert re.search(r'value="Sofia" checked', page) and not re.search(r'value="Lucien" checked', page)
     assert '/voice/preview?voice=Sofia"' in page
 
 
@@ -464,9 +464,9 @@ def test_page_tells_when_a_change_was_saved(logged_in):
     assert "Modifications enregistrées" not in logged_in.client.get("/").text
 
 
-def test_page_still_renders_when_nemo_is_down(logged_in, fake_nemo):
+def test_page_still_renders_when_the_engine_is_down(logged_in, fake_engine):
     logged_in.client.app.state.voices = None
-    fake_nemo.error = EngineUnavailable("down")
+    fake_engine.error = EngineUnavailable("down")
     r = logged_in.client.get("/")
     assert r.status_code == 200
     assert "indisponible" in r.text and "<audio" not in r.text
@@ -728,14 +728,14 @@ def test_code_is_marked_with_the_stack_ui_class(logged_in):
     assert len(codes) >= 4 and all('class="code"' in attributes for attributes in codes)
 
 
-def test_notices_use_their_variants(logged_in, fake_nemo):
+def test_notices_use_their_variants(logged_in, fake_engine):
     saved = logged_in.client.get("/?saved=1").text
     assert re.search(r'class="notice notice-success" role="status"[^>]*>\s*(?:<[^>]+>\s*)*Modifications enregistrées', saved)
     created = logged_in.post("/keys", {"label": "Android"}).text
     assert re.search(r'class="notice notice-warning" role="alert"', created)
     assert "notice-success" not in re.sub(r"<style>.*?</style>", "", created, flags=re.S)
     logged_in.client.app.state.voices = None
-    fake_nemo.error = EngineUnavailable("down")
+    fake_engine.error = EngineUnavailable("down")
     down = logged_in.client.get("/").text
     assert re.search(r'class="notice notice-warning"[^>]*>\s*(?:<[^>]+>\s*)*La liste des voix', down)
 
@@ -761,12 +761,12 @@ def test_empty_keys_say_so_in_muted_text(logged_in):
     assert re.search(r'class="muted"[^>]*>\s*Aucune clé pour le moment', logged_in.client.get("/").text)
 
 
-def test_no_class_from_before_stack_ui_is_left(logged_in, fake_nemo):
+def test_no_class_from_before_stack_ui_is_left(logged_in, fake_engine):
     key_page = logged_in.post("/keys", {"label": "Android"}).text
     key_id = re.search(r"/keys/(\d+)/revoke", key_page).group(1)
     revoked = logged_in.post(f"/keys/{key_id}/revoke").text
     logged_in.client.app.state.voices = None
-    fake_nemo.error = EngineUnavailable("down")
+    fake_engine.error = EngineUnavailable("down")
     pages = [
         logged_in.client.get("/").text,
         revoked,
@@ -868,10 +868,10 @@ def test_revoking_an_unknown_key_is_a_404_page(logged_in, key_id):
 
 
 def test_settings_are_saved_and_default_instructions_stay_empty(logged_in, db):
-    data = {"glossary": "Nemotron", "instructions": f"  {DEFAULT_INSTRUCTIONS}  \r\n", "voice": "Leo"}
+    data = {"glossary": "Nemotron", "instructions": f"  {DEFAULT_INSTRUCTIONS}  \r\n", "voice": "Lucien"}
     r = logged_in.post("/settings", data, follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"] == "/?saved=1"
-    assert db.get_settings(logged_in.user_id) == StoredSettings("Nemotron", "", "Leo")
+    assert db.get_settings(logged_in.user_id) == StoredSettings("Nemotron", "", "Lucien")
 
 
 def test_settings_normalize_line_endings_and_edges(logged_in, db):
@@ -883,8 +883,8 @@ def test_settings_normalize_line_endings_and_edges(logged_in, db):
 
 
 def test_settings_accept_any_subset_of_the_fields(logged_in, db):
-    logged_in.post("/settings", {"glossary": "Nemotron", "instructions": "Sois bref.", "voice": "Leo"})
-    logged_in.post("/settings", {"voice": "aria"})  # sans distinction de casse, rangée sous le nom de NeMo
+    logged_in.post("/settings", {"glossary": "Nemotron", "instructions": "Sois bref.", "voice": "Lucien"})
+    logged_in.post("/settings", {"voice": "aria"})  # sans distinction de casse, rangée sous le nom du moteur
     assert db.get_settings(logged_in.user_id) == StoredSettings("Nemotron", "Sois bref.", "Aria")
     logged_in.post("/settings", {"glossary": ""})
     assert db.get_settings(logged_in.user_id) == StoredSettings("", "Sois bref.", "Aria")
@@ -970,63 +970,63 @@ def test_unknown_voice_is_refused(logged_in, db):
     assert db.get_settings(logged_in.user_id).voice == ""
 
 
-def test_settings_when_nemo_is_down_save_nothing_that_needs_it(logged_in, db, fake_nemo):
+def test_settings_when_the_engine_is_down_save_nothing_that_needs_it(logged_in, db, fake_engine):
     logged_in.client.app.state.voices = None
-    fake_nemo.error = EngineUnavailable("down")
-    r = logged_in.post("/settings", {"glossary": "Nemotron", "voice": "Leo"})
+    fake_engine.error = EngineUnavailable("down")
+    r = logged_in.post("/settings", {"glossary": "Nemotron", "voice": "Lucien"})
     assert r.status_code == 502 and "voix" in r.text
     assert db.get_settings(logged_in.user_id) == StoredSettings("", "", "")
-    # Sans voix dans le formulaire, NeMo n'est pas consulté.
+    # Sans voix dans le formulaire, le moteur n'est pas consulté.
     assert logged_in.post("/settings", {"glossary": "Nemotron"}, follow_redirects=False).status_code == 303
     assert db.get_settings(logged_in.user_id).glossary == "Nemotron"
 
 
 def test_reset_instructions(logged_in, db):
-    logged_in.post("/settings", {"glossary": "Nemotron", "instructions": "Sois bref.", "voice": "Leo"})
+    logged_in.post("/settings", {"glossary": "Nemotron", "instructions": "Sois bref.", "voice": "Lucien"})
     r = logged_in.post("/settings/reset-instructions", follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"] == "/?saved=1"
-    assert db.get_settings(logged_in.user_id) == StoredSettings("Nemotron", "", "Leo")
+    assert db.get_settings(logged_in.user_id) == StoredSettings("Nemotron", "", "Lucien")
     assert DEFAULT_INSTRUCTIONS in html.unescape(logged_in.client.get("/").text)
 
 
 # --- Aperçu d'une voix ---
 
 
-def test_voice_preview_returns_mp3(logged_in, fake_nemo, caplog):
-    fake_nemo.pcm = bytes(2 * TTS_SAMPLE_RATE)
+def test_voice_preview_returns_mp3(logged_in, fake_engine, caplog):
+    fake_engine.pcm = bytes(2 * TTS_SAMPLE_RATE)
     with caplog.at_level(logging.INFO, logger="dictee"):
-        r = logged_in.client.get("/voice/preview", params={"voice": "Leo"})
+        r = logged_in.client.get("/voice/preview", params={"voice": "Lucien"})
     assert r.status_code == 200 and r.headers["content-type"] == "audio/mpeg"
     assert r.content.startswith(MP3_MAGIC)
-    assert fake_nemo.speak_calls[-1] == {"text": PREVIEW_TEXT, "voice": "Leo", "language": "fr-FR"}
+    assert fake_engine.speak_calls[-1] == {"text": PREVIEW_TEXT, "voice": "Lucien", "language": "fr"}
     assert PREVIEW_TEXT not in caplog.text
 
 
-def test_voice_preview_accepts_any_casing_and_speaks_with_the_nemo_name(logged_in, fake_nemo):
-    fake_nemo.pcm = bytes(2 * TTS_SAMPLE_RATE)
+def test_voice_preview_accepts_any_casing_and_speaks_with_the_engine_name(logged_in, fake_engine):
+    fake_engine.pcm = bytes(2 * TTS_SAMPLE_RATE)
     assert logged_in.client.get("/voice/preview", params={"voice": "aRIA"}).status_code == 200
-    assert fake_nemo.speak_calls[-1]["voice"] == "Aria"
+    assert fake_engine.speak_calls[-1]["voice"] == "Aria"
 
 
-def test_voice_preview_is_synthesized_once_per_voice(logged_in, fake_nemo):
-    fake_nemo.pcm = bytes(2 * TTS_SAMPLE_RATE)
-    first = logged_in.client.get("/voice/preview", params={"voice": "Leo"})
-    second = logged_in.client.get("/voice/preview", params={"voice": "leo"})
+def test_voice_preview_is_synthesized_once_per_voice(logged_in, fake_engine):
+    fake_engine.pcm = bytes(2 * TTS_SAMPLE_RATE)
+    first = logged_in.client.get("/voice/preview", params={"voice": "Lucien"})
+    second = logged_in.client.get("/voice/preview", params={"voice": "lucien"})
     assert first.content and first.content == second.content
-    assert len(fake_nemo.speak_calls) == 1
+    assert len(fake_engine.speak_calls) == 1
     logged_in.client.get("/voice/preview", params={"voice": "Aria"})
-    assert [call["voice"] for call in fake_nemo.speak_calls] == ["Leo", "Aria"]
+    assert [call["voice"] for call in fake_engine.speak_calls] == ["Lucien", "Aria"]
 
 
-def test_voice_preview_does_not_keep_a_failure(logged_in, fake_nemo):
-    fake_nemo.pcm = bytes(2 * TTS_SAMPLE_RATE)
-    fake_nemo.error = EngineUnavailable("down")
-    assert logged_in.client.get("/voice/preview", params={"voice": "Leo"}).status_code == 502
-    fake_nemo.error = None
-    assert logged_in.client.get("/voice/preview", params={"voice": "Leo"}).status_code == 200
-    fake_nemo.error = EngineUnavailable("down")  # l'aperçu réussi est gardé : NeMo n'est plus sollicité
-    assert logged_in.client.get("/voice/preview", params={"voice": "Leo"}).status_code == 200
-    assert len(fake_nemo.speak_calls) == 2
+def test_voice_preview_does_not_keep_a_failure(logged_in, fake_engine):
+    fake_engine.pcm = bytes(2 * TTS_SAMPLE_RATE)
+    fake_engine.error = EngineUnavailable("down")
+    assert logged_in.client.get("/voice/preview", params={"voice": "Lucien"}).status_code == 502
+    fake_engine.error = None
+    assert logged_in.client.get("/voice/preview", params={"voice": "Lucien"}).status_code == 200
+    fake_engine.error = EngineUnavailable("down")  # l'aperçu réussi est gardé : le moteur n'est plus sollicité
+    assert logged_in.client.get("/voice/preview", params={"voice": "Lucien"}).status_code == 200
+    assert len(fake_engine.speak_calls) == 2
 
 
 @pytest.mark.anyio
@@ -1039,19 +1039,19 @@ async def test_preview_cache_synthesizes_once_when_requests_overlap():
         await anyio.sleep(0.01)
         return b"mp3 of " + voice.encode()
 
-    answers = await asyncio.gather(cache.get("Leo", synthesize), cache.get("Leo", synthesize))
-    assert answers == [b"mp3 of Leo", b"mp3 of Leo"]
-    assert calls == ["Leo"]
+    answers = await asyncio.gather(cache.get("Lucien", synthesize), cache.get("Lucien", synthesize))
+    assert answers == [b"mp3 of Lucien", b"mp3 of Lucien"]
+    assert calls == ["Lucien"]
 
 
 @pytest.fixture
-def preview_mp3(logged_in, fake_nemo):
-    """L'aperçu de Leo en entier, et de quoi le redemander avec un en-tête `Range`."""
-    fake_nemo.pcm = bytes(2 * TTS_SAMPLE_RATE)
+def preview_mp3(logged_in, fake_engine):
+    """L'aperçu de Lucien en entier, et de quoi le redemander avec un en-tête `Range`."""
+    fake_engine.pcm = bytes(2 * TTS_SAMPLE_RATE)
 
     def get(range_header=None):
         headers = {} if range_header is None else {"Range": range_header}
-        return logged_in.client.get("/voice/preview", params={"voice": "Leo"}, headers=headers)
+        return logged_in.client.get("/voice/preview", params={"voice": "Lucien"}, headers=headers)
 
     whole = get()
     assert whole.status_code == 200 and len(whole.content) > 1000
@@ -1118,22 +1118,22 @@ def test_a_range_header_made_of_spaces_is_read_in_linear_time(header):
 
 
 def test_voice_preview_requires_a_session(client):
-    r = client.get("/voice/preview", params={"voice": "Leo"})
+    r = client.get("/voice/preview", params={"voice": "Lucien"})
     assert r.status_code == 401 and r.headers["content-type"].startswith("text/html")
 
 
 @pytest.mark.parametrize("params", [{"voice": "alloy"}, {"voice": ""}, {}])
-def test_voice_preview_refuses_an_unknown_voice_without_calling_nemo(logged_in, fake_nemo, params):
+def test_voice_preview_refuses_an_unknown_voice_without_calling_the_engine(logged_in, fake_engine, params):
     assert logged_in.client.get("/voice/preview", params=params).status_code == 400
-    assert fake_nemo.speak_calls == []
+    assert fake_engine.speak_calls == []
 
 
 @pytest.mark.parametrize(("error", "status"), [(EngineOverloaded("busy"), 429), (EngineUnavailable("down"), 502)])
-def test_voice_preview_reports_a_nemo_failure(logged_in, fake_nemo, error, status):
-    fake_nemo.error = error
-    assert logged_in.client.get("/voice/preview", params={"voice": "Leo"}).status_code == status
+def test_voice_preview_reports_an_engine_failure(logged_in, fake_engine, error, status):
+    fake_engine.error = error
+    assert logged_in.client.get("/voice/preview", params={"voice": "Lucien"}).status_code == status
     logged_in.client.app.state.voices = None  # la lecture des voix échoue de même
-    assert logged_in.client.get("/voice/preview", params={"voice": "Leo"}).status_code == status
+    assert logged_in.client.get("/voice/preview", params={"voice": "Lucien"}).status_code == status
 
 
 # --- Garde ---

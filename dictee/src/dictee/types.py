@@ -1,4 +1,4 @@
-"""Types partagés entre le client NeMo, la reformulation et les routes."""
+"""Types partagés entre les moteurs audio, la reformulation et les routes."""
 
 from dataclasses import dataclass
 
@@ -21,19 +21,19 @@ class Final:
 
 @dataclass(frozen=True)
 class Partial:
-    """Morceau de texte que NeMo produit en cours de session, avant la phrase finale de son item."""
+    """Morceau de texte que le moteur produit en cours de session, avant la phrase finale de son item."""
 
     text: str
 
 
 @dataclass(frozen=True)
 class Committed:
-    """NeMo a fini la prise de parole validée par un commit : tous ses textes sont partis avant lui."""
+    """Le moteur a fini la prise de parole validée par un commit : tous ses textes sont partis avant lui."""
 
 
 @dataclass(frozen=True)
 class Cleared:
-    """NeMo a vidé, à la demande du client, l'audio de la prise de parole en cours."""
+    """Le moteur a vidé, à la demande du client, l'audio de la prise de parole en cours."""
 
 
 @dataclass(frozen=True)

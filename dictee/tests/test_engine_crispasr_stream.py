@@ -80,7 +80,7 @@ def engine(command: str = FAKE, max_sessions: int = 2, stream_args=(), model=Non
 
 
 def session(adapter: CrispasrLive, language: str = "fr-FR"):
-    return adapter.live(sample_rate=RATE, language=language, phrases=["Nemotron"], boost=1.0)
+    return adapter.live(sample_rate=RATE, language=language, phrases=["Nemotron"])
 
 
 async def until_committed(live_session) -> list:
@@ -114,7 +114,7 @@ async def test_command_line_follows_the_settings(scenario, tmp_path):
 async def test_stream_args_come_last_and_auto_stays_auto(scenario, tmp_path):
     scenario([])
     async with engine(stream_args=["--stream-length", "8000"]).live(
-        sample_rate=RATE, language="auto", phrases=[], boost=1.0
+        sample_rate=RATE, language="auto", phrases=[]
     ) as live_session:
         await live_session.commit()
         await asyncio.wait_for(until_committed(live_session), 5)

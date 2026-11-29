@@ -43,15 +43,14 @@ from dictee.upload import bounded_request
 
 logger = logging.getLogger("dictee")
 
-# Au-delà, une phrase est recoupée : NeMo met environ deux fois la durée du son à le synthétiser, et son délai de
-# réponse (120 s) doit suffire pour une phrase.
+# Au-delà, une phrase est recoupée : le délai de réponse du moteur de voix (120 s) doit suffire pour une phrase.
 MAX_SENTENCE_CHARS = 300
 # Limite de l'API d'OpenAI : la synthèse d'un texte plus long dure plusieurs minutes.
 MAX_INPUT_CHARS = 4096
 # Le corps d'une requête est un petit objet JSON ; sa lecture est bornée, car elle se fait en mémoire.
 MAX_BODY_BYTES = 1024 * 1024
 # La langue de la synthèse est toujours le français, quelle que soit la requête.
-LANGUAGE = "fr-FR"
+LANGUAGE = "fr"
 DEFAULT_FORMAT = "mp3"
 
 # Fin d'une phrase : un signe final ou plusieurs (`?!`, `...`), puis les guillemets et parenthèses fermants qui le
@@ -88,7 +87,7 @@ def _fit(text: str, max_chars: int, cuts: tuple[re.Pattern[str], ...]) -> list[s
 
 
 def _has_speech(piece: str) -> bool:
-    """Vrai si `piece` contient une lettre ou un chiffre : sinon NeMo n'a rien à dire."""
+    """Vrai si `piece` contient une lettre ou un chiffre : sinon le moteur de voix n'a rien à dire."""
     return any(char.isalnum() for char in piece)
 
 
@@ -174,9 +173,9 @@ class _Trace(RequestTrace):
     """Ce que la ligne de journal d'une requête dit d'elle ; un champ resté inconnu s'écrit `-`.
 
     `model` est le modèle que la requête nomme, rendu sûr par `loggable`. `first_ms` est le délai entre l'arrivée de la
-    requête et le premier PCM rendu par NeMo : il compte la lecture des voix (la première fois), le profil et la
-    synthèse de la première phrase. `nemo_ms` est le temps cumulé des appels à NeMo (lecture des voix et synthèse de
-    chaque phrase), même ceux qui échouent ou qu'on abandonne. Le statut et l'écriture unique de la ligne viennent de
+    requête et le premier PCM rendu par le moteur : il compte la lecture des voix (la première fois), le profil et la
+    synthèse de la première phrase. `engine_ms` est le temps cumulé des appels au moteur (lecture des voix et synthèse
+    de chaque phrase), même ceux qui échouent ou qu'on abandonne. Le statut et l'écriture unique de la ligne viennent de
     `RequestTrace`.
     """
 
@@ -187,21 +186,21 @@ class _Trace(RequestTrace):
     voice: str = "-"
     format: str = "-"
     first_ms: int | None = None
-    nemo_ms: int | None = None
+    engine_ms: int | None = None
     started: float = field(default_factory=time.monotonic)
 
     @contextlib.contextmanager
-    def nemo_call(self) -> Iterator[None]:
-        """Compte dans `nemo_ms` le temps d'un appel à NeMo, qu'il réussisse, échoue ou soit annulé."""
+    def engine_call(self) -> Iterator[None]:
+        """Compte dans `engine_ms` le temps d'un appel au moteur, qu'il réussisse, échoue ou soit annulé."""
         called = time.monotonic()
         try:
             yield
         finally:
-            self.nemo_ms = (self.nemo_ms or 0) + elapsed_ms(called)
+            self.engine_ms = (self.engine_ms or 0) + elapsed_ms(called)
 
     async def speak(self, tts: Synthesizer, sentence: str, voice: str) -> bytes:
-        """Fait synthétiser `sentence` par NeMo ; le premier PCM reçu fixe `first_ms`."""
-        with self.nemo_call():
+        """Fait synthétiser `sentence` par le moteur ; le premier PCM reçu fixe `first_ms`."""
+        with self.engine_call():
             pcm = await tts.speak(sentence, voice=voice, language=LANGUAGE)
         if self.first_ms is None:
             self.first_ms = elapsed_ms(self.started)
@@ -209,7 +208,7 @@ class _Trace(RequestTrace):
 
     def _write(self) -> None:
         logger.info(
-            "user=%s route=speech model=%s chars=%s sentences=%s voice=%s format=%s first_ms=%s nemo_ms=%s status=%d",
+            "user=%s route=speech model=%s chars=%s sentences=%s voice=%s format=%s first_ms=%s engine_ms=%s status=%d",
             self.user,
             self.model,
             "-" if self.chars is None else self.chars,
@@ -217,7 +216,7 @@ class _Trace(RequestTrace):
             self.voice,
             self.format,
             "-" if self.first_ms is None else self.first_ms,
-            "-" if self.nemo_ms is None else self.nemo_ms,
+            "-" if self.engine_ms is None else self.engine_ms,
             self.status,
         )
 
@@ -298,7 +297,7 @@ def _parse_params(body: dict[str, Any], trace: _Trace) -> _Params:
 
 
 async def list_voices(state: State) -> tuple[str, ...]:
-    """Les voix de NeMo, lues une fois puis gardées dans `state.voices` ; un échec de la lecture n'est pas gardé.
+    """Les voix du moteur, lues une fois puis gardées dans `state.voices` ; un échec de la lecture n'est pas gardé.
 
     La page de configuration s'en sert aussi, pour la liste des voix et pour valider celle qu'on choisit.
     """
@@ -309,7 +308,7 @@ async def list_voices(state: State) -> tuple[str, ...]:
 
 async def _open(state: State, params: _Params, profile_voice: str, sentence: str, trace: _Trace) -> tuple[str, bytes]:
     """Choisit la voix et fait synthétiser la première phrase ; rend la voix et le PCM de cette phrase."""
-    with trace.nemo_call():
+    with trace.engine_call():
         available = await list_voices(state)
     voice = resolve_voice(params.voice, profile_voice, available, state.settings.default_voice)
     trace.voice = loggable(voice)
@@ -373,7 +372,7 @@ class _Synthesis:
     async def _stream(self, chunks: asyncio.Queue[bytes | _End], encoding: asyncio.Task) -> AsyncIterator[bytes]:
         """Les blocs encodés, au fur et à mesure ; la ligne de journal s'écrit à la fin du flux.
 
-        Le statut 200 est parti avec la réponse : une panne de NeMo, de ffmpeg ou imprévue ne peut plus que couper le
+        Le statut 200 est parti avec la réponse : une panne du moteur, de ffmpeg ou imprévue ne peut plus que couper le
         flux. Elle laisse au journal un avertissement qui ne donne que la classe de l'exception, car son message
         pourrait citer le texte.
         """
@@ -401,8 +400,8 @@ async def _handle(request: Request, trace: _Trace) -> Response:
     sentences = split_sentences(params.text)
     trace.sentences = len(sentences)
     profile = load_profile(state.db, state.settings, caller)
-    # La première phrase est synthétisée avant d'ouvrir la réponse : une panne de NeMo à ce moment est rendue comme
-    # celle d'une réponse ordinaire (429 ou 502), le statut partant après, quand on sait déjà si NeMo répond.
+    # La première phrase est synthétisée avant d'ouvrir la réponse : une panne du moteur à ce moment est rendue comme
+    # celle d'une réponse ordinaire (429 ou 502), le statut partant après, quand on sait déjà si le moteur répond.
     try:
         opened = await run_unless_disconnected(request, _open(state, params, profile.voice, sentences[0], trace))
     except ENGINE_ERRORS as error:

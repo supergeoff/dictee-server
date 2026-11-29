@@ -4,14 +4,14 @@ La route lit l'envoi, dont elle calcule l'empreinte pendant la réception. Sans 
 tâche enregistrée : un envoi identique rejoint la tâche existante, sinon l'audio est décodé dans le dossier d'une
 tâche neuve, que le runner traite par morceaux ou en réunion. La requête attend la fin de la tâche et répond dans le
 format demandé, ou, avec `background=true`, rend tout de suite l'objet de la tâche. Avec `stream=true`, rien n'est
-enregistré : l'audio est décodé dans un fichier temporaire et NeMo le transcrit en direct (avec les personnes que sa
-session marque ou la reformulation selon le modèle demandé), en événements SSE.
+enregistré : l'audio est décodé dans un fichier temporaire et le moteur le transcrit en direct (avec les personnes
+qu'il marque ou la reformulation selon le modèle demandé), en événements SSE.
 
 Rien n'est journalisé ici qui vienne du contenu : ni le texte transcrit, ni les consignes, ni l'audio. La ligne de
 chaque requête dit qui, quoi, combien de temps, comment elle s'est terminée et quelle tâche elle a servie.
 
 Les pièces que d'autres routes réutilisent sont dans `upload` (lecture de l'envoi), `lifecycle` (ligne de journal,
-tâches détachées, client qui raccroche), `errors` (erreurs de NeMo) et `formats` (événements SSE).
+tâches détachées, client qui raccroche), `errors` (erreurs du moteur) et `formats` (événements SSE).
 """
 
 import asyncio
@@ -45,7 +45,7 @@ from dictee.lifecycle import (
     run_unless_disconnected,
     spawn,
 )
-from dictee.modes import Mode, resolve_mode, to_iso_language, to_nemo_language
+from dictee.modes import Mode, resolve_mode, to_engine_language, to_iso_language
 from dictee.processing import task_audio, task_dir
 from dictee.profile import Profile, glossary_terms, glossary_too_large, load_profile, with_extra_glossary
 from dictee.runner import LongTicket
@@ -56,9 +56,9 @@ from dictee.types import Partial, Transcript, Word
 from dictee.upload import Upload, read_upload
 
 # Plafond de durée d'un envoi, tous modes confondus : 2 heures, la durée de l'enregistreur. Le WAV décodé vit sur le
-# disque, 230 Mio à ce plafond (32 000 octets par seconde), et n'en passe en mémoire qu'une part à la fois : une trame
-# d'une seconde avec le moteur `nemo` ; avec `crispasr`, un morceau de 15 s au plus, ou les blocs que httpx lit dans le
-# fichier pendant l'envoi d'une réunion.
+# disque, 230 Mio à ce plafond (32 000 octets par seconde), et n'en passe en mémoire qu'une part à la fois : avec le
+# moteur `crispasr`, un morceau de 15 s au plus, ou les blocs que httpx lit dans le fichier pendant l'envoi d'une
+# réunion.
 MAX_AUDIO_SECONDS = 7200.0
 GRANULARITIES = frozenset({"word", "segment"})
 
@@ -72,7 +72,7 @@ class _Params:
     """
 
     model: str
-    nemo_language: str
+    engine_language: str
     language: str
     response_format: str
     mode: Mode
@@ -103,13 +103,13 @@ def _parse_params(fields: dict[str, list[str]], trace: Trace) -> _Params:
     Un champ absent prend sa valeur par défaut : la fonction vaut aussi pour les champs reçus avant le fichier.
     `stream` et `background` ne vont pas ensemble : un flux n'a pas de tâche à laisser en arrière-plan. `prompt`
     complète le glossaire du compte, une entrée par ligne comme sur la page, et ne dépasse pas les bornes du glossaire :
-    NeMo n'en reçoit que les termes, en `phrases`. `chunking_strategy`, `temperature`, `known_speaker_names[]`,
+    le moteur n'en reçoit que les termes, en `phrases`. `chunking_strategy`, `temperature`, `known_speaker_names[]`,
     `known_speaker_references[]` et `include[]` sont acceptés et ignorés.
     """
     model = _first(fields, "model")
     trace.model = loggable(model)
     language = _first(fields, "language")
-    nemo_language = to_nemo_language(language)
+    engine_language = to_engine_language(language)
     response_format = _first(fields, "response_format") or "json"
     mode = resolve_mode(model or "", response_format)
     trace.mode = mode.value
@@ -126,7 +126,7 @@ def _parse_params(fields: dict[str, list[str]], trace: Trace) -> _Params:
         raise ApiError(400, message, param="prompt", code="invalid_value")
     return _Params(
         model=model or "",
-        nemo_language=nemo_language,
+        engine_language=engine_language,
         language=to_iso_language(language),
         response_format=response_format,
         mode=mode,
@@ -167,7 +167,7 @@ async def _decode(src: Path, dst: Path, long_seconds: float, on_long: Callable[[
 
 @dataclass
 class _Recognition:
-    """Ce que NeMo a rendu : les textes des phrases finales et leurs mots."""
+    """Ce que le moteur a rendu : les textes des phrases finales et leurs mots."""
 
     texts: list[str]
     words: list[Word]
@@ -181,10 +181,10 @@ _END = _End()
 
 
 class _DeltaFeed:
-    """Découpe en deltas le texte que NeMo rend : un par `Partial`, puis le reste de la phrase finale de l'item.
+    """Découpe en deltas le texte que le moteur rend : un par `Partial`, puis le reste de la phrase finale de l'item.
 
     Le texte de `done` joint les phrases finales par une espace : le premier delta de chaque item, sauf du premier
-    item non vide, la porte, quelles que soient les espaces que NeMo met en tête de ses morceaux. La phrase finale
+    item non vide, la porte, quelles que soient les espaces que le moteur met en tête de ses morceaux. La phrase finale
     arrive sous deux formes, celle du moteur et celle que le glossaire corrige. Quand des deltas sont déjà partis pour
     l'item, ils portent le texte du moteur : la fin de la phrase se calcule sur la forme du moteur, et seul le texte de
     `done` porte la correction. Quand rien n'est encore parti (un moteur sans texte partiel), le delta de la phrase
@@ -240,14 +240,14 @@ class _Job:
     ticket: LongTicket | None = None
 
     async def recognize(self, on_text: Callable[[str], None] | None = None) -> _Recognition:
-        """Les passes de NeMo sur l'audio, à leur tour parmi les tâches longues.
+        """Les passes du moteur sur l'audio, à leur tour parmi les tâches longues.
 
-        `on_text` reçoit le texte au fur et à mesure (voir `_DeltaFeed`) : chaque morceau que NeMo produit en cours de
-        route, puis le reste de la phrase finale de son item. Sans `on_text`, NeMo ne rend que les phrases finales. En
-        mode réunion, la session de NeMo marque les personnes (`speakers`). La session de NeMo se ferme, et la place se
-        libère, quelle que soit la sortie, annulation comprise. Un audio long a déjà sa place, réservée pendant son
-        décodage : il attend son tour derrière la tâche longue qui tourne, sans pouvoir être refusé ici. Un audio court
-        n'attend pas.
+        `on_text` reçoit le texte au fur et à mesure (voir `_DeltaFeed`) : chaque morceau que le moteur produit en
+        cours de route, puis le reste de la phrase finale de son item. Sans `on_text`, le moteur ne rend que les
+        phrases finales. En mode réunion, le moteur marque les personnes (`speakers`). La transcription se ferme, et
+        la place se libère, quelle que soit la sortie, annulation comprise. Un audio long a déjà sa place, réservée
+        pendant son décodage : il attend son tour derrière la tâche longue qui tourne, sans pouvoir être refusé ici.
+        Un audio court n'attend pas.
         """
         state, params = self.state, self.params
         texts: list[str] = []
@@ -259,9 +259,8 @@ class _Job:
                 async with contextlib.aclosing(
                     state.engines.stt.transcribe(
                         self.wav,
-                        language=params.nemo_language,
+                        language=params.engine_language,
                         phrases=glossary_terms(self.profile.glossary),
-                        boost=state.settings.glossary_boost,
                         speakers=params.mode is Mode.DIARIZE,
                         partials=feed is not None,
                     )
@@ -279,7 +278,7 @@ class _Job:
                         if feed is not None:
                             feed.final(event.text.strip(), text)
             finally:
-                self.trace.nemo_ms = elapsed_ms(started)
+                self.trace.engine_ms = elapsed_ms(started)
                 if feed is not None:
                     self.trace.mismatch = feed.mismatches
         return _Recognition(texts, words)
@@ -302,15 +301,15 @@ class _Job:
         return Transcript(text, words, self.duration, params.language, segments)
 
     async def open_stream(self, request: Request) -> Response:
-        """Ouvre la réponse en continu, une fois que NeMo a rendu son premier delta ou fini.
+        """Ouvre la réponse en continu, une fois que le moteur a rendu son premier delta ou fini.
 
-        Le premier delta est le premier morceau de texte que NeMo produit en cours de route (un `Partial`), bien avant
-        sa première phrase finale ; avec la reformulation, qui ne relaie rien, la réponse s'ouvre à la fin de la
-        reconnaissance. La reconnaissance démarre ici, sous la garde du client qui raccroche. Un échec qui survient
-        avant le premier delta est rendu comme celui d'une réponse ordinaire (429 ou 502 pour NeMo) : le statut part
-        après, quand on sait déjà si NeMo répond. Un échec plus tard n'a plus de statut à changer et part en événement
-        `error` (voir `events`). La place d'un audio long, réservée pendant le décodage, et le dossier du WAV se
-        rendent à la fin de la reconnaissance.
+        Le premier delta est le premier morceau de texte que le moteur produit en cours de route (un `Partial`, ou sa
+        première phrase finale quand il n'en rend pas) ; avec la reformulation, qui ne relaie rien, la réponse s'ouvre
+        à la fin de la reconnaissance. La reconnaissance démarre ici, sous la garde du client qui raccroche. Un échec
+        qui survient avant le premier delta est rendu comme celui d'une réponse ordinaire (429 ou 502 pour le moteur) :
+        le statut part après, quand on sait déjà si le moteur répond. Un échec plus tard n'a plus de statut à changer
+        et part en événement `error` (voir `events`). La place d'un audio long, réservée pendant le décodage, et le
+        dossier du WAV se rendent à la fin de la reconnaissance.
         """
         deltas: asyncio.Queue[str | _End] = asyncio.Queue()
         # Avec la reformulation, le texte part en un seul delta, quand le LLM l'a rendu.
@@ -421,7 +420,7 @@ async def _task_for(
     """La tâche de cet envoi : une tâche identique qu'il rejoint sans rien décoder, ou une tâche neuve, déjà lancée.
 
     Deux envois sont identiques quand ils ont le même propriétaire, les mêmes octets et les mêmes réglages : langue,
-    mode, glossaire et force, plus les consignes pour `dictee-clean` seulement, pour qu'une dictée brute ne dépende
+    mode et glossaire, plus les consignes pour `dictee-clean` seulement, pour qu'une dictée brute ne dépende
     pas des consignes de reformulation. Le format de réponse ne compte pas. Une tâche neuve a son dossier, où l'envoi
     est décodé ; un audio long y réserve sa place dans la file des tâches longues dès qu'il passe le seuil, et un refus
     arrête le décodage à ce moment. Un audio qui dure 0 s est refusé comme un audio illisible : il n'a rien à
@@ -430,7 +429,7 @@ async def _task_for(
     """
     settings = state.settings
     instructions = profile.instructions if params.mode is Mode.CLEAN else None
-    task_params = TaskParams(params.nemo_language, params.mode, profile.glossary, settings.glossary_boost, instructions)
+    task_params = TaskParams(params.engine_language, params.mode, profile.glossary, instructions)
     found = state.store.find_identical(owner, upload.sha256, task_params.digest(), int(time.time()))
     if found is not None:
         return found
@@ -499,7 +498,7 @@ async def _handle(request: Request, trace: Trace) -> Response:
         if not handed_over:
             scratch.cleanup()
 
-    # Les temps de NeMo et du LLM d'une tâche sont sur la ligne de la tâche, que le runner écrit à sa fin.
+    # Les temps du moteur et du LLM d'une tâche sont sur la ligne de la tâche, que le runner écrit à sa fin.
     trace.task = task.id
     trace.audio_s = task.duration
     if params.background:
