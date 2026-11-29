@@ -340,13 +340,12 @@ class CrispasrLive:
         sample_rate: int,
         language: str,
         phrases: Sequence[str],
-        boost: float,
         endpointing_ms: int | None = None,
     ) -> AsyncIterator[CrispasrLiveSession]:
         """Lance ffmpeg et CrispASR pour une session, et les tue à la sortie du bloc `async with`, quelle qu'elle soit.
 
-        `language` est le code de `dictee.modes.to_nemo_language` (`fr-FR` ou `auto`), passé à CrispASR en code ISO.
-        CrispASR n'a pas de glossaire en direct : `phrases` et `boost` sont ignorés, comme `endpointing_ms`, que la
+        `language` est le code de `dictee.modes.to_engine_language` (`fr` ou `auto`), passé tel quel à CrispASR.
+        CrispASR n'a pas de glossaire en direct : `phrases` est ignoré, comme `endpointing_ms`, que la
         route ne donne pas quand `server_vad` est faux. Lève `EngineOverloaded` au-delà de `max_sessions` sessions
         ouvertes, et `EngineUnavailable` quand un des deux modèles manque ou que ffmpeg ou CrispASR ne se lancent pas.
         CrispASR continue sans détection de voix quand son modèle manque, et ne ferme alors jamais une prise de

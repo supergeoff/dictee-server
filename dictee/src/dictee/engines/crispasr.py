@@ -23,8 +23,8 @@ from dictee.types import Final, Partial, Word
 # Délais en secondes. Le client HTTP partagé de l'app n'a pas de délai de lecture : chaque appel fixe le sien.
 OPEN_TIMEOUT = 10.0  # ouverture d'une connexion HTTP
 # Lecture de la réponse d'un morceau. CrispASR met en file les requêtes simultanées au lieu de les refuser : l'attente
-# dans la file compte dans ce délai, qui reprend celui de NeMo (600 s) pour la même raison. Une requête abandonnée
-# avant sa réponse serait renvoyée alors que le serveur la traite encore.
+# dans la file compte dans ce délai, large (600 s) pour cette raison. Une requête abandonnée avant sa réponse serait
+# renvoyée alors que le serveur la traite encore.
 CHUNK_TIMEOUT = 600.0
 # Lecture de la réponse d'un fichier entier avec locuteurs, en secondes de délai par seconde d'audio : le serveur ne
 # renvoie rien avant la fin de la transcription. Le serveur visé transcrit en un quart du temps de l'audio (67 s de
@@ -147,7 +147,6 @@ class CrispasrTranscriber:
         *,
         language: str,
         phrases: Sequence[str],
-        boost: float,
         speakers: bool = False,
         partials: bool = False,
         on_progress: Callable[[float], None] | None = None,
@@ -166,9 +165,7 @@ class CrispasrTranscriber:
         if speakers:
             yield await self._transcribe_whole(wav, language, on_progress)
         else:
-            async with contextlib.aclosing(
-                self._transcribe_chunks(wav, language, phrases, boost, on_progress)
-            ) as finals:
+            async with contextlib.aclosing(self._transcribe_chunks(wav, language, phrases, on_progress)) as finals:
                 async for final in finals:
                     yield final
 
@@ -200,7 +197,6 @@ class CrispasrTranscriber:
         wav: Path,
         language: str,
         phrases: Sequence[str],
-        boost: float,
         on_progress: Callable[[float], None] | None,
     ) -> AsyncIterator[Final]:
         """Les morceaux du fichier, coupés aux silences, un `Final` par morceau fini."""
@@ -209,9 +205,7 @@ class CrispasrTranscriber:
         if duration > STREAM_CHUNK_S:
             cuts = plan_cuts(duration, await detect_silences(wav, duration), STREAM_CHUNK_S)
         for start, end in chunk_bounds(duration, cuts):
-            final = await self.transcribe_chunk(
-                read_wav_slice(wav, start, end), language=language, phrases=phrases, boost=boost
-            )
+            final = await self.transcribe_chunk(read_wav_slice(wav, start, end), language=language, phrases=phrases)
             shifted = tuple(replace(word, start=word.start + start, end=word.end + start) for word in final.words)
             yield replace(final, words=shifted)
             if on_progress is not None:
@@ -227,7 +221,8 @@ class CrispasrTranscriber:
     ) -> httpx.Response:
         """`POST /v1/audio/transcriptions` d'un WAV, en octets ou en fichier ouvert, avec les champs de `extra` en plus.
 
-        La langue part en ISO-639-1 (`fr-FR` donne `fr`) ; `auto` part tel quel et laisse CrispASR détecter la langue.
+        La langue part en ISO-639-1 (une tâche d'avant la sortie de NeMo garde un code régional : `fr-FR` donne
+        `fr`) ; `auto` part tel quel et laisse CrispASR détecter la langue.
         Le délai de lecture vaut `timeout`, ou `CHUNK_TIMEOUT` sans lui.
         """
         data = {
@@ -244,10 +239,10 @@ class CrispasrTranscriber:
             data=data,
         )
 
-    async def transcribe_chunk(self, wav: bytes, *, language: str, phrases: Sequence[str], boost: float) -> Final:
+    async def transcribe_chunk(self, wav: bytes, *, language: str, phrases: Sequence[str]) -> Final:
         """Transcrit un morceau de WAV par `POST /v1/audio/transcriptions` ; rend son `Final`.
 
-        `phrases` et `boost` sont ignorés : l'adaptateur n'envoie jamais de hotwords. Le texte du `Final` est celui de
+        `phrases` est ignoré : l'adaptateur n'envoie jamais de hotwords. Le texte du `Final` est celui de
         la réponse sans espaces autour, et ses mots sont ceux de tous les segments, dans l'ordre, sans personne.
 
         Lève les erreurs de `_request`, et `EngineError` pour une réponse 200 qui n'est pas une transcription lisible.

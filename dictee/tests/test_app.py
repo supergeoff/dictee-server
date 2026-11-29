@@ -134,7 +134,7 @@ def test_models_route_lists_the_models_of_the_modes_module(client, service_heade
     assert tuple(model["id"] for model in body["data"]) == MODELS
 
 
-def test_app_builds_the_nemo_client_at_startup_over_its_own_http_client(settings, monkeypatch):
+def test_app_builds_the_engine_client_at_startup_over_its_own_http_client(settings, monkeypatch):
     built = []
     monkeypatch.setattr("dictee.app.build_engines", lambda *args: built.append(args) or "engines")
     app = create_app(settings)
@@ -144,7 +144,7 @@ def test_app_builds_the_nemo_client_at_startup_over_its_own_http_client(settings
         assert built == [(settings, app.state.http)]
 
 
-def test_app_builds_the_nemo_client_over_an_injected_http_client(settings, monkeypatch):
+def test_app_builds_the_engine_client_over_an_injected_http_client(settings, monkeypatch):
     built = []
     monkeypatch.setattr("dictee.app.build_engines", lambda *args: built.append(args) or "engines")
     http = httpx.AsyncClient()
@@ -167,9 +167,9 @@ def test_app_starts_its_task_runner_and_creates_the_task_folder(settings):
         assert app.state.lane.full and len(places) == settings.max_queued_long + 1
 
 
-def test_app_resumes_an_unfinished_task_at_startup_with_its_own_clients(settings, services, fake_nemo, fake_llm):
+def test_app_resumes_an_unfinished_task_at_startup_with_its_own_clients(settings, services, fake_engine, fake_llm):
     task = audio_task(services, 3.0, mode=Mode.CLEAN)
-    app = create_app(settings, engines=engines_of(fake_nemo), http=fake_llm.http)
+    app = create_app(settings, engines=engines_of(fake_engine), http=fake_llm.http)
     with TestClient(app):
         deadline = time.monotonic() + 5.0
         while app.state.store.get(task.id).status is not TaskStatus.COMPLETED and time.monotonic() < deadline:
@@ -180,16 +180,16 @@ def test_app_resumes_an_unfinished_task_at_startup_with_its_own_clients(settings
     assert not task_dir(settings, task.id).exists()
 
 
-def test_app_stops_its_task_runner_at_shutdown_and_leaves_the_task_to_resume(settings, services, fake_nemo, fake_llm):
+def test_app_stops_its_task_runner_at_shutdown_and_leaves_the_task_to_resume(settings, services, fake_engine, fake_llm):
     task = audio_task(services, 3.0)
     held = anyio.Event()
-    fake_nemo.release = held
-    app = create_app(settings, engines=engines_of(fake_nemo), http=fake_llm.http)
+    fake_engine.release = held
+    app = create_app(settings, engines=engines_of(fake_engine), http=fake_llm.http)
     with TestClient(app):
         deadline = time.monotonic() + 5.0
-        while not fake_nemo.chunk_calls and time.monotonic() < deadline:
+        while not fake_engine.chunk_calls and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert fake_nemo.chunk_calls
+        assert fake_engine.chunk_calls
     assert services.store.get(task.id).status is TaskStatus.IN_PROGRESS
     assert (task_dir(settings, task.id) / "audio.wav").exists()
 

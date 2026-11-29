@@ -18,8 +18,6 @@ _REQUIRED = {
 
 # Champ -> (variable d'environnement, type). La valeur par défaut est celle du champ de `Settings`.
 _OPTIONAL = {
-    "nemo_url": ("NEMO_URL", str),
-    "nemo_api_key": ("NEMO_API_KEY", str),
     "crispasr_url": ("CRISPASR_URL", str),
     "crispasr_api_key": ("CRISPASR_API_KEY", str),
     "diar_method": ("DIAR_METHOD", str),
@@ -37,7 +35,6 @@ _OPTIONAL = {
     "tts_max_concurrent": ("TTS_MAX_CONCURRENT", int),
     "cleanup_model": ("CLEANUP_MODEL", str),
     "default_voice": ("DEFAULT_VOICE", str),
-    "glossary_boost": ("GLOSSARY_BOOST", float),
     "long_audio_seconds": ("LONG_AUDIO_SECONDS", float),
     "max_upload_mb": ("MAX_UPLOAD_MB", int),
     "max_queued_long": ("MAX_QUEUED_LONG", int),
@@ -48,9 +45,9 @@ _OPTIONAL = {
 
 # Variable d'environnement du moteur d'un rôle -> noms de moteur acceptés ; `dictee.engines.factory` relit cette table.
 ENGINE_NAMES = {
-    "STT_ENGINE": ("nemo", "crispasr"),
-    "LIVE_ENGINE": ("nemo", "crispasr-stream"),
-    "TTS_ENGINE": ("nemo", "openai"),
+    "STT_ENGINE": ("crispasr",),
+    "LIVE_ENGINE": ("crispasr-stream",),
+    "TTS_ENGINE": ("openai",),
 }
 
 # Réglages qui bornent une file : à 0 ou moins, tout appel attendrait indéfiniment.
@@ -71,17 +68,15 @@ class Settings:
     oidc_client_secret: str
     public_url: str
     session_secret: str
-    nemo_url: str = "http://nemo:8000"
-    # Clés des moteurs : obligatoires seulement quand un moteur qui s'en sert est choisi (voir `from_env`).
-    nemo_api_key: str = ""
     crispasr_url: str = "http://crispasr:8080"
+    # Clé du serveur CrispASR : obligatoire quand `STT_ENGINE` vaut `crispasr`, sa valeur par défaut (voir `from_env`).
     crispasr_api_key: str = ""
     # Méthode de séparation des personnes que l'adaptateur `crispasr` demande au serveur (`diarize_method`).
     diar_method: str = "sortformer"
     # Moteur de chaque rôle audio (voir `dictee.engines`) : transcription de fichier, dictée en direct, synthèse.
-    stt_engine: str = "nemo"
-    live_engine: str = "nemo"
-    tts_engine: str = "nemo"
+    stt_engine: str = "crispasr"
+    live_engine: str = "crispasr-stream"
+    tts_engine: str = "openai"
     # Dictée en direct par un processus CrispASR : commande, modèle de transcription, modèle de détection de voix,
     # nombre de sessions et de threads, et réglages de fenêtre (`LIVE_STREAM_ARGS`, gardés en chaîne : l'adaptateur
     # les découpe lui-même).
@@ -97,9 +92,7 @@ class Settings:
     tts_sample_rate: int = 24000
     tts_max_concurrent: int = 1
     cleanup_model: str = "simple"
-    default_voice: str = "Leo"
-    # Force du glossaire : la plus haute sans insertion sur le corpus de `integration/boost.py` (spec 7.6, tâche 13).
-    glossary_boost: float = 1.0
+    default_voice: str = "Lucien"
     long_audio_seconds: float = 600.0
     max_upload_mb: int = 300
     # Tâches longues en attente, en plus de celle qui tourne ; au-delà, l'envoi reçoit 429 `long_audio_busy`.
@@ -120,13 +113,12 @@ class Settings:
         Lève `ValueError` en nommant le moteur inconnu d'un rôle, toutes les variables obligatoires absentes,
         ou la variable facultative dont la valeur n'a pas le bon type.
         """
-        engines = {name: env[name] if _is_set(env.get(name)) else "nemo" for name in ENGINE_NAMES}
+        defaults = {"STT_ENGINE": cls.stt_engine, "LIVE_ENGINE": cls.live_engine, "TTS_ENGINE": cls.tts_engine}
+        engines = {name: env[name] if _is_set(env.get(name)) else defaults[name] for name in ENGINE_NAMES}
         for name, accepted in ENGINE_NAMES.items():
             if engines[name] not in accepted:
                 raise ValueError(f"{name} must be one of {', '.join(accepted)}, got {engines[name]!r}")
         needed = list(_REQUIRED.values())
-        if "nemo" in engines.values():
-            needed.append("NEMO_API_KEY")
         if engines["STT_ENGINE"] == "crispasr":
             needed.append("CRISPASR_API_KEY")
         missing = [name for name in needed if not _is_set(env.get(name))]

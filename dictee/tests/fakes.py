@@ -1,4 +1,4 @@
-"""Faux NeMo et faux LiteLLM des tests de routes : aucun réseau, aucun modèle."""
+"""Faux moteur et faux LiteLLM des tests de routes : aucun réseau, aucun modèle."""
 
 import asyncio
 import contextlib
@@ -16,11 +16,13 @@ import httpx
 from dictee.engines import Engines
 from dictee.types import Cleared, Committed, Final, Partial, Word
 
-# Fréquence de la synthèse du faux moteur, celle de NeMo : `speak` rend du PCM16 mono à cette fréquence.
+# Fréquence de la synthèse du faux moteur : `speak` rend du PCM16 mono à cette fréquence. Elle diffère exprès des
+# 24 kHz du format `pcm` de sortie, pour que les tests voient la route convertir d'après la fréquence que le moteur
+# déclare.
 TTS_SAMPLE_RATE = 22050
 
-# Deux phrases finales de deux personnes, que la session temps réel de NeMo numérote « 0 » puis « 1 » : le texte
-# attendu est « Bonjour à tous. Salut. ».
+# Deux phrases finales de deux personnes, que le moteur nomme « 0 » puis « 1 » : le texte attendu est
+# « Bonjour à tous. Salut. ».
 FINALS = (
     Final(
         "Bonjour à tous.",
@@ -29,15 +31,15 @@ FINALS = (
     Final("Salut.", (Word("Salut.", 2.0, 2.5, "1"),)),
 )
 
-# Le morceau que `transcribe_chunk` rend par défaut : le texte et les quatre mots de `FINALS`, que la route REST de
-# NeMo rend sans personne.
+# Le morceau que `transcribe_chunk` rend par défaut : le texte et les quatre mots de `FINALS`, sans personne, comme
+# tout morceau.
 CHUNK = Final(
     "Bonjour à tous. Salut.",
     tuple(replace(word, speaker=None) for final in FINALS for word in final.words),
 )
 
-# Voix de Magpie, comme la route `/v1/models` de NeMo les liste.
-VOICES = ["John", "Sofia", "Aria", "Jason", "Leo"]
+# Voix du faux moteur : des noms quelconques, dont `Lucien`, la voix par défaut des réglages.
+VOICES = ["John", "Sofia", "Aria", "Jason", "Lucien"]
 
 # Les prises de parole que la dictée en direct reçoit par défaut : chacune un texte partiel, puis la phrase finale de
 # `FINALS` qui lui correspond.
@@ -51,19 +53,19 @@ def _wav_info(source: str | io.BytesIO) -> tuple[int, float]:
 
 
 class FakeLiveSession:
-    """Fausse `LiveSession` que `FakeNemo.live` ouvre : elle note ce qu'elle reçoit et rejoue `live_turns`.
+    """Fausse `LiveSession` que `FakeEngine.live` ouvre : elle note ce qu'elle reçoit et rejoue `live_turns`.
 
     `options` garde les arguments de `live`, `audio` les octets reçus bout à bout, `commits` et `clears` le nombre de
-    commits et d'effacements, `closed` la fermeture de la session. Les prises de parole de `nemo.live_turns` se suivent
-    d'une session à l'autre : les `Partial` de la prise de parole en cours partent à son premier `send_audio`, son
-    `Final` puis un `Committed` à son commit, et la suivante commence. Avec `endpointing_ms`, comme NeMo qui ferme seul
-    une phrase après un silence, le `Final` part aussitôt après les `Partial`, sans `Committed`, et la prise de parole
-    suivante commence au prochain `send_audio`. Un effacement rend un `Cleared` et laisse la même prise de parole
-    recommencer. `nemo.live_error`, s'il est donné, est levée par `events`.
+    commits et d'effacements, `closed` la fermeture de la session. Les prises de parole de `engine.live_turns` se
+    suivent d'une session à l'autre : les `Partial` de la prise de parole en cours partent à son premier `send_audio`,
+    son `Final` puis un `Committed` à son commit, et la suivante commence. Avec `endpointing_ms`, comme un moteur qui
+    ferme seul une phrase après un silence, le `Final` part aussitôt après les `Partial`, sans `Committed`, et la prise
+    de parole suivante commence au prochain `send_audio`. Un effacement rend un `Cleared` et laisse la même prise de
+    parole recommencer. `engine.live_error`, s'il est donné, est levée par `events`.
     """
 
-    def __init__(self, nemo: "FakeNemo", options: dict) -> None:
-        self.nemo = nemo
+    def __init__(self, engine: "FakeEngine", options: dict) -> None:
+        self.engine = engine
         self.options = options
         self.audio = bytearray()
         self.commits = 0
@@ -73,7 +75,7 @@ class FakeLiveSession:
         self._started = False  # les `Partial` de la prise de parole en cours sont déjà partis
 
     def _put(self, kind: type) -> None:
-        for event in self.nemo.live_turn():
+        for event in self.engine.live_turn():
             if isinstance(event, kind):
                 self._events.put_nowait(event)
 
@@ -85,14 +87,14 @@ class FakeLiveSession:
         self._put(Partial)
         if self.options["endpointing_ms"] is not None:
             self._put(Final)
-            self.nemo.next_live_turn()
+            self.engine.next_live_turn()
             self._started = False
 
     async def commit(self) -> None:
         self.commits += 1
         self._put(Final)
         self._events.put_nowait(Committed())
-        self.nemo.next_live_turn()
+        self.engine.next_live_turn()
         self._started = False
 
     async def clear(self) -> None:
@@ -101,26 +103,28 @@ class FakeLiveSession:
         self._started = False
 
     async def events(self):
-        if self.nemo.live_error is not None:
-            raise self.nemo.live_error
+        if self.engine.live_error is not None:
+            raise self.engine.live_error
         while True:
             yield await self._events.get()
 
 
-def engines_of(fake: "FakeNemo") -> Engines:
-    """Les trois rôles joués par le même faux moteur, comme le fait `build_engines` avec NeMo."""
+def engines_of(fake: "FakeEngine") -> Engines:
+    """Les trois rôles joués par le même faux moteur."""
     return Engines(stt=fake, live=fake, tts=fake)
 
 
-class FakeNemo:
-    """Faux `NemoClient` : mêmes méthodes et mêmes capacités, rien d'autre.
+class FakeEngine:
+    """Faux moteur des trois rôles (`FileTranscriber`, `LiveTranscriber`, `Synthesizer`) : leurs méthodes et leurs
+    capacités, rien d'autre. Aucun protocole de moteur n'est simulé ici : les faux serveurs plus bas s'en chargent.
 
-    Les attributs de classe `speakers`, `server_vad`, `many_commits` et `sample_rate` sont les capacités que NeMo
-    déclare ; un test les change sur l'instance pour essayer un autre moteur.
+    Les attributs de classe `speakers`, `server_vad`, `many_commits` et `sample_rate` sont les capacités déclarées,
+    celles des adaptateurs de dictee pour les trois premières ; un test les change sur l'instance pour essayer un
+    autre moteur.
 
     `finals` sont rendus par `transcribe` (avec des `Partial` mêlés aux `Final`, ils ne sortent que si l'appel passe
-    `partials=True`), `pcm` par `speak`. Les mots de `finals` portent les personnes brutes de la session ; comme
-    NeMo, `transcribe` les retire quand l'appel ne passe pas `speakers=True`. `error`, s'il est donné, est levée par
+    `partials=True`), `pcm` par `speak`. Les mots de `finals` portent les personnes brutes du moteur ;
+    `transcribe` les retire quand l'appel ne passe pas `speakers=True`. `error`, s'il est donné, est levée par
     `transcribe`, `speak` et `voices`. `release` (un `anyio.Event`) retient la première transcription qui arrive après
     lui, de `transcribe` ou de `transcribe_chunk` : elle n'a de résultat à rendre qu'une fois l'événement posé, ce qui
     laisse les transcriptions suivantes passer sans attendre. L'événement reste dans `release`, pour que le test le
@@ -140,12 +144,12 @@ class FakeNemo:
     fois la liste épuisée, c'est `error` qui vaut, comme avant : sans `transcribe_errors`, rien ne change. Un
     élément `None` l'emporte sur `error` pour son appel.
 
-    Chaque appel est noté dans `calls`, sous forme de dict : `language`, `phrases`, `boost`, `speakers`, `partials`,
+    Chaque appel est noté dans `calls`, sous forme de dict : `language`, `phrases`, `speakers`, `partials`,
     `wav_rate` et `seconds` (lus dans le fichier WAV) pour `transcribe` ; `chunk` (toujours vrai), `language`,
-    `phrases`, `boost` et `seconds` (lus dans les octets du WAV) pour `transcribe_chunk` ; `text`, `voice` et
+    `phrases` et `seconds` (lus dans les octets du WAV) pour `transcribe_chunk` ; `text`, `voice` et
     `language` pour `speak` ; `voices` pour `voices` ; `ready` pour `ready`. `transcribe` appelle
-    `on_progress(seconds)` avant son premier événement. `sessions_closed` compte les sessions de transcription
-    terminées, de quelque façon que ce soit : `NemoClient` ferme son socket dans un `finally` qui attend, et ce
+    `on_progress(seconds)` avant son premier événement. `sessions_closed` compte les transcriptions
+    terminées, de quelque façon que ce soit : un adaptateur arrête sa requête dans un `finally` qui attend, et ce
     nettoyage-ci attend de même.
 
     `live` ouvre une `FakeLiveSession`, ajoutée à `live_sessions`. `live_turns` donne les prises de parole de la dictée
@@ -199,12 +203,11 @@ class FakeNemo:
         self._live_turn += 1
 
     @contextlib.asynccontextmanager
-    async def live(self, *, sample_rate, language, phrases, boost, endpointing_ms=None):
+    async def live(self, *, sample_rate, language, phrases, endpointing_ms=None):
         options = {
             "sample_rate": sample_rate,
             "language": language,
             "phrases": list(phrases),
-            "boost": boost,
             "endpointing_ms": endpointing_ms,
         }
         session = FakeLiveSession(self, options)
@@ -241,13 +244,12 @@ class FakeNemo:
             self._taken = release
             await release.wait()
 
-    async def transcribe(self, wav, *, language, phrases, boost, speakers=False, partials=False, on_progress=None):
+    async def transcribe(self, wav, *, language, phrases, speakers=False, partials=False, on_progress=None):
         rate, seconds = _wav_info(str(wav))
         self.calls.append(
             {
                 "language": language,
                 "phrases": list(phrases),
-                "boost": boost,
                 "speakers": speakers,
                 "partials": partials,
                 "wav_rate": rate,
@@ -259,7 +261,7 @@ class FakeNemo:
         error = self.transcribe_errors[turn] if turn < len(self.transcribe_errors) else self.error
         if on_progress is not None:
             on_progress(seconds)
-        # Comme `NemoClient`, les `Partial` ne sortent que si on les demande, les personnes que si on les demande aussi.
+        # Les `Partial` ne sortent que si on les demande, les personnes que si on les demande aussi.
         events = [event for event in self.finals if partials or not isinstance(event, Partial)]
         if not speakers:
             events = [
@@ -280,13 +282,11 @@ class FakeNemo:
             await asyncio.sleep(0)
             self.sessions_closed += 1
 
-    async def transcribe_chunk(self, wav: bytes, *, language, phrases, boost) -> Final:
+    async def transcribe_chunk(self, wav: bytes, *, language, phrases) -> Final:
         if self.on_chunk is not None:
             self.on_chunk()
         _, seconds = _wav_info(io.BytesIO(wav))
-        self.calls.append(
-            {"chunk": True, "language": language, "phrases": list(phrases), "boost": boost, "seconds": seconds}
-        )
+        self.calls.append({"chunk": True, "language": language, "phrases": list(phrases), "seconds": seconds})
         # Le tour de cet appel se règle avant l'attente de `release` : l'appel retenu garde le premier élément.
         chunk = self.chunks[min(len(self.chunk_calls), len(self.chunks)) - 1]
         await self._hold()

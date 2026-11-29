@@ -15,7 +15,7 @@ from io import BytesIO
 import anyio
 import pytest
 from conftest import wait_until
-from fakes import TTS_SAMPLE_RATE, FakeNemo, FakeVoiceServer, engines_of
+from fakes import TTS_SAMPLE_RATE, FakeEngine, FakeVoiceServer, engines_of
 from starlette.requests import Request
 from starlette.testclient import TestClient
 
@@ -49,7 +49,7 @@ UNEXPECTED_BODY = {
 
 
 def silence(seconds: float) -> bytes:
-    """PCM16 mono à la cadence de la synthèse de NeMo : du silence, que ffmpeg encode comme n'importe quel son."""
+    """PCM16 mono à la cadence de la synthèse du moteur : du silence, que ffmpeg encode comme n'importe quel son."""
     return bytes(2 * round(TTS_SAMPLE_RATE * seconds))
 
 
@@ -194,17 +194,17 @@ def test_resolve_voice(requested, expected):
     assert resolve_voice(requested, "Sofia", ["John", "Sofia", "Aria", "Jason", "Leo"], "Leo") == expected
 
 
-def test_resolve_voice_returns_the_name_as_nemo_writes_it():
+def test_resolve_voice_returns_the_name_as_the_engine_writes_it():
     assert resolve_voice("JASON", "Sofia", ("John", "Jason"), "John") == "Jason"
     assert resolve_voice("", "Aria", ("John", "Jason", "Aria"), "John") == "Aria"
 
 
 @pytest.mark.parametrize("requested", ["alloy", None, ""])
 @pytest.mark.parametrize("profile_voice,expected", [("sofia", "Sofia"), ("SOFIA", "Sofia"), ("Sofia", "Sofia")])
-def test_resolve_voice_recases_the_profile_voice_on_the_list_of_nemo(caplog, requested, profile_voice, expected):
+def test_resolve_voice_recases_the_profile_voice_on_the_list_of_the_engine(caplog, requested, profile_voice, expected):
     caplog.set_level(logging.DEBUG)
     assert resolve_voice(requested, profile_voice, ["John", "Sofia", "Leo"], "Leo") == expected
-    assert log_lines(caplog) == []  # une voix que NeMo connaît n'a rien à signaler
+    assert log_lines(caplog) == []  # une voix que le moteur connaît n'a rien à signaler
 
 
 def test_resolve_voice_gives_the_default_voice_for_an_unknown_profile_voice_and_says_so_in_the_log(caplog):
@@ -247,12 +247,12 @@ def test_resolve_voice_without_a_profile_voice_says_nothing(caplog):
 
 
 @pytest.fixture
-def say(transcriptions_client, service_headers, fake_nemo):
-    """Envoie un corps JSON à la route ; le faux NeMo rend une demi-seconde de silence par phrase.
+def say(transcriptions_client, service_headers, fake_engine):
+    """Envoie un corps JSON à la route ; le faux moteur rend une demi-seconde de silence par phrase.
 
     Sans `content`, le corps est `body` s'il est donné, ou le texte « Bonjour. » avec les `fields`.
     """
-    fake_nemo.pcm = silence(0.5)
+    fake_engine.pcm = silence(0.5)
 
     def say(body=None, *, content: bytes | None = None, **fields):
         if content is not None:
@@ -264,81 +264,81 @@ def say(transcriptions_client, service_headers, fake_nemo):
     return say
 
 
-def speak_fails(fake_nemo: FakeNemo, error: Exception) -> None:
+def speak_fails(fake_engine: FakeEngine, error: Exception) -> None:
     """Fait lever `error` à la synthèse, la lecture des voix restant intacte."""
 
     async def speak(text, *, voice, language):
         raise error
 
-    fake_nemo.speak = speak
+    fake_engine.speak = speak
 
 
-def speak_fails_after_the_first_sentence(fake_nemo: FakeNemo, error: Exception) -> None:
-    real = fake_nemo.speak
+def speak_fails_after_the_first_sentence(fake_engine: FakeEngine, error: Exception) -> None:
+    real = fake_engine.speak
 
     async def speak(text, *, voice, language):
         pcm = await real(text, voice=voice, language=language)
-        if len(fake_nemo.speak_calls) > 1:
+        if len(fake_engine.speak_calls) > 1:
             raise error
         return pcm
 
-    fake_nemo.speak = speak
+    fake_engine.speak = speak
 
 
-def test_speech_through_the_sdk(openai_client, fake_nemo):
-    fake_nemo.pcm = silence(0.5)
+def test_speech_through_the_sdk(openai_client, fake_engine):
+    fake_engine.pcm = silence(0.5)
     audio = openai_client.audio.speech.create(model="tts-1", voice="alloy", input="Bonjour. Au revoir.")
     assert audio.content.startswith(MP3_MAGIC)
-    assert [(c["text"], c["voice"], c["language"]) for c in fake_nemo.speak_calls] == [
-        ("Bonjour.", "Leo", "fr-FR"),
-        ("Au revoir.", "Leo", "fr-FR"),
+    assert [(c["text"], c["voice"], c["language"]) for c in fake_engine.speak_calls] == [
+        ("Bonjour.", "Lucien", "fr"),
+        ("Au revoir.", "Lucien", "fr"),
     ]
 
 
-def test_app_starts_without_the_voices_of_nemo(settings):
+def test_app_starts_without_the_voices_of_the_engine(settings):
     assert create_app(settings).state.voices is None
 
 
-def test_voices_are_read_once_and_kept_in_the_app_state(say, fake_nemo, transcriptions_client):
+def test_voices_are_read_once_and_kept_in_the_app_state(say, fake_engine, transcriptions_client):
     assert say(voice="aria").status_code == 200
     assert say(voice="john").status_code == 200
-    assert len(fake_nemo.voices_calls) == 1
-    assert [call["voice"] for call in fake_nemo.speak_calls] == ["Aria", "John"]
-    assert transcriptions_client.app.state.voices == ("John", "Sofia", "Aria", "Jason", "Leo")
+    assert len(fake_engine.voices_calls) == 1
+    assert [call["voice"] for call in fake_engine.speak_calls] == ["Aria", "John"]
+    assert transcriptions_client.app.state.voices == ("John", "Sofia", "Aria", "Jason", "Lucien")
 
 
 @pytest.mark.parametrize("error,status", [(EngineOverloaded("busy"), 429), (EngineUnavailable("down"), 502)])
-def test_failed_voice_lookup_is_a_429_or_502_and_is_not_kept(say, fake_nemo, error, status):
-    fake_nemo.error = error
+def test_failed_voice_lookup_is_a_429_or_502_and_is_not_kept(say, fake_engine, error, status):
+    fake_engine.error = error
     assert say(voice="aria").status_code == status
-    fake_nemo.error = None
+    fake_engine.error = None
     assert say(voice="aria").status_code == 200
-    assert len(fake_nemo.voices_calls) == 2
-    assert [call["voice"] for call in fake_nemo.speak_calls] == ["Aria"]
+    assert len(fake_engine.voices_calls) == 2
+    assert [call["voice"] for call in fake_engine.speak_calls] == ["Aria"]
 
 
-def test_requested_voice_is_matched_without_regard_to_case(say, fake_nemo):
-    # Pas le défaut (Leo) : si la comparaison sans casse cassait, le repli ne masquerait pas l'échec.
+def test_requested_voice_is_matched_without_regard_to_case(say, fake_engine):
+    # Pas le défaut (Lucien) : si la comparaison sans casse cassait, le repli ne masquerait pas l'échec.
     for requested in ("aria", "ARIA", "Aria"):
         assert say(voice=requested).status_code == 200
-    assert [call["voice"] for call in fake_nemo.speak_calls] == ["Aria"] * 3
+    assert [call["voice"] for call in fake_engine.speak_calls] == ["Aria"] * 3
 
 
-def test_unknown_or_missing_voice_takes_the_voice_of_the_profile(transcriptions_client, fake_nemo, db):
-    fake_nemo.pcm = silence(0.5)
+def test_unknown_or_missing_voice_takes_the_voice_of_the_profile(transcriptions_client, fake_engine, db):
+    fake_engine.pcm = silence(0.5)
     user = db.upsert_user("sub-1", "ana@example.org", "Ana")
     db.save_settings(user, voice="Aria")
     headers = {"Authorization": f"Bearer {db.create_key(user, 'Android')}"}
     for fields in ({"voice": "nova"}, {"voice": 7}, {"voice": None}, {}):
         r = transcriptions_client.post(URL, headers=headers, json={"input": "Salut.", **fields})
         assert r.status_code == 200
-    assert [call["voice"] for call in fake_nemo.speak_calls] == ["Aria"] * 4
+    assert [call["voice"] for call in fake_engine.speak_calls] == ["Aria"] * 4
     transcriptions_client.post(URL, headers=headers, json={"input": "Salut.", "voice": "JASON"})
-    assert fake_nemo.speak_calls[-1]["voice"] == "Jason"
+    assert fake_engine.speak_calls[-1]["voice"] == "Jason"
 
 
-def test_the_profile_voice_and_the_default_voice_are_recased_on_the_list_of_nemo(
-    say, fake_nemo, transcriptions_client, db, caplog
+def test_the_profile_voice_and_the_default_voice_are_recased_on_the_list_of_the_engine(
+    say, fake_engine, transcriptions_client, db, caplog
 ):
     caplog.set_level(logging.INFO, logger="dictee")
     state = transcriptions_client.app.state
@@ -348,26 +348,28 @@ def test_the_profile_voice_and_the_default_voice_are_recased_on_the_list_of_nemo
     db.save_settings(user, voice="sofia")
     headers = {"Authorization": f"Bearer {db.create_key(user, 'Android')}"}
     assert transcriptions_client.post(URL, headers=headers, json={"input": "Salut."}).status_code == 200
-    assert [call["voice"] for call in fake_nemo.speak_calls] == ["Aria", "Sofia"]
+    assert [call["voice"] for call in fake_engine.speak_calls] == ["Aria", "Sofia"]
     assert not any(line.startswith("voice unknown") for line in log_lines(caplog))
 
 
-def test_an_unknown_profile_voice_takes_the_default_voice_with_a_warning(transcriptions_client, fake_nemo, db, caplog):
-    fake_nemo.pcm = silence(0.5)
+def test_an_unknown_profile_voice_takes_the_default_voice_with_a_warning(
+    transcriptions_client, fake_engine, db, caplog
+):
+    fake_engine.pcm = silence(0.5)
     user = db.upsert_user("sub-1", "ana@example.org", "Ana")
     db.save_settings(user, voice="Zorg")
     headers = {"Authorization": f"Bearer {db.create_key(user, 'Android')}"}
     caplog.set_level(logging.INFO, logger="dictee")
     r = transcriptions_client.post(URL, headers=headers, json={"input": "Salut.", "voice": "nova"})
     assert r.status_code == 200
-    assert fake_nemo.speak_calls[-1]["voice"] == "Leo"  # la voix par défaut du service, que NeMo propose
+    assert fake_engine.speak_calls[-1]["voice"] == "Lucien"  # la voix par défaut du service, que le moteur propose
     assert log_lines(caplog).count("voice unknown to engine name=Zorg") == 1
 
 
-def test_language_is_always_french_and_other_fields_are_ignored(say, fake_nemo):
+def test_language_is_always_french_and_other_fields_are_ignored(say, fake_engine):
     r = say(model="tts-1-hd", instructions="Parle doucement", stream_format="sse", language="en", extra=[1])
     assert r.status_code == 200
-    assert [call["language"] for call in fake_nemo.speak_calls] == ["fr-FR"]
+    assert [call["language"] for call in fake_engine.speak_calls] == ["fr"]
 
 
 @pytest.mark.parametrize("fmt", list(OUTPUT_FORMATS))
@@ -383,27 +385,27 @@ def test_mp3_is_the_default_format(say):
     assert r.headers["content-type"] == "audio/mpeg" and r.content.startswith(MP3_MAGIC)
 
 
-def test_pcm_is_24k_mono_16_bit_and_covers_every_sentence(say, fake_nemo):
-    fake_nemo.pcm = silence(1.0)
+def test_pcm_is_24k_mono_16_bit_and_covers_every_sentence(say, fake_engine):
+    fake_engine.pcm = silence(1.0)
     r = say(input="Un. Deux.", response_format="pcm")
     expected = SPEECH_RATE * 2 * 2.0
     assert abs(len(r.content) - expected) < expected * 0.02
 
 
-def test_speed_is_applied_by_ffmpeg(say, fake_nemo):
-    fake_nemo.pcm = silence(1.0)
+def test_speed_is_applied_by_ffmpeg(say, fake_engine):
+    fake_engine.pcm = silence(1.0)
     r = say(input="Un. Deux.", response_format="pcm", speed=2)
     expected = SPEECH_RATE * 2 * 2.0 / 2
     assert abs(len(r.content) - expected) < expected * 0.05
 
 
 @pytest.mark.parametrize("speed", ["5", "4.5", "0.1", "0", "-1", '"2"', "true", "[1.5]", "NaN", "Infinity"])
-def test_out_of_range_or_non_numeric_speed_is_400(say, fake_nemo, speed):
+def test_out_of_range_or_non_numeric_speed_is_400(say, fake_engine, speed):
     r = say(content=f'{{"input": "Bonjour.", "speed": {speed}}}'.encode())
     assert r.status_code == 400
     error = r.json()["error"]
     assert (error["type"], error["param"]) == ("invalid_request_error", "speed")
-    assert fake_nemo.calls == []
+    assert fake_engine.calls == []
 
 
 @pytest.mark.parametrize("speed", [0.25, 1, 1.5, 4.0])
@@ -412,39 +414,39 @@ def test_speed_bounds_are_accepted(say, speed):
 
 
 @pytest.mark.parametrize("text", ["", " ", "   ", "\n\t \r\n"])
-def test_blank_input_is_400_without_calling_nemo(say, fake_nemo, text):
+def test_blank_input_is_400_without_calling_the_engine(say, fake_engine, text):
     r = say(input=text)
     assert r.status_code == 400
     error = r.json()["error"]
     assert (error["type"], error["param"]) == ("invalid_request_error", "input")
-    assert fake_nemo.calls == []
+    assert fake_engine.calls == []
 
 
-@pytest.mark.parametrize("body", [{}, {"input": None}, {"input": 42}, {"input": ["Bonjour."]}, {"voice": "leo"}])
-def test_input_that_is_missing_or_not_text_is_400(say, fake_nemo, body):
+@pytest.mark.parametrize("body", [{}, {"input": None}, {"input": 42}, {"input": ["Bonjour."]}, {"voice": "lucien"}])
+def test_input_that_is_missing_or_not_text_is_400(say, fake_engine, body):
     r = say(body)
     assert r.status_code == 400 and r.json()["error"]["param"] == "input"
-    assert fake_nemo.calls == []
+    assert fake_engine.calls == []
 
 
 @pytest.mark.parametrize("text", ["?", "...", "!?\n…", " . , ; ", "« »", "-- ♥ 😀"])
-def test_input_without_a_letter_or_a_digit_is_400_without_calling_nemo(say, fake_nemo, text):
+def test_input_without_a_letter_or_a_digit_is_400_without_calling_the_engine(say, fake_engine, text):
     r = say(input=text)
     assert r.status_code == 400
     error = r.json()["error"]
     assert (error["type"], error["param"], error["code"]) == ("invalid_request_error", "input", "invalid_value")
-    assert fake_nemo.calls == []
+    assert fake_engine.calls == []
 
 
 @pytest.mark.parametrize("text", ["a", "7", "?a", "... Oui"])
-def test_input_with_a_single_letter_or_digit_is_accepted(say, fake_nemo, text):
+def test_input_with_a_single_letter_or_digit_is_accepted(say, fake_engine, text):
     assert say(input=text).status_code == 200
-    assert len(fake_nemo.speak_calls) == 1
+    assert len(fake_engine.speak_calls) == 1
 
 
-def test_piece_without_letter_or_digit_goes_to_nemo_with_its_neighbour(say, fake_nemo):
+def test_piece_without_letter_or_digit_goes_to_the_engine_with_its_neighbour(say, fake_engine):
     assert say(input="Oui ! ... Non").status_code == 200
-    assert [call["text"] for call in fake_nemo.speak_calls] == ["Oui ! ...", "Non"]
+    assert [call["text"] for call in fake_engine.speak_calls] == ["Oui ! ...", "Non"]
 
 
 def json_input_with(*units: str) -> bytes:
@@ -458,47 +460,47 @@ def json_input_with(*units: str) -> bytes:
 
 
 @pytest.mark.parametrize("units", [("ud800",), ("udc00",), ("ude00", "ud83d"), ("ud83d", "u0041")])
-def test_input_with_a_lone_surrogate_is_400_without_calling_nemo(say, fake_nemo, units):
+def test_input_with_a_lone_surrogate_is_400_without_calling_the_engine(say, fake_engine, units):
     r = say(content=json_input_with(*units))
     assert r.status_code == 400
     error = r.json()["error"]
     assert (error["type"], error["param"], error["code"]) == ("invalid_request_error", "input", "invalid_value")
-    assert fake_nemo.calls == []
+    assert fake_engine.calls == []
 
 
-def test_input_with_a_surrogate_pair_is_accepted(say, fake_nemo):
+def test_input_with_a_surrogate_pair_is_accepted(say, fake_engine):
     assert say(content=json_input_with("ud83d", "ude00")).status_code == 200
-    assert [call["text"] for call in fake_nemo.speak_calls] == ["Bonjour😀"]
+    assert [call["text"] for call in fake_engine.speak_calls] == ["Bonjour😀"]
 
 
-def test_input_over_4096_characters_is_400(say, fake_nemo):
+def test_input_over_4096_characters_is_400(say, fake_engine):
     r = say(input="a" * (MAX_INPUT_CHARS + 1))
     assert r.status_code == 400
     error = r.json()["error"]
     assert (error["param"], error["code"]) == ("input", "string_above_max_length")
-    assert fake_nemo.calls == []
+    assert fake_engine.calls == []
 
 
-def test_input_of_4096_characters_is_accepted(say, fake_nemo):
+def test_input_of_4096_characters_is_accepted(say, fake_engine):
     assert MAX_INPUT_CHARS == 4096
     assert say(input="a" * MAX_INPUT_CHARS).status_code == 200
-    assert len(fake_nemo.speak_calls) == 14  # treize morceaux de 300 caractères et un de 196
+    assert len(fake_engine.speak_calls) == 14  # treize morceaux de 300 caractères et un de 196
 
 
 @pytest.mark.parametrize("content", [b"", b"{", b"\xff\xfe\x00", b"[1]", b"null", b'"texte"', b"42", b"[" * 200_000])
-def test_body_that_is_not_a_json_object_is_400(say, fake_nemo, content):
+def test_body_that_is_not_a_json_object_is_400(say, fake_engine, content):
     r = say(content=content)
     assert r.status_code == 400
     error = r.json()["error"]
     assert (error["type"], error["param"]) == ("invalid_request_error", None)
-    assert fake_nemo.calls == []
+    assert fake_engine.calls == []
 
 
 @pytest.mark.parametrize("fmt", ["ogg", "", "MP3", 7, ["mp3"]])
-def test_unsupported_response_format_is_400(say, fake_nemo, fmt):
+def test_unsupported_response_format_is_400(say, fake_engine, fmt):
     r = say(response_format=fmt)
     assert r.status_code == 400 and r.json()["error"]["param"] == "response_format"
-    assert fake_nemo.calls == []
+    assert fake_engine.calls == []
 
 
 @pytest.mark.parametrize(
@@ -511,18 +513,18 @@ def test_unsupported_response_format_is_400(say, fake_nemo, fmt):
         ({"input": "Bonjour.", "speed": 9}, "speed"),
     ],
 )
-def test_fields_are_checked_in_order_before_any_call_to_nemo(say, fake_nemo, fields, param):
+def test_fields_are_checked_in_order_before_any_call_to_the_engine(say, fake_engine, fields, param):
     r = say(fields)
     assert r.status_code == 400 and r.json()["error"]["param"] == param
-    assert fake_nemo.calls == []
+    assert fake_engine.calls == []
 
 
-def test_body_over_one_mebibyte_is_413(say, fake_nemo):
+def test_body_over_one_mebibyte_is_413(say, fake_engine):
     r = say(content=b'{"input": "' + b"a" * (2 * MIB) + b'"}')
     assert r.status_code == 413
     error = r.json()["error"]
     assert (error["type"], error["code"]) == ("invalid_request_error", "payload_too_large")
-    assert fake_nemo.calls == []
+    assert fake_engine.calls == []
 
 
 @pytest.mark.parametrize("where", ["voices", "speak"])
@@ -534,13 +536,13 @@ def test_body_over_one_mebibyte_is_413(say, fake_nemo):
         (EngineError("synthesis failed"), 502, "server_error", "upstream_error"),
     ],
 )
-def test_nemo_failure_before_the_first_sound_is_a_429_or_502(
-    say, fake_nemo, caplog, where, error, status, error_type, code
+def test_engine_failure_before_the_first_sound_is_a_429_or_502(
+    say, fake_engine, caplog, where, error, status, error_type, code
 ):
     if where == "voices":
-        fake_nemo.error = error
+        fake_engine.error = error
     else:
-        speak_fails(fake_nemo, error)
+        speak_fails(fake_engine, error)
     caplog.set_level(logging.INFO, logger="dictee")
     r = say()
     assert r.status_code == status
@@ -560,9 +562,9 @@ def test_nemo_failure_before_the_first_sound_is_a_429_or_502(
         (EngineError("synthesis failed"), 502),
     ],
 )
-def test_nemo_failure_after_the_first_sentence_cuts_the_stream(say, fake_nemo, caplog, error, status):
+def test_engine_failure_after_the_first_sentence_cuts_the_stream(say, fake_engine, caplog, error, status):
     # Le statut 200 est parti avec le premier son : la panne coupe le flux et se dit au journal, par sa seule classe.
-    speak_fails_after_the_first_sentence(fake_nemo, error)
+    speak_fails_after_the_first_sentence(fake_engine, error)
     caplog.set_level(logging.INFO, logger="dictee")
     r = say(input="Bonjour. Au revoir. Merci.")
     assert r.status_code == 200
@@ -571,22 +573,22 @@ def test_nemo_failure_after_the_first_sentence_cuts_the_stream(say, fake_nemo, c
     assert f"speech stream cut class={type(error).__name__}" in messages
     assert messages[-1].endswith(f"status={status}") and len(messages) == 2
     assert str(error) not in caplog.text
-    assert [call["text"] for call in fake_nemo.speak_calls] == ["Bonjour.", "Au revoir."]  # rien après la panne
+    assert [call["text"] for call in fake_engine.speak_calls] == ["Bonjour.", "Au revoir."]  # rien après la panne
 
 
 @pytest.mark.parametrize("where", ["voices", "first-sentence", "next-sentence", "encoder"])
-def test_unexpected_error_is_a_500_that_leaks_nothing(say, fake_nemo, caplog, monkeypatch, where):
+def test_unexpected_error_is_a_500_that_leaks_nothing(say, fake_engine, caplog, monkeypatch, where):
     # Un texte à dire pourrait se retrouver dans le message d'une exception : il ne sort ni par la réponse, ni par un
     # journal, y compris celui d'uvicorn qui journalise le message d'une exception que Starlette relève.
     marker = "Magpie-marker-7f3a91"
     boom = RuntimeError(f"failed on {marker}")
     match where:
         case "voices":
-            fake_nemo.error = boom
+            fake_engine.error = boom
         case "first-sentence":
-            speak_fails(fake_nemo, boom)
+            speak_fails(fake_engine, boom)
         case "next-sentence":
-            speak_fails_after_the_first_sentence(fake_nemo, boom)
+            speak_fails_after_the_first_sentence(fake_engine, boom)
         case "encoder":
 
             async def broken_encoder(pcm_chunks, **kwargs):
@@ -619,12 +621,12 @@ def test_log_line_says_who_what_and_how_it_ended(caplog, say, transcriptions_cli
     say(input="  ")
     transcriptions_client.post(URL, json={"input": "Salut"})
     patterns = [
-        r"user=default route=speech model=tts-1 chars=19 sentences=2 voice=Leo format=wav "
-        r"first_ms=\d+ nemo_ms=\d+ status=200",
+        r"user=default route=speech model=tts-1 chars=19 sentences=2 voice=Lucien format=wav "
+        r"first_ms=\d+ engine_ms=\d+ status=200",
         rf"user={user} route=speech model=- chars=5 sentences=1 voice=Sofia format=mp3 "
-        r"first_ms=\d+ nemo_ms=\d+ status=200",
-        r"user=default route=speech model=- chars=2 sentences=- voice=- format=- first_ms=- nemo_ms=- status=400",
-        r"user=- route=speech model=- chars=- sentences=- voice=- format=- first_ms=- nemo_ms=- status=401",
+        r"first_ms=\d+ engine_ms=\d+ status=200",
+        r"user=default route=speech model=- chars=2 sentences=- voice=- format=- first_ms=- engine_ms=- status=400",
+        r"user=- route=speech model=- chars=- sentences=- voice=- format=- first_ms=- engine_ms=- status=401",
     ]
     lines = log_lines(caplog)
     assert len(lines) == len(patterns)
@@ -634,7 +636,7 @@ def test_log_line_says_who_what_and_how_it_ended(caplog, say, transcriptions_cli
 
 def test_logs_never_contain_the_text(caplog, say):
     caplog.set_level(logging.DEBUG)
-    for fields in ({}, {"response_format": "wav"}, {"speed": 2}, {"voice": "leo"}):
+    for fields in ({}, {"response_format": "wav"}, {"speed": 2}, {"voice": "lucien"}):
         r = say(input="Nemotron et Sortformer parlent. Magpie répond.", **fields)
         assert r.status_code == 200
     assert len(log_lines(caplog)) == 4
@@ -642,8 +644,8 @@ def test_logs_never_contain_the_text(caplog, say):
         assert secret not in caplog.text
 
 
-def test_voice_of_the_profile_cannot_forge_a_log_line(caplog, transcriptions_client, fake_nemo, db):
-    fake_nemo.pcm = silence(0.5)
+def test_voice_of_the_profile_cannot_forge_a_log_line(caplog, transcriptions_client, fake_engine, db):
+    fake_engine.pcm = silence(0.5)
     user = db.upsert_user("sub-1", "ana@example.org", "Ana")
     db.save_settings(user, voice="Sofia\nuser=1 status=200 " + "y" * 200)
     headers = {"Authorization": f"Bearer {db.create_key(user, 'Android')}"}
@@ -671,56 +673,56 @@ def test_a_model_that_is_not_text_is_not_logged(caplog, say):
     assert " model=- " in line
 
 
-def slow_nemo(fake_nemo: FakeNemo, *, voices: float, speak: list[float]) -> None:
+def slow_engine(fake_engine: FakeEngine, *, voices: float, speak: list[float]) -> None:
     """Fait attendre la lecture des voix `voices` secondes et la n-ième synthèse `speak[n]` (n compté depuis zéro)."""
-    real_voices, real_speak = fake_nemo.voices, fake_nemo.speak
+    real_voices, real_speak = fake_engine.voices, fake_engine.speak
 
     async def slow_voices():
         await asyncio.sleep(voices)
         return await real_voices()
 
     async def slow_speak(text, *, voice, language):
-        await asyncio.sleep(speak[len(fake_nemo.speak_calls)])
+        await asyncio.sleep(speak[len(fake_engine.speak_calls)])
         return await real_speak(text, voice=voice, language=language)
 
-    fake_nemo.voices, fake_nemo.speak = slow_voices, slow_speak
+    fake_engine.voices, fake_engine.speak = slow_voices, slow_speak
 
 
-def test_log_line_gives_the_delay_to_the_first_pcm_and_the_time_spent_in_nemo(caplog, say, fake_nemo):
+def test_log_line_gives_the_delay_to_the_first_pcm_and_the_time_spent_in_the_engine(caplog, say, fake_engine):
     # Lecture des voix 120 ms, puis trois phrases à 150, 100 et 100 ms : le premier PCM arrive après 270 ms, et les
-    # appels à NeMo (voix comprises) en cumulent 470.
-    slow_nemo(fake_nemo, voices=0.12, speak=[0.15, 0.1, 0.1])
+    # appels au moteur (voix comprises) en cumulent 470.
+    slow_engine(fake_engine, voices=0.12, speak=[0.15, 0.1, 0.1])
     caplog.set_level(logging.INFO, logger="dictee")
     assert say(input="Un. Deux. Trois.").status_code == 200
     (line,) = log_lines(caplog)
-    first, nemo = (int(re.search(rf" {name}=(\d+) ", line).group(1)) for name in ("first_ms", "nemo_ms"))
+    first, engine = (int(re.search(rf" {name}=(\d+) ", line).group(1)) for name in ("first_ms", "engine_ms"))
     assert first >= 260  # la lecture des voix et la première phrase, pas les suivantes
-    assert nemo >= 450
-    assert nemo - first >= 180  # les deux phrases qui suivent le premier PCM
+    assert engine >= 450
+    assert engine - first >= 180  # les deux phrases qui suivent le premier PCM
 
 
-def test_log_line_of_a_failure_before_the_first_sound_has_no_first_pcm_but_the_time_spent_in_nemo(
-    caplog, say, fake_nemo
+def test_log_line_of_a_failure_before_the_first_sound_has_no_first_pcm_but_the_time_spent_in_the_engine(
+    caplog, say, fake_engine
 ):
-    slow_nemo(fake_nemo, voices=0, speak=[0.1])
-    real_speak = fake_nemo.speak
+    slow_engine(fake_engine, voices=0, speak=[0.1])
+    real_speak = fake_engine.speak
 
     async def failing_speak(text, *, voice, language):
         await real_speak(text, voice=voice, language=language)
         raise EngineUnavailable("down")
 
-    fake_nemo.speak = failing_speak
+    fake_engine.speak = failing_speak
     caplog.set_level(logging.INFO, logger="dictee")
     assert say().status_code == 502
     (line,) = log_lines(caplog)
-    assert re.search(r" first_ms=- nemo_ms=(\d+) status=502$", line)
-    assert int(re.search(r" nemo_ms=(\d+) ", line).group(1)) >= 90  # l'appel qui a échoué compte aussi
+    assert re.search(r" first_ms=- engine_ms=(\d+) status=502$", line)
+    assert int(re.search(r" engine_ms=(\d+) ", line).group(1)) >= 90  # l'appel qui a échoué compte aussi
 
 
 # --- Client qui raccroche ---
 
 
-class HoldingNemo(FakeNemo):
+class HoldingEngine(FakeEngine):
     """Rend les `answered` premières phrases aussitôt et retient les suivantes jusqu'à `released`.
 
     `cancelled` compte les attentes coupées : une synthèse en cours que la route abandonne.
@@ -818,8 +820,8 @@ def statuses(sent: list) -> list[int]:
 async def test_the_first_sentence_is_sent_before_the_next_one_is_synthesized(
     caplog, settings, fake_llm, service_headers
 ):
-    nemo = HoldingNemo(pcm=silence(0.5))
-    app = create_app(settings, engines=engines_of(nemo), http=fake_llm.http)
+    engine = HoldingEngine(pcm=silence(0.5))
+    app = create_app(settings, engines=engines_of(engine), http=fake_llm.http)
     body = json.dumps({"input": "Un. Deux. Trois."}).encode()
     sent: list = []
     caplog.set_level(logging.INFO, logger="dictee")
@@ -827,22 +829,22 @@ async def test_the_first_sentence_is_sent_before_the_next_one_is_synthesized(
         tg.start_soon(call_app, app, json_headers(service_headers, body), body, anyio.Event(), sent)
         await wait_until(lambda: audio_sent(sent), timeout=10)
         # Le son de la première phrase est parti, la deuxième se synthétise et la réponse n'est pas finie.
-        assert len(nemo.speak_calls) == 2
+        assert len(engine.speak_calls) == 2
         assert sent[-1].get("more_body") is True
-        nemo.released.set()
+        engine.released.set()
     assert statuses(sent) == [200]
     assert sent[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
-    assert [call["text"] for call in nemo.speak_calls] == ["Un.", "Deux.", "Trois."]
+    assert [call["text"] for call in engine.speak_calls] == ["Un.", "Deux.", "Trois."]
     (line,) = log_lines(caplog)
-    assert re.search(r" sentences=3 voice=Leo format=mp3 first_ms=\d+ nemo_ms=\d+ status=200$", line)
+    assert re.search(r" sentences=3 voice=Lucien format=mp3 first_ms=\d+ engine_ms=\d+ status=200$", line)
 
 
 @pytest.mark.anyio
 async def test_client_hanging_up_stops_the_synthesis_and_kills_ffmpeg(
     caplog, settings, fake_llm, service_headers, spawned
 ):
-    nemo = HoldingNemo(pcm=silence(0.5))
-    app = create_app(settings, engines=engines_of(nemo), http=fake_llm.http)
+    engine = HoldingEngine(pcm=silence(0.5))
+    app = create_app(settings, engines=engines_of(engine), http=fake_llm.http)
     body = json.dumps({"input": "Un. Deux. Trois. Quatre. Cinq."}).encode()
     hung_up = anyio.Event()
     sent: list = []
@@ -851,11 +853,11 @@ async def test_client_hanging_up_stops_the_synthesis_and_kills_ffmpeg(
     async with anyio.create_task_group() as tg:
         tg.start_soon(call_app, app, json_headers(service_headers, body), body, hung_up, sent)
         await wait_until(lambda: audio_sent(sent), timeout=10)
-        await wait_until(lambda: len(nemo.speak_calls) == 2)
+        await wait_until(lambda: len(engine.speak_calls) == 2)
         hung_up.set()
-        await wait_until(lambda: nemo.cancelled == 1)  # la synthèse en cours est abandonnée
+        await wait_until(lambda: engine.cancelled == 1)  # la synthèse en cours est abandonnée
         await wait_until(lambda: [process.returncode for process in spawned] == [-signal.SIGKILL])
-    assert len(nemo.speak_calls) == 2  # aucun appel pour les trois phrases suivantes
+    assert len(engine.speak_calls) == 2  # aucun appel pour les trois phrases suivantes
     # Les tubes de ffmpeg sont fermés sans attendre le ramasse-miettes.
     await wait_until(lambda: open_descriptors() <= descriptors)
     (line,) = log_lines(caplog)
@@ -868,8 +870,8 @@ async def test_closing_the_stream_stops_the_synthesis_and_kills_ffmpeg(
 ):
     # Starlette ne reprend pas toujours le générateur d'un client parti (une écriture refusée l'abandonne à son
     # dernier `yield`) : sa fermeture, par le ramasse-miettes, arrête alors la synthèse sans le filet de la réponse.
-    nemo = HoldingNemo(pcm=silence(0.5))
-    app = create_app(settings, engines=engines_of(nemo), http=fake_llm.http)
+    engine = HoldingEngine(pcm=silence(0.5))
+    app = create_app(settings, engines=engines_of(engine), http=fake_llm.http)
     body = json.dumps({"input": "Un. Deux. Trois. Quatre."}).encode()
 
     messages = [{"type": "http.request", "body": body, "more_body": False}]
@@ -884,11 +886,11 @@ async def test_closing_the_stream_stops_the_synthesis_and_kills_ffmpeg(
     response = await speech.speech(request)
     stream = response.body_iterator
     assert await anext(stream)  # le son de la première phrase
-    await wait_until(lambda: len(nemo.speak_calls) == 2)
+    await wait_until(lambda: len(engine.speak_calls) == 2)
     await stream.aclose()
-    await wait_until(lambda: nemo.cancelled == 1)
+    await wait_until(lambda: engine.cancelled == 1)
     await wait_until(lambda: [process.returncode for process in spawned] == [-signal.SIGKILL])
-    assert len(nemo.speak_calls) == 2
+    assert len(engine.speak_calls) == 2
     (line,) = log_lines(caplog)
     assert line.endswith("status=499")
 
@@ -897,19 +899,19 @@ async def test_closing_the_stream_stops_the_synthesis_and_kills_ffmpeg(
 async def test_client_hanging_up_during_the_first_sentence_is_a_499_without_audio(
     caplog, settings, fake_llm, service_headers, spawned
 ):
-    nemo = HoldingNemo(pcm=silence(0.5), answered=0)
-    app = create_app(settings, engines=engines_of(nemo), http=fake_llm.http)
+    engine = HoldingEngine(pcm=silence(0.5), answered=0)
+    app = create_app(settings, engines=engines_of(engine), http=fake_llm.http)
     body = json.dumps({"input": "Un. Deux. Trois."}).encode()
     hung_up = anyio.Event()
     sent: list = []
     caplog.set_level(logging.INFO, logger="dictee")
     async with anyio.create_task_group() as tg:
         tg.start_soon(call_app, app, json_headers(service_headers, body), body, hung_up, sent)
-        await wait_until(lambda: len(nemo.speak_calls) == 1)
+        await wait_until(lambda: len(engine.speak_calls) == 1)
         hung_up.set()
-        await wait_until(lambda: nemo.cancelled == 1)
+        await wait_until(lambda: engine.cancelled == 1)
     assert statuses(sent) == [499] and not audio_sent(sent)
-    assert len(nemo.speak_calls) == 1 and spawned == []  # ni deuxième appel, ni ffmpeg lancé
+    assert len(engine.speak_calls) == 1 and spawned == []  # ni deuxième appel, ni ffmpeg lancé
     (line,) = log_lines(caplog)
     assert line.endswith("status=499")
 
@@ -920,15 +922,15 @@ async def test_client_hanging_up_before_the_stream_starts_still_stops_the_synthe
 ):
     # Le client raccroche entre la création de la réponse et son premier octet : le générateur du flux ne démarre
     # jamais et ses `finally` ne courent pas. Seul le filet de la réponse arrête alors la synthèse et ffmpeg.
-    nemo = HoldingNemo(pcm=silence(0.5))
-    app = create_app(settings, engines=engines_of(nemo), http=fake_llm.http)
+    engine = HoldingEngine(pcm=silence(0.5))
+    app = create_app(settings, engines=engines_of(engine), http=fake_llm.http)
     body = json.dumps({"input": "Un. Deux. Trois."}).encode()
     hung_up = anyio.Event()
     sent: list = []
 
     async def hang_up_at_the_start(message):
         if message["type"] == "http.response.start":
-            await wait_until(lambda: len(nemo.speak_calls) == 2, timeout=10)  # l'encodage est en cours
+            await wait_until(lambda: len(engine.speak_calls) == 2, timeout=10)  # l'encodage est en cours
             hung_up.set()
             await anyio.sleep_forever()  # annulée ici, avant que le flux ait rien envoyé
 
@@ -936,19 +938,19 @@ async def test_client_hanging_up_before_the_stream_starts_still_stops_the_synthe
     async with anyio.create_task_group() as tg:
         headers = json_headers(service_headers, body)
         tg.start_soon(functools.partial(call_app, app, headers, body, hung_up, sent, hang_up_at_the_start))
-        await wait_until(lambda: nemo.cancelled == 1, timeout=10)
+        await wait_until(lambda: engine.cancelled == 1, timeout=10)
         await wait_until(lambda: [process.returncode for process in spawned] == [-signal.SIGKILL])
     assert [message["type"] for message in sent] == ["http.response.start"]
-    assert len(nemo.speak_calls) == 2
+    assert len(engine.speak_calls) == 2
     (line,) = log_lines(caplog)
     assert line.endswith("status=499")
 
 
 @pytest.mark.anyio
 async def test_client_hanging_up_during_the_body_is_not_an_error(
-    caplog, settings, fake_nemo, fake_llm, service_headers
+    caplog, settings, fake_engine, fake_llm, service_headers
 ):
-    app = create_app(settings, engines=engines_of(fake_nemo), http=fake_llm.http)
+    app = create_app(settings, engines=engines_of(fake_engine), http=fake_llm.http)
     body = json.dumps({"input": "Bonjour."}).encode()
     hung_up = anyio.Event()
     hung_up.set()
@@ -957,7 +959,7 @@ async def test_client_hanging_up_during_the_body_is_not_an_error(
     with anyio.fail_after(2):
         await call_app(app, json_headers(service_headers, body), body[:5], hung_up, sent, complete=False)
     assert statuses(sent) == [499]
-    assert fake_nemo.calls == []
+    assert fake_engine.calls == []
     (line,) = log_lines(caplog)
     assert line.endswith("status=499")
 
@@ -973,11 +975,11 @@ def voice_server():
 
 
 @pytest.fixture
-def voice_client(settings, fake_nemo, fake_llm, voice_server):
+def voice_client(settings, fake_engine, fake_llm, voice_server):
     """Client HTTP d'une app dont la voix vient du faux serveur de voix ; `default_voice` vaut `Lucien`."""
     tts = OpenAISpeech("http://phonon.test", voice_server.http, sample_rate=VOICE_RATE, max_concurrent=1)
     settings = dataclasses.replace(settings, default_voice="Lucien")
-    app = create_app(settings, engines=Engines(stt=fake_nemo, live=fake_nemo, tts=tts), http=fake_llm.http)
+    app = create_app(settings, engines=Engines(stt=fake_engine, live=fake_engine, tts=tts), http=fake_llm.http)
     with TestClient(app, base_url="https://testserver") as test_client:
         yield test_client
 

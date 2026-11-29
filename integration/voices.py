@@ -1,15 +1,16 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["httpx==0.28.1", "websockets==17.4"]
+# dependencies = ["httpx==0.28.1"]
 # ///
-"""Fait dire la même phrase par chacune des cinq voix de Magpie, pour choisir la voix par défaut (tâche 14).
+"""Fait dire la même phrase par chacune des voix du serveur de voix, pour choisir la voix par défaut.
 
-Prérequis : `make integration` (dictee répond sur http://127.0.0.1:18000).
-Usage : uv run --script integration/voices.py [--no-open]
+Prérequis : `make integration` (dictee répond sur http://127.0.0.1:18000 et le serveur de voix sur
+http://127.0.0.1:18003). Usage : uv run --script integration/voices.py [--no-open]
 
-Le script appelle `POST /v1/audio/speech` de dictee en `mp3` avec la clé de service (`OPENWEBUI_SERVICE_KEY` de
-l'environnement, sinon du `.env`, jamais affichée), écrit `.integration/voices/<Voix>.mp3` et ouvre le dossier avec `open` (macOS), sauf avec `--no-open`.
-Chaque ligne donne la taille du fichier et la durée de la synthèse.
+Le script lit la liste des voix sur `GET /v1/audio/voices` du serveur de voix, puis appelle `POST /v1/audio/speech` de
+dictee en `mp3` avec la clé de service (`OPENWEBUI_SERVICE_KEY` de l'environnement, sinon du `.env`, jamais affichée).
+Il écrit `.integration/voices/<Voix>.mp3` et ouvre le dossier avec `open` (macOS), sauf avec `--no-open`. Chaque ligne
+donne la taille du fichier et la durée de la synthèse.
 """
 
 from __future__ import annotations
@@ -23,12 +24,11 @@ from pathlib import Path
 import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import nemo_rt  # noqa: E402
+import common  # noqa: E402
 
-ROOT = nemo_rt.ROOT
-OUT = ROOT / ".integration" / "voices"
+OUT = common.ROOT / ".integration" / "voices"
 BASE_URL = "http://127.0.0.1:18000"
-VOICES = ["John", "Sofia", "Aria", "Jason", "Leo"]
+VOICE_URL = "http://127.0.0.1:18003"
 TEXT = "Bonjour, voici la voix qui lira vos textes. Elle servira aussi au mode appel d'Open WebUI."
 # Début d'un mp3 : une étiquette ID3, ou une trame MPEG couche 3.
 MP3_SIGNATURES = (b"ID3", b"\xff\xfb", b"\xff\xf3")
@@ -39,11 +39,12 @@ def main() -> int:
     parser.add_argument("--no-open", action="store_true", help="n'ouvre pas le dossier à la fin")
     args = parser.parse_args()
 
-    headers = {"Authorization": f"Bearer {nemo_rt.env_value('OPENWEBUI_SERVICE_KEY')}"}
+    voices = httpx.get(f"{VOICE_URL}/v1/audio/voices", timeout=10).raise_for_status().json()["voices"]
+    headers = {"Authorization": f"Bearer {common.env_value('OPENWEBUI_SERVICE_KEY')}"}
     OUT.mkdir(parents=True, exist_ok=True)
     failed = False
     with httpx.Client(base_url=BASE_URL, headers=headers, timeout=httpx.Timeout(300.0, connect=10.0)) as http:
-        for voice in VOICES:
+        for voice in voices:
             started = time.monotonic()
             response = http.post("/v1/audio/speech", json={"input": TEXT, "voice": voice, "response_format": "mp3"})
             seconds = time.monotonic() - started

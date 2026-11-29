@@ -1,4 +1,4 @@
-"""Étiquettes des personnes que la session temps réel de NeMo marque sur les mots, puis regroupement en segments."""
+"""Étiquettes des personnes que le moteur marque sur les mots, puis regroupement en segments."""
 
 from collections.abc import Sequence
 from dataclasses import replace
@@ -10,14 +10,14 @@ from dictee.types import Segment, Word
 
 
 def _label(index: int) -> str:
-    """Étiquette de la personne de rang `index` : A à Z, puis S27, S28... (NeMo ne sépare pas plus de 8 voix)."""
+    """Étiquette de la personne de rang `index` : A à Z, puis S27, S28..."""
     return ascii_uppercase[index] if index < len(ascii_uppercase) else f"S{index + 1}"
 
 
 def label_speakers(words: Sequence[Word]) -> list[Word]:
     """Renvoie les mots avec leur personne en A, B, C..., sans toucher à ceux reçus.
 
-    Les personnes brutes de NeMo deviennent A, B, C dans l'ordre de leur première apparition parmi les mots. Un mot
+    Les personnes brutes du moteur deviennent A, B, C dans l'ordre de leur première apparition parmi les mots. Un mot
     sans personne prend celle du mot précédent ; les premiers mots, sans personne avant eux, prennent la première qui
     apparaît ensuite. Quand aucun mot n'a de personne, tous sont de A.
     """

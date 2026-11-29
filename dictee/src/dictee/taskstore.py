@@ -94,42 +94,43 @@ def new_task_id(now_ms: int | None = None) -> str:
 class TaskParams:
     """Réglages figés à la création d'une tâche : une reprise travaille avec eux, pas avec ceux du compte à ce moment.
 
-    `language` est au format NeMo (`fr-FR`). `instructions` n'est rempli que pour `Mode.CLEAN`.
+    `language` est le code que le moteur reçoit (`fr` ou `auto`) ; une tâche créée avant la sortie de NeMo garde un
+    code régional (`fr-FR`), que les adaptateurs ramènent au code ISO. `instructions` n'est rempli que pour
+    `Mode.CLEAN`.
     """
 
     language: str
     mode: Mode
     glossary: tuple[GlossaryEntry, ...]
-    boost: float
     instructions: str | None
 
     def digest(self) -> str:
-        """SHA-256 hexadécimal du JSON trié des cinq champs : deux envois qui le partagent se traitent de même."""
+        """SHA-256 hexadécimal du JSON trié des quatre champs : deux envois qui le partagent se traitent de même."""
         fields = {
             "language": self.language,
             "mode": self.mode.value,
             "glossary": _glossary_json(self.glossary),
-            "boost": float(self.boost),
             "instructions": self.instructions,
         }
         return hashlib.sha256(_dump(fields).encode()).hexdigest()
 
 
 def _params_json(params: TaskParams) -> str:
-    """JSON de la colonne `params` : le glossaire (termes et déformations), la force et les consignes.
+    """JSON de la colonne `params` : le glossaire (termes et déformations) et les consignes.
 
     La langue et le mode ont chacun leur colonne.
     """
-    return _dump(
-        {"glossary": _glossary_json(params.glossary), "boost": float(params.boost), "instructions": params.instructions}
-    )
+    return _dump({"glossary": _glossary_json(params.glossary), "instructions": params.instructions})
 
 
 def _params(language: str, mode: str, stored: str) -> TaskParams:
-    """Reforme les réglages d'après les colonnes `language`, `mode` et `params`."""
+    """Reforme les réglages d'après les colonnes `language`, `mode` et `params`.
+
+    Le JSON d'une tâche créée avant la sortie de NeMo porte aussi `boost`, la force du glossaire, qui n'est plus lue.
+    """
     fields = json.loads(stored)
     glossary = tuple(GlossaryEntry(item["term"], tuple(item["heard_as"])) for item in fields["glossary"])
-    return TaskParams(language, Mode(mode), glossary, fields["boost"], fields["instructions"])
+    return TaskParams(language, Mode(mode), glossary, fields["instructions"])
 
 
 @dataclass(frozen=True)
