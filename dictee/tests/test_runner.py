@@ -162,6 +162,60 @@ async def test_a_turn_gives_its_place_back_on_an_error_or_a_cancellation():
         assert not lane.full
 
 
+# Le moteur qui traite encore une requête abandonnée.
+
+
+async def test_a_long_task_stays_queued_until_the_engine_has_settled(services, held):
+    # Une réunion annulée continue dans le moteur : la suivante n'y entre qu'une fois ce travail fini.
+    settled = asyncio.Event()
+    runner = await runner_for(services, LongLane(3, settled=settled.wait), held)
+    task = long_task(services)
+    runner.submit(task, None)
+    await asyncio.sleep(0.05)
+    assert held.started == []
+    assert services.store.get(task.id).status is TaskStatus.QUEUED
+    settled.set()
+    await wait_until(lambda: held.started == [task.id])
+
+
+async def test_a_short_task_does_not_wait_for_the_engine_to_settle(services, held):
+    runner = await runner_for(services, LongLane(3, settled=asyncio.Event().wait), held)
+    short = short_task(services)
+    runner.submit(short, None)
+    await wait_until(lambda: short.id in held.started)
+
+
+async def test_a_long_task_cancelled_while_the_engine_settles_gives_its_place_back(services, held):
+    lane = LongLane(0, settled=asyncio.Event().wait)
+    runner = await runner_for(services, lane, held)
+    task = long_task(services)
+    runner.submit(task, lane.reserve())
+    await asyncio.sleep(0.05)
+    assert lane.full
+    with anyio.fail_after(2):
+        record = await runner.cancel(task.id)
+    assert record.status is TaskStatus.CANCELLED and held.started == []
+    assert not lane.full
+
+
+async def test_the_next_long_task_waits_for_the_engine_after_the_running_one_is_cancelled(services, held):
+    settled = asyncio.Event()
+    settled.set()
+    lane = LongLane(3, settled=settled.wait)
+    runner = await runner_for(services, lane, held)
+    first, second = long_task(services), long_task(services)
+    runner.submit(first, None)
+    runner.submit(second, None)
+    await wait_until(lambda: held.started == [first.id])
+    settled.clear()  # l'annulation laisse la requête de `first` au moteur
+    with anyio.fail_after(2):
+        await runner.cancel(first.id)
+    await asyncio.sleep(0.05)
+    assert held.started == [first.id]
+    settled.set()
+    await wait_until(lambda: held.started == [first.id, second.id])
+
+
 # Le lancement des tâches.
 
 
