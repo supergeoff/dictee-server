@@ -294,7 +294,7 @@ Cette tâche est une mesure. Son résultat décide si la Task 8 se construit tel
 - [x] **Step 1 : mettre à jour `README.md`** : les moteurs et les trois variables, le glossaire porté par dictee, le rythme des deltas d'un fichier en flux, les voix, et les licences (liste de la spec, « Ce qui reste au constructeur »).
 - [x] **Step 2 : mettre à jour `AGENTS.md`** : les principes parlent des moteurs par rôle et non plus de NeMo seul, la commande `make integration` demande `CRISPASR_VERSION`, et les specs en cours citent la spec du 28 novembre.
 - [x] **Step 3 : commit** « Documente les moteurs par rôle ».
-- [ ] **Step 4 : [accord] pousser la branche et ouvrir la PR.** Geoff relit et fusionne. La fusion ne déploie rien.
+- [x] **Step 4 : [accord] pousser la branche et ouvrir la PR.** Geoff relit et fusionne. La fusion ne déploie rien.
 
 ### Task 12 : le catalogue de l'updater
 
@@ -333,14 +333,22 @@ Cette tâche ne commence qu'après le feu vert de Geoff sur ses essais.
 - Delete: `dictee/src/dictee/engines/nemo.py`, `dictee/tests/test_engine_nemo.py`, `nemo/`, `integration/check_nemo.py`, `integration/nemo_rt.py`, `integration/boost.py`
 - Modify: `dictee/src/dictee/settings.py`, `engines/__init__.py`, `modes.py`, `dictee/tests/fakes.py`, `compose.integration.yaml`, `Makefile`, `README.md`, `AGENTS.md`, `docs/superpowers/specs/2026-10-31-dictee-server-design.md`
 
-- [ ] **Step 1 : tests qui échouent** : `test_engines_default_to_crispasr_and_openai` (les valeurs par défaut des trois variables deviennent `crispasr`, `crispasr-stream`, `openai`) et `test_nemo_is_not_an_engine` (`STT_ENGINE=nemo` lève `ValueError`).
-- [ ] **Step 2 : retirer** l'adaptateur, ses tests, `FakeNemo` (remplacé dans `conftest.py` par les faux moteurs des Tasks 6 à 9), les réglages `NEMO_*` et `GLOSSARY_BOOST`, `to_nemo_language` (les points d'appel passent un code ISO), le dossier `nemo/` et les services `nemo` et `models` du compose de test.
-- [ ] **Step 3 : lancer** `make test` puis `CRISPASR_VERSION=0.8.55 make integration`. Attendu : tout passe.
-- [ ] **Step 4 : mettre à jour** `README.md`, `AGENTS.md` et les sections « moteur » de la spec de référence, puis commit « Retire NeMo-Speech.cpp ».
-- [ ] **Step 5 : [accord] PR**, fusion par Geoff.
-- [ ] **Step 6 : [accord] Dokploy** : retirer le service `nemo`, l'ancien service `models`, les variables `NEMO_*` et `GLOSSARY_BOOST` et l'argument `NEMO_VERSION`, redéployer et vérifier que les services restants sont sains.
+- [x] **Step 1 : tests qui échouent** : `test_engines_default_to_crispasr_and_openai` (les valeurs par défaut des trois variables deviennent `crispasr`, `crispasr-stream`, `openai`) et `test_nemo_is_not_an_engine` (`STT_ENGINE=nemo` lève `ValueError`).
+- [x] **Step 2 : retirer** l'adaptateur, ses tests, `FakeNemo` (remplacé dans `conftest.py` par les faux moteurs des Tasks 6 à 9), les réglages `NEMO_*` et `GLOSSARY_BOOST`, `to_nemo_language` (les points d'appel passent un code ISO), le dossier `nemo/` et les services `nemo` et `models` du compose de test.
+- [x] **Step 3 : lancer** `make test` puis `CRISPASR_VERSION=0.8.55 make integration`. Attendu : tout passe.
+- [x] **Step 4 : mettre à jour** `README.md`, `AGENTS.md` et les sections « moteur » de la spec de référence, puis commit « Retire NeMo-Speech.cpp ».
+- [x] **Step 5 : [accord] PR**, fusion par Geoff.
+- [x] **Step 6 : [accord] Dokploy** : retirer le service `nemo`, l'ancien service `models`, les variables `NEMO_*` et `GLOSSARY_BOOST` et l'argument `NEMO_VERSION`, redéployer et vérifier que les services restants sont sains.
 - [ ] **Step 7 : [accord] supprimer le volume des modèles de NeMo**, après avoir décrit le volume et sa taille à Geoff.
-- [ ] **Step 8 : [accord] retirer la pin `NEMO_VERSION`** du catalogue de l'updater (PR sur `dokployconfig`).
+- [x] **Step 8 : [accord] retirer la pin `NEMO_VERSION`** du catalogue de l'updater (PR sur `dokployconfig`).
+
+**Suite donnée (29 novembre 2026).** Geoff a donné son feu vert après ses essais. Cinq écarts ou précisions sur les étapes ci-dessus :
+
+- Le faux moteur des tests de routes n'est pas remplacé par les faux serveurs : il est renommé `FakeEngine`. Il n'a jamais simulé le protocole de NeMo, c'est un faux des trois rôles que les tests pilotent finement, et les faux serveurs restent utilisés là où ils l'étaient.
+- L'étape 3 s'est jouée sur une machine x86_64 où le réseau de compose échoue sous podman : les images ont été construites par `make integration`, puis lancées dans un pod. `make test` donne 1314 tests, `integration/check_crispasr.py` 4 contrôles sur 4 et `integration/run.py` 18 sur 18. Sous podman, `docker stats --no-stream` rend le CPU moyen depuis le démarrage du conteneur : les contrôles qui attendent le repos du moteur demandent là un relevé instantané.
+- L'étape 6 a précédé la fusion du code : le code de `main` ne construisait le client NeMo que si un rôle le choisissait, donc le compose de Dokploy a pu perdre ses services `nemo` et `models` sans attendre.
+- L'étape 7 reste ouverte : aucun des accès de l'exécutant ne permet de supprimer un volume sur le serveur. La commande revient à Geoff : `docker volume rm ai-dictee-tltwgv_nemo-models`.
+- L'étape 8 a aussi ajouté à l'updater un champ `hold`, qui tient le commit de speech-to-speech hors de « À examiner » jusqu'à une release plus récente que la 1.1.0.
 
 ### Task 15 : le speech to speech en local, à l'essai
 
@@ -354,7 +362,7 @@ Le service `conversation` ne change pas dans cette tâche.
 
 ### Task 16 : clôture
 
-- [ ] **Step 1 : [accord] supprimer le compose temporaire `dictee-bench`** de Dokploy et son volume.
+- [x] **Step 1 : [accord] supprimer le compose temporaire `dictee-bench`** de Dokploy et son volume.
 - [x] **Step 2 : effacer les fichiers de travail** : le dossier `.scratch-voix` du dépôt, le dossier `dictee-bench` de la devbox (qui contient des extraits audio de travail) et les copies de l'enregistrement du banc.
-- [ ] **Step 3 : archiver le plan** : `git mv docs/superpowers/plans/2026-11-28-moteurs-audio.md docs/archive/`, commit « Archive le plan des moteurs audio ».
-- [ ] **Step 4 : inscrire dans DIC-29** le bilan : les mesures finales, ce qui a été retiré, et ce qui reste ouvert s'il en reste.
+- [x] **Step 3 : archiver le plan** : `git mv docs/superpowers/plans/2026-11-28-moteurs-audio.md docs/archive/`, commit « Archive le plan des moteurs audio ».
+- [x] **Step 4 : inscrire dans DIC-29** le bilan : les mesures finales, ce qui a été retiré, et ce qui reste ouvert s'il en reste.
