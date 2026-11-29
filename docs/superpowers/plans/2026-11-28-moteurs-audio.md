@@ -300,9 +300,9 @@ Cette tâche est une mesure. Son résultat décide si la Task 8 se construit tel
 
 **Dépôt :** `dokployconfig`, branche `feat/dictee-moteurs-audio`.
 
-- [ ] **Step 1 : lire** `updater/catalog.json` et la façon dont `NEMO_VERSION` et l'image du service `conversation` y sont inscrites.
-- [ ] **Step 2 : ajouter** la pin `CRISPASR_VERSION` (releases GitHub de `CrispStrobe/CrispASR`) et l'image `ghcr.io/gradium-ai/ptts-openai-server`, en suivant les tests du dépôt.
-- [ ] **Step 3 : [accord] ouvrir la PR.** Geoff fusionne.
+- [x] **Step 1 : lire** `updater/catalog.json` et la façon dont `NEMO_VERSION` et l'image du service `conversation` y sont inscrites.
+- [x] **Step 2 : ajouter** la pin `CRISPASR_VERSION` (releases GitHub de `CrispStrobe/CrispASR`) et l'image `ghcr.io/gradium-ai/ptts-openai-server`, en suivant les tests du dépôt.
+- [x] **Step 3 : [accord] ouvrir la PR.** Geoff fusionne.
 
 ### Task 13 : le compose de Dokploy et la bascule
 
@@ -317,13 +317,13 @@ Toutes les écritures de cette tâche demandent l'accord de Geoff. Les lectures 
 - **Fils de calcul.** Deux sessions de direct à 4 fils et le serveur CrispASR à 4 fils dépassent les 6 vCPU de la sidebox. `LIVE_THREADS` et `LIVE_STREAM_ARGS` se règlent donc à la mesure ; par exemple, `--stream-partial-decode-ms 2000` a été essayé avec succès sur une machine lente.
 - **Vérifications à faire après la bascule.** Il faut lancer une transcription réelle, parce que `/health` de CrispASR se lit sans clé et qu'une clé fausse ne se voit qu'à la première requête. Il faut aussi lancer une dictée en direct, parce que dictee démarre sain même sans le volume des modèles. Il faut vérifier que les apps ferment le WebSocket après chaque dictée, parce qu'une connexion garde sa place et son processus jusqu'à sa fermeture. Il faut enfin transcrire une réunion de plus d'une heure avec locuteurs, pour la mémoire et la durée.
 
-- [ ] **Step 1 : relever l'état de départ** : la mémoire disponible de la sidebox, les empreintes de l'environnement des conteneurs `dictee`, `nemo`, `conversation` et `conversation-gate`, et le compose actuel gardé pour le retour arrière.
-- [ ] **Step 2 : [accord] ajouter les services** `crispasr-models`, `crispasr` et `phonon`, les arguments de build `CRISPASR_VERSION`, le volume des modèles monté en lecture seule dans `dictee`, et les variables du tableau de la spec. `CRISPASR_API_KEYS` reçoit une valeur aléatoire générée sur place. `HF_TOKEN` est copié depuis Bitwarden dans le `.env` par le script, sans jamais être affiché. Les trois variables de moteur restent sur `nemo`.
-- [ ] **Step 3 : redéployer et vérifier** : les six services sont sains, l'environnement de `nemo`, `conversation` et `conversation-gate` n'a pas changé (empreintes), et la mémoire disponible est relevée. Si elle ne suffit pas, appliquer l'ordre de la spec : `LIVE_MAX_SESSIONS=1`, puis un seul worker CrispASR.
-- [ ] **Step 4 : [accord] basculer** : `STT_ENGINE=crispasr`, `LIVE_ENGINE=crispasr-stream`, `TTS_ENGINE=openai`, `DEFAULT_VOICE=Lucien`, puis redémarrer `dictee`.
-- [ ] **Step 5 : mesurer à travers dictee** et inscrire dans DIC-29 : une tâche `dictee-diarize` sur les 5 minutes du banc (temps, RTF, RAM et CPU du service `crispasr`, nombre de personnes), une dictée en direct (délai du texte partiel et du texte final, RAM et CPU de `dictee`), la phrase lue (temps avant le premier son, temps total, RAM de `phonon`), et le délai d'une dictée courte lancée pendant une tâche longue.
-- [ ] **Step 6 : mesurer une réunion longue** : une tâche avec locuteurs sur un enregistrement de plus d'une heure. Si la mémoire de `crispasr` dépasse sa limite, **s'arrêter et rapporter à Geoff** avec la mesure.
-- [ ] **Step 7 : rendre la main à Geoff** pour ses essais : une réunion depuis dictee-app, une dictée dans Dictate, la dictée et la lecture à voix haute d'Open WebUI. Le retour arrière tient en trois variables remises sur `nemo`.
+- [x] **Step 1 : relever l'état de départ** : la mémoire disponible de la sidebox, les empreintes de l'environnement des conteneurs `dictee`, `nemo`, `conversation` et `conversation-gate`, et le compose actuel gardé pour le retour arrière.
+- [x] **Step 2 : [accord] ajouter les services** `crispasr-models`, `crispasr` et `phonon`, les arguments de build `CRISPASR_VERSION`, le volume des modèles monté en lecture seule dans `dictee`, et les variables du tableau de la spec. `CRISPASR_API_KEYS` reçoit une valeur aléatoire générée sur place. `HF_TOKEN` est copié depuis Bitwarden dans le `.env` par le script, sans jamais être affiché. Les trois variables de moteur restent sur `nemo`.
+- [x] **Step 3 : redéployer et vérifier** : les six services sont sains, l'environnement de `nemo`, `conversation` et `conversation-gate` n'a pas changé (empreintes), et la mémoire disponible est relevée. Si elle ne suffit pas, appliquer l'ordre de la spec : `LIVE_MAX_SESSIONS=1`, puis un seul worker CrispASR.
+- [x] **Step 4 : [accord] basculer** : `STT_ENGINE=crispasr`, `LIVE_ENGINE=crispasr-stream`, `TTS_ENGINE=openai`, `DEFAULT_VOICE=Lucien`, puis redémarrer `dictee`.
+- [x] **Step 5 : mesurer à travers dictee** et inscrire dans DIC-29 : une tâche `dictee-diarize` sur les 5 minutes du banc (temps, RTF, RAM et CPU du service `crispasr`, nombre de personnes), une dictée en direct (délai du texte partiel et du texte final, RAM et CPU de `dictee`), la phrase lue (temps avant le premier son, temps total, RAM de `phonon`), et le délai d'une dictée courte lancée pendant une tâche longue.
+- [x] **Step 6 : mesurer une réunion longue** : une tâche avec locuteurs sur un enregistrement de plus d'une heure. Si la mémoire de `crispasr` dépasse sa limite, **s'arrêter et rapporter à Geoff** avec la mesure.
+- [x] **Step 7 : rendre la main à Geoff** pour ses essais : une réunion depuis dictee-app, une dictée dans Dictate, la dictée et la lecture à voix haute d'Open WebUI. Le retour arrière tient en trois variables remises sur `nemo`.
 
 ### Task 14 : la sortie de NeMo
 
@@ -346,13 +346,15 @@ Cette tâche ne commence qu'après le feu vert de Geoff sur ses essais.
 
 Le service `conversation` ne change pas dans cette tâche.
 
-- [ ] **Step 1 : mesurer** depuis la sidebox, sur cinq essais, le délai d'une transcription courte par dictee (`POST /v1/audio/transcriptions`, modèle `dictee`, une phrase de 5 s) et le temps avant le premier son d'une phrase par `POST /v1/audio/speech`.
-- [ ] **Step 2 : comparer** aux délais des alias hébergés `transcribe` et `speech`, relevés par `s2s/probe_litellm.py`.
-- [ ] **Step 3 : rapporter à Geoff** les deux séries de délais. Il décide s'il veut un chantier pour faire passer le mode conversation par dictee.
+**Suite donnée.** Les mesures ont été prises depuis une machine de développement, par l'adresse publique. Geoff a ensuite décidé de brancher le service `conversation` directement sur le serveur CrispASR et sur le serveur de voix, sans dictee : le constat « Mode conversation sur les moteurs locaux » de la spec et `s2s/README.md` le décrivent.
+
+- [x] **Step 1 : mesurer** depuis la sidebox, sur cinq essais, le délai d'une transcription courte par dictee (`POST /v1/audio/transcriptions`, modèle `dictee`, une phrase de 5 s) et le temps avant le premier son d'une phrase par `POST /v1/audio/speech`.
+- [x] **Step 2 : comparer** aux délais des alias hébergés `transcribe` et `speech`, relevés par `s2s/probe_litellm.py`.
+- [x] **Step 3 : rapporter à Geoff** les deux séries de délais. Il décide s'il veut un chantier pour faire passer le mode conversation par dictee.
 
 ### Task 16 : clôture
 
 - [ ] **Step 1 : [accord] supprimer le compose temporaire `dictee-bench`** de Dokploy et son volume.
-- [ ] **Step 2 : effacer les fichiers de travail** : le dossier `.scratch-voix` du dépôt, le dossier `dictee-bench` de la devbox (qui contient des extraits audio de travail) et les copies de l'enregistrement du banc.
+- [x] **Step 2 : effacer les fichiers de travail** : le dossier `.scratch-voix` du dépôt, le dossier `dictee-bench` de la devbox (qui contient des extraits audio de travail) et les copies de l'enregistrement du banc.
 - [ ] **Step 3 : archiver le plan** : `git mv docs/superpowers/plans/2026-11-28-moteurs-audio.md docs/archive/`, commit « Archive le plan des moteurs audio ».
 - [ ] **Step 4 : inscrire dans DIC-29** le bilan : les mesures finales, ce qui a été retiré, et ce qui reste ouvert s'il en reste.
