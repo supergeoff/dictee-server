@@ -11,6 +11,7 @@ from email.parser import BytesParser
 from email.policy import default
 from pathlib import Path
 
+import anyio
 import httpx
 
 from dictee.engines import Engines
@@ -182,6 +183,8 @@ class FakeEngine:
         self.pcm = pcm
         self.error = error
         self.release = release
+        # `settled` attend cet événement quand un test le pose : le moteur traite encore une requête abandonnée.
+        self.settling: anyio.Event | None = None
         self.after = after
         self.chunks = (CHUNK,) if chunks is None else tuple(chunks)
         self.ready_answers = (True,) if ready_answers is None else tuple(ready_answers)
@@ -294,6 +297,10 @@ class FakeEngine:
             raise chunk
         return chunk
 
+    async def settled(self) -> None:
+        if self.settling is not None:
+            await self.settling.wait()
+
     async def ready(self) -> bool:
         self.calls.append({"ready": True})
         return self.ready_answers[min(len(self.ready_calls), len(self.ready_answers)) - 1]
@@ -364,6 +371,7 @@ class FakeCrispasr:
         self.health_statuses = [200]
         self.transcription_statuses = [200]
         self.transcription_delay = 0.0  # secondes que la transcription met à répondre
+        self.answered = 0  # transcriptions menées jusqu'à leur réponse ; une requête coupée avant n'y compte pas
         self.requests: list[dict] = []
         self.http = httpx.AsyncClient(transport=httpx.MockTransport(self._serve))
 
@@ -373,8 +381,10 @@ class FakeCrispasr:
 
     async def _serve(self, request: httpx.Request) -> httpx.Response:
         response = self._handle(request)
-        if request.url.path == "/v1/audio/transcriptions" and self.transcription_delay:
-            await asyncio.sleep(self.transcription_delay)
+        if request.url.path == "/v1/audio/transcriptions":
+            if self.transcription_delay:
+                await asyncio.sleep(self.transcription_delay)
+            self.answered += 1
         return response
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
