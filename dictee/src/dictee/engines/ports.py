@@ -34,8 +34,10 @@ class FileTranscriber(Protocol):
     """Transcription d'un fichier WAV PCM16 mono 16 kHz, d'un seul bloc ou par morceaux.
 
     `speakers` dit si le moteur marque les personnes (`Word.speaker`). `language` est le code que
-    `dictee.modes.to_nemo_language` produit (`fr-FR` ou `auto`). `on_progress`, s'il est donné, reçoit les secondes
-    d'audio déjà traitées (et non une fraction) : l'appelant les rapporte lui-même à la durée du fichier.
+    `dictee.modes.to_engine_language` produit : un code ISO-639-1 (`fr`), ou `auto` quand aucune langue n'est imposée.
+    `phrases` porte les termes du glossaire, pour un moteur qui sait renforcer leur reconnaissance. `on_progress`, s'il
+    est donné, reçoit les secondes d'audio déjà traitées (et non une fraction) : l'appelant les rapporte lui-même à la
+    durée du fichier.
     """
 
     speakers: bool
@@ -46,7 +48,6 @@ class FileTranscriber(Protocol):
         *,
         language: str,
         phrases: Sequence[str],
-        boost: float,
         speakers: bool = False,
         partials: bool = False,
         on_progress: Callable[[float], None] | None = None,
@@ -54,7 +55,7 @@ class FileTranscriber(Protocol):
         """Transcrit `wav` et rend un `Final` par phrase, avec des `Partial` si `partials` est vrai."""
         ...
 
-    async def transcribe_chunk(self, wav: bytes, *, language: str, phrases: Sequence[str], boost: float) -> Final:
+    async def transcribe_chunk(self, wav: bytes, *, language: str, phrases: Sequence[str]) -> Final:
         """Transcrit un morceau d'audio donné en octets WAV et rend son `Final`."""
         ...
 
@@ -99,7 +100,6 @@ class LiveTranscriber(Protocol):
         sample_rate: int,
         language: str,
         phrases: Sequence[str],
-        boost: float,
         endpointing_ms: int | None = None,
     ) -> AbstractAsyncContextManager[LiveSession]:
         """Ouvre une session de dictée en direct, fermée à la sortie du bloc `async with`."""

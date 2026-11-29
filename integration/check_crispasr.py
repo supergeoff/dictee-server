@@ -10,7 +10,7 @@ http://127.0.0.1:18003). Usage : uv run --script integration/check_crispasr.py [
 L'audio d'essai n'est pas un fichier du dépôt : le serveur de voix de phonon dit deux phrases neutres, que le script
 rééchantillonne à 16 kHz. La clé du serveur est la première de `CRISPASR_API_KEYS`, lue dans le `.env` (jamais
 affichée). Aucun contrôle n'affiche de texte transcrit : seuls des comptes et des durées sont imprimés.
-Chaque contrôle affiche une ligne `OK` ou `ÉCHEC`. Ce script remplace `check_nemo.py` à la tâche 14.
+Chaque contrôle affiche une ligne `OK` ou `ÉCHEC`.
 """
 
 from __future__ import annotations

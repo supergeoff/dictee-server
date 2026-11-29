@@ -11,14 +11,14 @@ FAILURES = [
 
 
 @pytest.mark.parametrize("error,status,error_type,code", FAILURES)
-def test_nemo_failure_is_a_429_when_nemo_is_busy_and_a_502_otherwise(error, status, error_type, code):
+def test_engine_failure_is_a_429_when_the_engine_is_busy_and_a_502_otherwise(error, status, error_type, code):
     failure = engine_failure(error)
     assert isinstance(failure, ApiError)
     assert (failure.status, failure.type, failure.code, failure.param) == (status, error_type, code, None)
     assert str(error) not in failure.message
 
 
-def test_nemo_errors_catches_every_failure_of_nemo():
+def test_engine_errors_catches_every_failure_of_the_engine():
     assert set(ENGINE_ERRORS) == {EngineOverloaded, EngineUnavailable, EngineError}
     assert all(isinstance(error, ENGINE_ERRORS) for error, *_ in FAILURES)
     assert not isinstance(RuntimeError("other"), ENGINE_ERRORS)

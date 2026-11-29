@@ -5,10 +5,6 @@
 # dépôt. Si l'une manque, le script s'arrête en la nommant avant d'écrire quoi que ce soit.
 # Moteurs : transcription de fichier par CrispASR, dictée en direct par un processus CrispASR que dictee lance pour
 # chaque session (LIVE_ENGINE=crispasr-stream, modèle LIVE_MODEL_PATH), voix par phonon (serveur compatible OpenAI).
-# Aucun rôle ne passe plus par NeMo : dictee ne lit plus NEMO_API_KEY. Les lignes NEMO_* restent parce que
-# `make nemo-up` démarre encore le service nemo avec ce .env, et que nemo/serve.sh exige NEMO_API_KEY,
-# NEMO_ASR_THREADS et NEMO_TTS_THREADS ; elles partiront avec NeMo. Un .env n'accepte pas de commentaire : ce constat
-# vit ici.
 set -eu
 
 for name in HF_TOKEN PTTS_MODEL; do
@@ -41,10 +37,6 @@ LITELLM_API_KEY=sk-test-not-a-real-key
 LITELLM_URL=http://127.0.0.1:9
 LIVE_ENGINE=crispasr-stream
 LIVE_MODEL_PATH=/models/current/asr.gguf
-NEMO_API_KEY=$(openssl rand -hex 32)
-NEMO_ASR_THREADS=4
-NEMO_TTS_NO_CFG=false
-NEMO_TTS_THREADS=4
 OIDC_CLIENT_ID=dictee-test
 OIDC_CLIENT_SECRET=not-a-real-secret
 OIDC_ISSUER=http://127.0.0.1:9

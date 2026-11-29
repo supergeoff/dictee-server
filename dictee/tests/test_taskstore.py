@@ -57,21 +57,19 @@ def test_a_clock_that_does_not_fit_in_48_bits_is_refused(now_ms):
         new_task_id(now_ms)
 
 
-def test_the_digest_follows_the_glossary_the_boost_and_the_instructions():
+def test_the_digest_follows_the_glossary_and_the_instructions():
     assert RAW.digest() == replace(RAW).digest()
     assert RAW.digest() != replace(RAW, glossary=(GlossaryEntry("Sortformer"),)).digest()
     assert RAW.digest() != replace(RAW, glossary=(GlossaryEntry("Nemotron", ("némo trône",)),)).digest()
-    assert RAW.digest() != replace(RAW, boost=1.5).digest()
     assert RAW.digest() != replace(RAW, mode=Mode.CLEAN, instructions="Corrige.").digest()
 
 
 def test_the_digest_follows_the_language():
-    assert RAW.digest() != replace(RAW, language="en-US").digest()
+    assert RAW.digest() != replace(RAW, language="en").digest()
 
 
-def test_the_digest_is_a_hexadecimal_sha256_that_ignores_how_the_boost_is_written():
+def test_the_digest_is_a_hexadecimal_sha256():
     assert re.fullmatch(r"[0-9a-f]{64}", RAW.digest())
-    assert RAW.digest() == replace(RAW, boost=1).digest()
 
 
 def test_a_new_task_is_queued_without_progress(store):
@@ -82,10 +80,9 @@ def test_a_new_task_is_queued_without_progress(store):
 
 def test_a_task_comes_back_from_the_database_as_it_was_created(store):
     params = TaskParams(
-        "en-US",
+        "en",
         Mode.CLEAN,
         (GlossaryEntry("Nemotron", ("némo trône", "nemo tron")), GlossaryEntry("Sortformer")),
-        0.5,
         "Corrige.",
     )
     task = make(
@@ -133,7 +130,16 @@ def test_failed_cancelled_and_expired_tasks_are_never_joined(store):
     assert store.find_identical(1, "c" * 64, RAW.digest(), NOW + 60) is None
 
 
-CLEAN = TaskParams("fr-FR", Mode.CLEAN, (), 1.0, "Corrige la ponctuation.")
+def test_a_task_stored_before_nemo_left_is_still_read(store, db):
+    # Une telle tâche porte une langue régionale et, dans ses réglages, la force du glossaire, qui n'est plus lue.
+    task = make(store)
+    stored = '{"boost": 1.0, "glossary": [{"heard_as": [], "term": "Nemotron"}], "instructions": null}'
+    with db.connect() as conn:
+        conn.execute("update tasks set language = 'fr-FR', params = ? where id = ?", (stored, task.id))
+    assert store.get(task.id).params == replace(RAW, language="fr-FR")
+
+
+CLEAN = TaskParams("fr", Mode.CLEAN, (), "Corrige la ponctuation.")
 
 
 @pytest.mark.parametrize("decision", ["llm_timeout", "llm_failed", "llm_empty", "ratio"])
@@ -166,7 +172,7 @@ def test_the_most_recent_identical_task_is_the_one_found(store):
 def test_another_upload_or_other_params_are_not_identical(store):
     make(store)
     assert store.find_identical(1, "b" * 64, RAW.digest(), NOW) is None
-    assert store.find_identical(1, "a" * 64, replace(RAW, boost=1.5).digest(), NOW) is None
+    assert store.find_identical(1, "a" * 64, replace(RAW, language="en").digest(), NOW) is None
 
 
 def test_the_default_account_finds_and_sees_its_own_tasks(store):

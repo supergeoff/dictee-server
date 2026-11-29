@@ -1,7 +1,7 @@
 [project]
 name = "dictee"
 version = "0.1.0"
-description = "Point d'entrée audio compatible avec l'API OpenAI, au-dessus de NeMo-Speech.cpp"
+description = "Point d'entrée audio compatible avec l'API OpenAI, au-dessus de moteurs audio choisis par rôle"
 requires-python = ">=3.13,<3.14"
 dependencies = [
     "authlib",

@@ -427,7 +427,7 @@ async def test_a_cancelled_stop_does_not_cancel_the_passages_a_second_time(servi
     started, cleaning, finish_cleaning, cleaned = (asyncio.Event() for _ in range(4))
 
     async def slow_to_close(services, task, stats):
-        """Un traitement dont le nettoyage attend, comme la fermeture de la session de NeMo."""
+        """Un traitement dont le nettoyage attend, comme la fermeture de la session du moteur."""
         started.set()
         try:
             await asyncio.Event().wait()
@@ -494,7 +494,7 @@ async def test_an_ended_task_writes_its_line_and_never_the_text_of_its_error(ser
     ended = await wait_for_end(runner, task.id)
     assert task_lines(caplog) == [
         (
-            f"task={task.id} user=1 mode=raw audio_s=3.0 chunks=- starts=1 retries=0 nemo_ms=0 llm_ms=- "
+            f"task={task.id} user=1 mode=raw audio_s=3.0 chunks=- starts=1 retries=0 engine_ms=0 llm_ms=- "
             "status=failed error=server_error"
         )
     ]
@@ -576,10 +576,10 @@ def test_the_task_line_says_who_what_and_how_it_ended_without_any_text(store, ca
     caplog.set_level(logging.INFO)
     task = make(store, params=replace(RAW, mode=Mode.CLEAN), duration=65.0)
     task = replace(task, status=TaskStatus.COMPLETED, attempts=1)
-    log_task(task, RunStats(chunks=2, retries=1, nemo_ms=1200, llm_ms=300))
+    log_task(task, RunStats(chunks=2, retries=1, engine_ms=1200, llm_ms=300))
     line = caplog.records[-1].getMessage()
     assert line == (
-        f"task={task.id} user=1 mode=clean audio_s=65.0 chunks=2 starts=1 retries=1 nemo_ms=1200 llm_ms=300 "
+        f"task={task.id} user=1 mode=clean audio_s=65.0 chunks=2 starts=1 retries=1 engine_ms=1200 llm_ms=300 "
         "status=completed error=-"
     )
 
@@ -590,6 +590,6 @@ def test_the_task_line_names_the_default_account_and_dashes_what_is_missing(stor
     task = replace(task, status=TaskStatus.FAILED, attempts=2, error_code="upstream_error")
     log_task(task, RunStats())
     assert caplog.records[-1].getMessage() == (
-        f"task={task.id} user=default mode=raw audio_s=3.0 chunks=- starts=2 retries=0 nemo_ms=0 llm_ms=- "
+        f"task={task.id} user=default mode=raw audio_s=3.0 chunks=- starts=2 retries=0 engine_ms=0 llm_ms=- "
         "status=failed error=upstream_error"
     )

@@ -8,7 +8,7 @@ from dictee.types import Segment, Word
 # Un instant fixe, en secondes Unix : les dates des tâches sont toutes des entiers.
 NOW = 1_793_500_000
 
-RAW = TaskParams("fr-FR", Mode.RAW, (GlossaryEntry("Nemotron"),), 1.0, None)
+RAW = TaskParams("fr", Mode.RAW, (GlossaryEntry("Nemotron"),), None)
 
 # Deux personnes, A puis B, et les deux segments qui en découlent ; ni reformulation ni décision.
 RESULT = TaskResult(
