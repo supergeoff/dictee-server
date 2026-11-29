@@ -51,7 +51,6 @@ import httpx
 import openai
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import check_nemo  # noqa: E402
 import common  # noqa: E402
 
 ROOT = common.ROOT
@@ -64,7 +63,9 @@ TRANSCRIPTIONS = "/v1/audio/transcriptions"
 SPEECH_RATE = 24000
 # Durée minimale de l'audio du contrôle `stream` : assez long, avec des silences, pour plusieurs morceaux.
 STREAM_SECONDS = 30.0
-# Les deux voix du dialogue d'essai : une voix d'homme et une voix de femme, que Sortformer distingue.
+# Les deux phrases du dialogue d'essai, et leurs voix : une voix d'homme et une voix de femme, que Sortformer distingue.
+PHRASE_1 = "Bonjour, je teste la transcription de Nemotron et de Sortformer ce matin."
+PHRASE_2 = "Très bien, parlons maintenant de la synthèse vocale en français."
 DIALOGUE_VOICES = ("Lucien", "Hélène")
 MIN_WORDS_FOUND = 0.6
 SPEED_TOLERANCE = 0.10
@@ -98,16 +99,15 @@ SEND_MIN_RATE = 1024**2
 # il est au repos.
 BUSY_CPU = 50.0
 IDLE_CPU = 10.0
-# Limites de mémoire de chaque service, celles de compose.integration.yaml. Celles de crispasr, phonon et nemo
+# Limites de mémoire de chaque service, celles de compose.integration.yaml. Celles de crispasr et de phonon
 # reprennent le compose de Dokploy. dictee fait tourner dans son conteneur les processus CrispASR de la dictée en
 # direct (LIVE_MAX_SESSIONS au plus, environ 1 Go mesuré avec une session) : sa limite est celle du compose de test,
 # 3 Gio, en attendant la mesure de production au déploiement.
 DICTEE_MEMORY_LIMIT = 3 * 1024**3
-TRANSCRIPTION_ENGINES = ("crispasr", "nemo")  # les services qui peuvent jouer le moteur de transcription
+STT_SERVICE = "crispasr"  # le service compose du moteur de transcription
 MEMORY_LIMITS = {
     "crispasr": 3 * 1024**3,
     "phonon": 768 * 1024**2,
-    "nemo": 3 * 1024**3,
     "dictee": DICTEE_MEMORY_LIMIT,
 }
 # Début de chaque format de synthèse (dictee/tests/test_audio.py, tâche 5). Le `pcm` n'a pas de signature.
@@ -169,10 +169,7 @@ def mark(pcm: bytes) -> bytes:
 
 
 def repeat_pcm(pcm: bytes, rate: int, seconds: float, gap: float = 1.0) -> bytes:
-    """Répète `pcm`, séparé par `gap` seconde de silence, jusqu'à durer au moins `seconds`.
-
-    `check_nemo.repeat_to` est figé à 16 kHz, alors que la synthèse de dictee rend du 24 kHz.
-    """
+    """Répète `pcm`, séparé par `gap` seconde de silence, jusqu'à durer au moins `seconds`."""
     unit = pcm + silence(gap, rate)
     return unit * repeats(pcm, rate, seconds, gap)
 
@@ -217,16 +214,38 @@ class Speech:
     total_s: float
 
 
+def parse_size(text: str) -> float:
+    """Une taille de `docker stats` (`1.2GiB`, `512MiB`) en octets."""
+    match = re.match(r"([\d.]+)\s*([KMGT]?i?B)", text.strip(), re.IGNORECASE)
+    if not match:
+        raise ValueError(f"taille illisible : {text!r}")
+    factor = {"B": 1, "KB": 1e3, "MB": 1e6, "GB": 1e9, "KIB": 1024, "MIB": 1024**2, "GIB": 1024**3, "TIB": 1024**4}
+    return float(match.group(1)) * factor[match.group(2).upper()]
+
+
+def sample_memory(container: str, stop: threading.Event, samples: list[tuple[float, float]]) -> None:
+    """Ajoute à `samples`, toutes les 2 s jusqu'à `stop`, l'instant du relevé et la mémoire du conteneur en octets."""
+    origin = time.monotonic()
+    while not stop.is_set():
+        started = time.monotonic()
+        out = subprocess.run(
+            ["docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", container],
+            capture_output=True,
+            text=True,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            samples.append((started - origin, parse_size(out.stdout.split("/")[0])))
+        stop.wait(max(0.0, 2.0 - (time.monotonic() - started)))
+
+
 class Sampler:
-    """Relève la mémoire d'un conteneur toutes les 2 s avec `check_nemo.sample_memory`, en tâche de fond."""
+    """Relève la mémoire d'un conteneur toutes les 2 s avec `sample_memory`, en tâche de fond."""
 
     def __init__(self, container: str) -> None:
         self.samples: list[tuple[float, float]] = []
         self._stop = threading.Event()
         self.origin = time.monotonic()
-        self._thread = threading.Thread(
-            target=check_nemo.sample_memory, args=(container, self._stop, self.samples), daemon=True
-        )
+        self._thread = threading.Thread(target=sample_memory, args=(container, self._stop, self.samples), daemon=True)
         self._thread.start()
 
     def peak(self, since: float | None = None) -> float | None:
@@ -367,7 +386,7 @@ class State:
 
     @property
     def dialogue_words(self) -> list[str]:
-        return words(check_nemo.PHRASE_1[0]) + words(check_nemo.PHRASE_2[0])
+        return words(PHRASE_1) + words(PHRASE_2)
 
     def fresh_dialogue(self) -> bytes:
         """Le dialogue avec une marque neuve : son envoi crée une tâche à lui."""
@@ -536,9 +555,8 @@ def check_voice(state: State) -> str:
 
     La voix est celle du réglage `DEFAULT_VOICE` du `.env` de test, que le serveur de voix doit proposer.
     """
-    text, _ = check_nemo.PHRASE_1
     voice = common.env_value("DEFAULT_VOICE")
-    speech = state.speak(text, voice, "wav")
+    speech = state.speak(PHRASE_1, voice, "wav")
     try:
         rate, pcm = common.parse_wav(speech.data)
     except ValueError as error:
@@ -554,8 +572,7 @@ def check_synthesis(state: State) -> str:
     Le dialogue porte la marque de ce lancement : ses transcriptions ne rejoignent pas celles d'un lancement précédent.
     """
     parts: list[str] = []
-    phrases = (check_nemo.PHRASE_1, check_nemo.PHRASE_2)
-    for index, ((text, _), voice) in enumerate(zip(phrases, DIALOGUE_VOICES), start=1):
+    for index, (text, voice) in enumerate(zip((PHRASE_1, PHRASE_2), DIALOGUE_VOICES), start=1):
         speech = state.speak(text, voice, "wav")
         expect(speech.data[:4] == b"RIFF", f"phrase {index} ({voice}) : la réponse ne commence pas par RIFF")
         try:
@@ -714,13 +731,13 @@ def check_clean(state: State) -> str:
 
 
 def check_formats(state: State) -> str:
-    text, voice = check_nemo.PHRASE_2
+    text, voice = PHRASE_2, DIALOGUE_VOICES[0]
     for fmt, magics in SIGNATURES.items():
         data = state.speak(text, voice, fmt).data
         expect(data.startswith(magics), f"{fmt} : commence par {data[:4]!r}, attendu l'un de {magics}")
-    # Deux phrases pour la comparaison des vitesses : la durée de Magpie varie d'une synthèse à l'autre (de 3 à 7 %
-    # sur une phrase, mesuré), et la comparaison met deux synthèses face à face.
-    both = f"{check_nemo.PHRASE_1[0]} {text}"
+    # Deux phrases pour la comparaison des vitesses : la durée d'une synthèse varie d'un appel à l'autre, et la
+    # comparaison met deux synthèses face à face.
+    both = f"{PHRASE_1} {text}"
     normal = state.speak(both, voice, "pcm").data
     fast = state.speak(both, voice, "pcm", speed=2.0).data
     expect(len(normal) > 0 and len(normal) % 2 == 0, f"pcm : {len(normal)} octets")
@@ -815,7 +832,7 @@ class LiveEvents:
 
 
 def check_live(state: State) -> str:
-    """Une dictée en direct avec le client Python d'OpenAI, sur la première phrase Magpie à 24 kHz.
+    """Une dictée en direct avec le client Python d'OpenAI, sur la première phrase du dialogue à 24 kHz.
 
     La session se règle sans `turn_detection`, puis reçoit une seconde d'audio que le client vide par
     `input_audio_buffer.clear` : dictee relaie le `clear` au moteur de dictée en direct de la pile (`LIVE_ENGINE`) et
@@ -823,7 +840,7 @@ def check_live(state: State) -> str:
     phrase entière part ensuite par trames, puis un commit ; le texte de `…transcription.completed` doit contenir au
     moins MIN_WORDS_FOUND de ses mots.
     """
-    text, _ = check_nemo.PHRASE_1
+    text = PHRASE_1
     pcm = state.phrases[0]
     session = {
         "type": "transcription",
@@ -1235,19 +1252,8 @@ def run_check(state: State, title: str, func: Callable[[State], str], measure: b
     return ok
 
 
-def stt_service() -> str:
-    """Le service compose du moteur de transcription de la pile : `STT_ENGINE` du `.env` de test, `nemo` sans elle."""
-    try:
-        engine = common.env_value("STT_ENGINE") or "nemo"
-    except RuntimeError:
-        engine = "nemo"
-    if engine not in TRANSCRIPTION_ENGINES:
-        raise SystemExit(f"STT_ENGINE doit être l'un de {', '.join(TRANSCRIPTION_ENGINES)}, reçu {engine!r}")
-    return engine
-
-
 def peaks(state: State) -> str:
-    """Le pic de mémoire de chaque service de la pile démarrée : crispasr, phonon, dictee, et nemo s'il tourne."""
+    """Le pic de mémoire de chaque service de la pile démarrée : crispasr, phonon et dictee."""
     parts = []
     for service, sampler in state.samplers.items():
         peak = sampler.peak()
@@ -1274,7 +1280,6 @@ def main() -> int:
     selected = select(only) if only else CHECKS
 
     key = common.env_value("OPENWEBUI_SERVICE_KEY")
-    engine = stt_service()
     WORK.mkdir(exist_ok=True)
     headers = {"Authorization": f"Bearer {key}"}
     with httpx.Client(base_url=BASE_URL, headers=headers, timeout=httpx.Timeout(900.0, connect=10.0)) as http:
@@ -1283,11 +1288,11 @@ def main() -> int:
             key,
             http,
             ai,
-            engine=engine,
-            engine_container=common.compose("ps", "-q", engine).stdout.strip(),
+            engine=STT_SERVICE,
+            engine_container=common.compose("ps", "-q", STT_SERVICE).stdout.strip(),
             dictee=common.compose("ps", "-q", "dictee").stdout.strip(),
         )
-        for service in dict.fromkeys(("crispasr", "phonon", "dictee", engine)):
+        for service in MEMORY_LIMITS:
             container = common.compose("ps", "-q", service).stdout.strip()
             if container:
                 state.samplers[service] = Sampler(container)

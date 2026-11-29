@@ -1,27 +1,15 @@
 # `docker compose` (plugin) ou `docker-compose` (binaire seul) selon ce que la machine fournit.
 COMPOSE ?= $(shell docker compose version >/dev/null 2>&1 && echo "docker compose" || echo "docker-compose")
 COMPOSE_FILES = -f compose.integration.yaml
-# Aucun rôle du .env de test ne passe par NeMo (integration/make-env.sh, LIVE_ENGINE=crispasr-stream) : le profil
-# compose `nemo`, qui porte les services `models` et `nemo`, reste éteint. COMPOSE_PROFILES est exportée, donc lue aussi
-# par les scripts d'integration/ qui appellent compose. `make nemo-up` démarre encore ces deux services en les nommant.
-export COMPOSE_PROFILES =
 
-.PHONY: check-crispasr-version check-nemo-version check-s2s-version down integration nemo-up s2s-check test
+.PHONY: check-crispasr-version check-s2s-version down integration s2s-check test
 
 .env:
 	sh integration/make-env.sh > .env
 
-# Démarre seulement models et nemo, sans dictee : pratique pour travailler sur les modèles ou sur NeMo seul.
-nemo-up: check-nemo-version .env
-	$(COMPOSE) $(COMPOSE_FILES) up -d --build models nemo
-
-# La version de NeMo-Speech.cpp n'est écrite nulle part dans ce dépôt : elle vient du compose de Dokploy, seule source.
-# On la donne à chaque lancement qui construit l'image : NEMO_VERSION=<version> make nemo-up.
+# La version de CrispASR n'est écrite nulle part dans ce dépôt : elle vient du compose de Dokploy, seule source.
+# On la donne à chaque lancement qui construit l'image : CRISPASR_VERSION=<version> make integration.
 # Le contrôle teste la variable d'environnement, celle que compose reçoit.
-check-nemo-version:
-	@test -n "$$NEMO_VERSION" || { echo "NEMO_VERSION est requise : la valeur de NEMO_VERSION dans les args du compose dictee de Dokploy (NEMO_VERSION=<version> make nemo-up)" >&2; exit 1; }
-
-# Même principe pour CrispASR : CRISPASR_VERSION=<version> make integration, avec la valeur du compose de Dokploy.
 check-crispasr-version:
 	@test -n "$$CRISPASR_VERSION" || { echo "CRISPASR_VERSION est requise : la valeur de CRISPASR_VERSION dans les args du compose dictee de Dokploy (CRISPASR_VERSION=<version> make integration)" >&2; exit 1; }
 

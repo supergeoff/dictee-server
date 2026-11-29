@@ -16,7 +16,7 @@ DEFAULT_INSTRUCTIONS = files("dictee").joinpath("defaults/instructions.txt").rea
 MAX_GLOSSARY_CHARS = 20_000
 MAX_GLOSSARY_LINES = 500
 # Un terme du `prompt` plus long est une phrase de contexte venue d'un autre front : renforcée, elle ferait écrire
-# à NeMo des mots que personne n'a dits. Le glossaire de la page n'a pas cette borne.
+# au moteur des mots que personne n'a dits. Le glossaire de la page n'a pas cette borne.
 MAX_PROMPT_TERM_WORDS = 5
 
 # Début des déformations d'une ligne : « (souvent entendu : » (forme de la page) ou « (often heard as: » (forme de
@@ -118,7 +118,7 @@ def with_extra_glossary(profile: Profile, extra: str) -> Profile:
 
 
 def glossary_terms(entries: Iterable[GlossaryEntry]) -> list[str]:
-    """Termes seuls, tels que NeMo les reçoit pour renforcer leur reconnaissance."""
+    """Termes seuls, tels qu'un moteur les reçoit pour renforcer leur reconnaissance."""
     return [entry.term for entry in entries]
 
 

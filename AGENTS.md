@@ -1,6 +1,6 @@
 # dictee-server : règles du dépôt
 
-Ce dépôt porte dictee, le point d'entrée audio de la stack de Geoff, et l'image NeMo-Speech.cpp qui l'accompagne. Le compose qui les fait tourner vit dans Dokploy, seule source des composes : le dépôt n'en garde qu'un compose de test, `compose.integration.yaml`. Les specs en cours sont `docs/superpowers/specs/2026-10-31-dictee-server-design.md`, la référence de ce que dictee fait, `docs/superpowers/specs/2026-11-01-taches-transcription-design.md`, qui garde l'histoire des tâches enregistrées, du découpage en morceaux et de la dictée en direct, et `docs/superpowers/specs/2026-11-28-moteurs-audio-design.md`, qui décrit les moteurs par rôle (transcription, dictée en direct, voix) et leur bascule.
+Ce dépôt porte dictee, le point d'entrée audio de la stack de Geoff, et l'image du serveur CrispASR qui l'accompagne. Le compose qui les fait tourner vit dans Dokploy, seule source des composes : le dépôt n'en garde qu'un compose de test, `compose.integration.yaml`. Les specs en cours sont `docs/superpowers/specs/2026-10-31-dictee-server-design.md`, la référence de ce que dictee fait, `docs/superpowers/specs/2026-11-01-taches-transcription-design.md`, qui garde l'histoire des tâches enregistrées, du découpage en morceaux et de la dictée en direct, et `docs/superpowers/specs/2026-11-28-moteurs-audio-design.md`, qui décrit les moteurs par rôle (transcription, dictée en direct, voix) et leur bascule.
 
 ## Principes
 
@@ -9,7 +9,7 @@ Ce dépôt porte dictee, le point d'entrée audio de la stack de Geoff, et l'ima
 - Rien de personnel dans le dépôt, qui est public : ni glossaire, ni consignes propres à quelqu'un, ni email. Les valeurs par défaut restent neutres, et chacun règle son espace sur la page.
 - Aucun secret dans le dépôt. Le `.env` reste dans Dokploy.
 - dictee garde l'audio d'une tâche jusqu'à sa fin et son texte 24 heures après, et ses journaux n'en contiennent jamais.
-- Les versions sont des tags explicites. La version de CrispASR est un argument de build du compose de Dokploy, et le dépôt ne l'écrit nulle part : `make integration` la reçoit de la variable `CRISPASR_VERSION` (`CRISPASR_VERSION=<version> make integration`). Il en va de même pour la version de NeMo-Speech.cpp tant que NeMo existe : `make nemo-up` la reçoit de `NEMO_VERSION`. L'updater de dokployconfig peut changer ces valeurs dans Dokploy : on relit alors la valeur du compose avant de lancer la commande.
+- Les versions sont des tags explicites. La version de CrispASR est un argument de build du compose de Dokploy, et le dépôt ne l'écrit nulle part : `make integration` la reçoit de la variable `CRISPASR_VERSION` (`CRISPASR_VERSION=<version> make integration`). L'updater de dokployconfig peut changer cette valeur dans Dokploy : on relit alors la valeur du compose avant de lancer la commande.
 
 ## Méthode
 
@@ -23,10 +23,9 @@ Ce dépôt porte dictee, le point d'entrée audio de la stack de Geoff, et l'ima
 
 | Commande | Effet |
 |---|---|
-| `make test` | Lance `pytest`, avec de faux moteurs (NeMo, CrispASR, serveur de voix) et un faux LiteLLM, sans réseau. |
+| `make test` | Lance `pytest`, avec de faux moteurs (serveur CrispASR, binaire de dictée en direct, serveur de voix) et un faux LiteLLM, sans réseau. |
 | `S2S_REF=<ref> make s2s-check` | Construit l'image de `s2s/` (serveur speech-to-speech du mode conversation d'Open WebUI), valide `s2s/conversation.yaml` dans l'image, puis construit le relais `s2s/gate` et lance ses tests dans son image. `s2s/` est la source du montage de `conversation.yaml` du compose de Dokploy, et `s2s/gate` celle de l'image du relais. |
-| `make integration` | Demande les variables `CRISPASR_VERSION` (voir Principes), `PTTS_MODEL` (`hf://gradium/phonon-40m-fr@<commit>`) et `HF_TOKEN`, que `integration/make-env.sh` lit pour fabriquer le `.env`, mais plus `NEMO_VERSION`. Lance le compose de test en local avec les vrais modèles sur de courts extraits audio. Elle se joue à la demande, pas à chaque changement, et ne tourne pas dans la CI. |
-| `make nemo-up` | Demande la variable `NEMO_VERSION`. Démarre seulement les services `models` et `nemo` du compose de test, sans dictee. |
+| `make integration` | Demande les variables `CRISPASR_VERSION` (voir Principes), `PTTS_MODEL` (`hf://gradium/phonon-40m-fr@<commit>`) et `HF_TOKEN`, que `integration/make-env.sh` lit pour fabriquer le `.env`. Lance le compose de test en local avec les vrais modèles sur de courts extraits audio. Elle se joue à la demande, pas à chaque changement, et ne tourne pas dans la CI. |
 
 ## Écriture
 

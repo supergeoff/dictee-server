@@ -1,7 +1,15 @@
 import pytest
 
 from dictee.errors import ApiError
-from dictee.modes import MODELS, RESPONSE_FORMATS, Mode, is_auto_language, resolve_mode, to_iso_language, to_nemo_language
+from dictee.modes import (
+    MODELS,
+    RESPONSE_FORMATS,
+    Mode,
+    is_auto_language,
+    resolve_mode,
+    to_engine_language,
+    to_iso_language,
+)
 
 
 @pytest.mark.parametrize(
@@ -52,25 +60,27 @@ def test_models_and_formats_are_the_documented_ones():
 @pytest.mark.parametrize(
     "code,expected",
     [
-        ("fr", "fr-FR"),
-        ("FR", "fr-FR"),
-        ("fr-fr", "fr-FR"),
-        ("FR-fr", "fr-FR"),
-        ("fr-FR", "fr-FR"),
-        ("en", "en-US"),
-        ("EN", "en-US"),
-        ("de", "de-DE"),
-        ("en-gb", "en-GB"),
+        ("fr", "fr"),
+        ("FR", "fr"),
+        ("fr-fr", "fr"),
+        ("FR-fr", "fr"),
+        ("fr-FR", "fr"),
+        ("en", "en"),
+        ("EN", "en"),
+        ("de", "de"),
+        ("en-gb", "en"),
     ],
 )
-def test_to_nemo_language(code, expected):
-    assert to_nemo_language(code) == expected
+def test_to_engine_language(code, expected):
+    assert to_engine_language(code) == expected
 
 
-@pytest.mark.parametrize("code", ["french", "f", "fra", "fr_FR", "fr-FRA", "fr-", "-fr", "1f", " fr", "é", "fé"])
-def test_to_nemo_language_refuses_what_is_not_a_language_code(code):
+@pytest.mark.parametrize(
+    "code", ["french", "f", "fra", "fr_FR", "fr-FRA", "fr-", "-fr", "1f", " fr", "é", "fé", "und", "UND"]
+)
+def test_to_engine_language_refuses_what_is_not_a_language_code(code):
     with pytest.raises(ApiError) as e:
-        to_nemo_language(code)
+        to_engine_language(code)
     assert e.value.status == 400 and e.value.param == "language"
 
 
@@ -97,9 +107,9 @@ def test_to_iso_language_refuses_what_is_not_a_language_code(code):
 
 
 @pytest.mark.parametrize("code", [None, "", "auto", "AUTO", "Auto"])
-def test_a_missing_or_auto_language_asks_nemo_to_detect(code):
+def test_a_missing_or_auto_language_asks_the_engine_to_detect(code):
     assert is_auto_language(code)
-    assert to_nemo_language(code) == "auto"
+    assert to_engine_language(code) == "auto"
     assert to_iso_language(code) == "und"
 
 
@@ -116,5 +126,5 @@ def test_a_named_language_is_not_auto(code):
 @pytest.mark.parametrize("code", [" auto", "auto ", "automatic", "aut"])
 def test_what_only_looks_like_auto_is_refused(code):
     with pytest.raises(ApiError) as e:
-        to_nemo_language(code)
+        to_engine_language(code)
     assert e.value.status == 400 and e.value.param == "language"

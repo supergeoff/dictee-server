@@ -2,7 +2,7 @@
 
 Chaque tâche soumise à `TaskRunner` tourne dans son propre passage, une tâche asyncio détachée de la requête qui l'a
 créée. Une tâche courte part tout de suite. Une tâche longue attend son tour dans `LongLane` : une seule tourne à la
-fois, pour borner la mémoire de NeMo et le disque, et les autres attendent dans l'ordre d'arrivée.
+fois, pour borner la mémoire du moteur et le disque, et les autres attendent dans l'ordre d'arrivée.
 
 Un passage ne fait que le travail : `store.start`, `process`, puis `complete` ou `fail`. Tout ce qui suit sa fin, quelle
 qu'elle soit (effacer l'audio, écrire la ligne de la tâche, réveiller ceux qui l'attendent), se fait dans `_ended`,
@@ -13,7 +13,7 @@ Un passage annulé l'est pour l'une de deux raisons, que le registre distingue :
 d'annuler, alors que l'arrêt de dictee (`stop`) laisse la tâche en file ou en cours, audio en place, pour que
 `start` la reprenne au prochain démarrage.
 
-Rien n'est journalisé ici qui vienne du contenu : le message d'une exception de NeMo peut citer le glossaire, donc ni
+Rien n'est journalisé ici qui vienne du contenu : le message d'une exception du moteur peut citer le glossaire, donc ni
 le runner ni `log_task` n'en journalisent ou n'en enregistrent le texte.
 """
 
@@ -115,7 +115,7 @@ class LongTicket:
 def failure_of(error: BaseException) -> tuple[str, str]:
     """Le code et le message d'échec d'une tâche : fixes, sans jamais reprendre le texte de l'exception.
 
-    NeMo saturé donne `overloaded`, NeMo indisponible ou en erreur `upstream_error`, toute autre exception
+    Un moteur saturé donne `overloaded`, un moteur indisponible ou en erreur `upstream_error`, toute autre exception
     `server_error`. Une exception imprévue passe par `unexpected_error`, qui n'en journalise que le nom de la classe.
     """
     if isinstance(error, ENGINE_ERRORS):
@@ -132,7 +132,7 @@ def log_task(task: TaskRecord, stats: RunStats) -> None:
     `-`, et le compte par défaut `default`.
     """
     logger.info(
-        "task=%s user=%s mode=%s audio_s=%.1f chunks=%s starts=%d retries=%d nemo_ms=%d llm_ms=%s status=%s error=%s",
+        "task=%s user=%s mode=%s audio_s=%.1f chunks=%s starts=%d retries=%d engine_ms=%d llm_ms=%s status=%s error=%s",
         task.id,
         "default" if task.owner is None else task.owner,
         task.params.mode.value,
@@ -140,7 +140,7 @@ def log_task(task: TaskRecord, stats: RunStats) -> None:
         "-" if stats.chunks is None else stats.chunks,
         task.attempts,
         stats.retries,
-        stats.nemo_ms,
+        stats.engine_ms,
         "-" if stats.llm_ms is None else stats.llm_ms,
         task.status.value,
         task.error_code or "-",

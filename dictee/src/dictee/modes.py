@@ -8,8 +8,8 @@ from dictee.errors import ApiError
 MODELS = ("dictee", "dictee-clean", "dictee-diarize")
 RESPONSE_FORMATS = ("json", "text", "srt", "vtt", "verbose_json", "diarized_json")
 
-# Une langue absente ou `auto` : NeMo détecte la langue. La réponse la dit alors `und`, le code ISO d'une langue
-# indéterminée, car NeMo 0.3.0 ne rapporte pas celle qu'il a détectée.
+# Une langue absente ou `auto` : aucune langue n'est imposée au moteur. La réponse la dit alors `und`, le code ISO d'une
+# langue indéterminée, car les adaptateurs ne lisent pas la langue que le moteur annonce.
 AUTO_LANGUAGE = "auto"
 UNDETERMINED_LANGUAGE = "und"
 
@@ -17,8 +17,6 @@ UNDETERMINED_LANGUAGE = "und"
 _DIARIZE_MODELS = frozenset({"dictee-diarize", "gpt-4o-transcribe-diarize"})
 # La reformulation ne s'applique qu'à ces formats : un sous-titre ou un JSON détaillé garde les mots reconnus.
 _CLEAN_FORMATS = frozenset({"json", "text"})
-# Région de NeMo pour une langue seule. Les autres langues prennent la région du même nom (fr-FR, de-DE).
-_REGIONS = {"en": "US"}
 # Une langue seule (`fr`) ou une langue et sa région (`fr-FR`), dans n'importe quelle casse.
 _LANGUAGE_CODE = re.compile(r"([A-Za-z]{2})(?:-([A-Za-z]{2}))?")
 
@@ -55,7 +53,7 @@ def resolve_mode(model: str, response_format: str) -> Mode:
 
 
 def is_auto_language(code: str | None) -> bool:
-    """Vrai pour une langue absente, vide ou `auto` (dans n'importe quelle casse) : NeMo la détecte."""
+    """Vrai pour une langue absente, vide ou `auto` (dans n'importe quelle casse) : aucune n'est imposée au moteur."""
     return not code or code.lower() == AUTO_LANGUAGE
 
 
@@ -72,15 +70,15 @@ def _split_language(code: str) -> tuple[str, str | None]:
     return language.lower(), region.upper() if region else None
 
 
-def to_nemo_language(code: str | None) -> str:
-    """Convertit un code ISO-639-1, ou un code déjà régional, en code NeMo : `fr` donne `fr-FR`, `en` donne `en-US`.
+def to_engine_language(code: str | None) -> str:
+    """Code de langue qu'un moteur reçoit : le code ISO-639-1 d'un code régional ou non (`fr-FR` donne `fr`).
 
-    Une langue absente ou `auto` donne `auto` : NeMo détecte la langue.
+    Une langue absente ou `auto` donne `auto` : aucune langue n'est imposée au moteur. Tout autre texte, `und`
+    compris, lève l'erreur 400 d'une langue refusée.
     """
     if is_auto_language(code):
         return AUTO_LANGUAGE
-    language, region = _split_language(code)
-    return f"{language}-{region or _REGIONS.get(language, language.upper())}"
+    return _split_language(code)[0]
 
 
 def to_iso_language(code: str | None) -> str:

@@ -1,11 +1,11 @@
 """Dictée en direct : `/v1/realtime?intent=transcription`, au format du Realtime d'OpenAI en mode transcription.
 
-dictee relaie l'audio du client vers une session du moteur de dictée en direct (`LIVE_ENGINE` : NeMo ou un processus
+dictee relaie l'audio du client vers une session du moteur de dictée en direct (`LIVE_ENGINE` : un processus
 CrispASR) et traduit les événements dans les deux sens (section 6.5 de la spec). La dictée en direct ne rend que le
 texte brut, sans reformulation ni personnes ; elle n'est pas enregistrée et ne passe pas par la file des tâches longues.
 
 Le journal ne reçoit qu'une ligne par connexion, sans texte, sans audio et sans glossaire. Les erreurs envoyées au
-client portent des messages fixes : celui d'une exception de NeMo n'est jamais repris, car il peut citer le glossaire.
+client portent des messages fixes : celui d'une exception du moteur n'est jamais repris, car il peut citer le glossaire.
 """
 
 import asyncio
@@ -28,7 +28,7 @@ from dictee.auth import resolve_caller
 from dictee.engines.ports import ENGINE_ERRORS, LiveSession
 from dictee.errors import ApiError, engine_failure, unexpected_error
 from dictee.glossary import correct_final
-from dictee.modes import MODELS, UNDETERMINED_LANGUAGE, to_iso_language, to_nemo_language
+from dictee.modes import MODELS, UNDETERMINED_LANGUAGE, to_engine_language, to_iso_language
 from dictee.profile import GlossaryEntry, glossary_terms, glossary_too_large, load_profile, prompt_glossary
 from dictee.types import Cleared, Committed, Final, Partial
 
@@ -50,10 +50,10 @@ _LINE = "route=realtime user=%s audio_s=%.1f turns=%d status=%s"
 
 @dataclass(frozen=True)
 class _Config:
-    """Réglages de la session en vigueur : ceux que la prochaine session NeMo reçoit."""
+    """Réglages de la session en vigueur : ceux que la prochaine session du moteur reçoit."""
 
     rate: int = DEFAULT_RATE
-    language: str | None = None  # code ISO-639-1 ; `None` quand NeMo détecte la langue
+    language: str | None = None  # code ISO-639-1 ; `None` quand aucune langue n'est imposée au moteur
     keywords: tuple[str, ...] = ()
     prompt_entries: tuple[GlossaryEntry, ...] = ()  # entrées du `prompt`, qui complètent le glossaire du compte
     silence_ms: int | None = None  # silence de `server_vad` ; `None` quand le client valide lui-même
@@ -63,7 +63,7 @@ class _Config:
 class _Item:
     """Une prise de parole : son identifiant, la durée de son audio, son commit et ses textes finals.
 
-    NeMo peut rendre plusieurs textes finals pour une même prise de parole : le client n'en reçoit qu'un seul
+    Le moteur peut rendre plusieurs textes finals pour une même prise de parole : le client n'en reçoit qu'un seul
     `completed`, qui les joint, une fois la prise de parole finie.
     """
 
@@ -108,7 +108,7 @@ def _read_rate(audio_format: dict) -> int:
 
 
 def _read_language(code: object, param: str) -> str | None:
-    """Code ISO-639-1 d'une langue demandée ; `None` quand NeMo détecte la langue (absente, `auto` ou `und`)."""
+    """Code ISO-639-1 d'une langue demandée ; `None` quand aucune n'est imposée (absente, `auto` ou `und`)."""
     if code is None or isinstance(code, str):
         with contextlib.suppress(ApiError):
             language = to_iso_language(code)
@@ -202,7 +202,7 @@ def _client_event(message: dict) -> dict | None:
 
 
 def _failure(error: Exception) -> _End:
-    """Fin de la connexion sur une exception : client parti, panne de NeMo, ou panne imprévue dont seule la classe
+    """Fin de la connexion sur une exception : client parti, panne du moteur, ou panne imprévue dont seule la classe
     est journalisée."""
     if isinstance(error, WebSocketDisconnect):
         return _End("closed")
@@ -224,8 +224,8 @@ def _outcome(task: asyncio.Task) -> _End:
 class _LiveConnection:
     """Une connexion de dictée en direct, de l'identification de l'appelant à sa ligne de journal.
 
-    Deux tâches se partagent l'état de la connexion, sur la même boucle : la lecture du client et celle de NeMo.
-    Les prises de parole dont NeMo n'a pas fini les textes attendent dans `_items`, dans l'ordre : NeMo traite
+    Deux tâches se partagent l'état de la connexion, sur la même boucle : la lecture du client et celle du moteur.
+    Les prises de parole dont le moteur n'a pas fini les textes attendent dans `_items`, dans l'ordre : il traite
     l'audio dans l'ordre reçu, donc chacun de ses événements concerne la plus ancienne.
     """
 
@@ -239,8 +239,8 @@ class _LiveConnection:
         self._event_numbers = itertools.count(1)
         self._item_numbers = itertools.count(1)
         self._send_lock = asyncio.Lock()
-        # Les sessions NeMo ouvertes, de la plus ancienne à la plus récente, et la file où la lecture de NeMo les prend
-        # dans le même ordre.
+        # Les sessions du moteur ouvertes, de la plus ancienne à la plus récente, et la file où la lecture du moteur les
+        # prend dans le même ordre.
         self._stacks: list[contextlib.AsyncExitStack] = []
         self._opened: asyncio.Queue[LiveSession] = asyncio.Queue()
         self._sending: LiveSession | None = None  # la session qui reçoit l'audio de la prise de parole en cours
@@ -253,9 +253,9 @@ class _LiveConnection:
         self._status = "closed"
 
     async def run(self) -> None:
-        """Sert la connexion, puis ferme les sessions NeMo et écrit sa ligne, quelle que soit la façon dont elle finit.
+        """Sert la connexion, puis ferme les sessions du moteur et écrit sa ligne, quelle que soit sa fin.
 
-        Le ménage ne se laisse pas annuler : la fermeture d'une session NeMo attend au plus `CLOSE_TIMEOUT`.
+        Le ménage ne se laisse pas annuler : il attend la fermeture de chaque session du moteur.
         """
         try:
             await self._finish(await self._serve())
@@ -268,7 +268,7 @@ class _LiveConnection:
                 logger.info(_LINE, self._user, self._audio_s, self._turns, self._status)
 
     async def _serve(self) -> _End:
-        """Accepte la connexion, puis lit le client et NeMo jusqu'à ce que l'une des deux lectures s'arrête."""
+        """Accepte la connexion, puis lit le client et le moteur jusqu'à ce que l'une des deux lectures s'arrête."""
         try:
             refused = await self._accept()
         except Exception as error:
@@ -276,15 +276,15 @@ class _LiveConnection:
         if refused is not None:
             return refused
         client = asyncio.create_task(self._read_client())
-        nemo = asyncio.create_task(self._read_nemo())
+        engine = asyncio.create_task(self._read_engine())
         try:
-            done, _ = await asyncio.wait((client, nemo), return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait((client, engine), return_when=asyncio.FIRST_COMPLETED)
         finally:
             client.cancel()
-            nemo.cancel()
+            engine.cancel()
             with anyio.CancelScope(shield=True):
-                await asyncio.gather(client, nemo, return_exceptions=True)
-        return _outcome(client if client in done else nemo)
+                await asyncio.gather(client, engine, return_exceptions=True)
+        return _outcome(client if client in done else engine)
 
     async def _accept(self) -> _End | None:
         """Identifie l'appelant, accepte la connexion et envoie `session.created` ; rend la fin d'un refus."""
@@ -390,9 +390,9 @@ class _LiveConnection:
         return None
 
     async def _update(self, session: object) -> None:
-        """Change les réglages en vigueur, tant qu'aucune session NeMo ne reçoit l'audio d'une prise de parole.
+        """Change les réglages en vigueur, tant qu'aucune session du moteur ne reçoit l'audio d'une prise de parole.
 
-        NeMo refuse un `session.update` une fois l'audio commencé : ses réglages se fixent à l'ouverture.
+        Les réglages d'une session du moteur se fixent à son ouverture : ils ne changent plus une fois l'audio commencé.
         """
         if self._sending is not None:
             message = "The session settings cannot change once its audio has started."
@@ -401,7 +401,7 @@ class _LiveConnection:
         await self._send("session.updated", session=self._session())
 
     async def _append(self, audio: object, event_id: str | None) -> _End | None:
-        """Transmet l'audio décodé à NeMo, en ouvrant la session et la prise de parole au besoin ; rend la fin à la
+        """Transmet l'audio décodé au moteur, en ouvrant la session et la prise de parole au besoin ; rend la fin à la
         limite de `MAX_AUDIO_S` secondes d'audio reçu."""
         try:
             pcm = base64.b64decode(audio, validate=True) if isinstance(audio, str) else None
@@ -410,7 +410,7 @@ class _LiveConnection:
         if pcm is None:
             raise _invalid("audio", "'audio' must be base64-encoded 16-bit PCM.")
         # Un nombre impair d'octets décalerait d'un octet tous les échantillons suivants de la session : le morceau est
-        # refusé avant de compter son audio ou d'ouvrir une session NeMo.
+        # refusé avant de compter son audio ou d'ouvrir une session du moteur.
         if len(pcm) % SAMPLE_WIDTH:
             raise _invalid("audio", "'audio' must hold whole 16-bit samples, so an even number of bytes.")
         seconds = len(pcm) / (SAMPLE_WIDTH * self._config.rate)
@@ -430,9 +430,10 @@ class _LiveConnection:
         return None
 
     async def _open_session(self) -> LiveSession:
-        """Ouvre une session NeMo avec les réglages en vigueur et la confie à la lecture de NeMo.
+        """Ouvre une session du moteur avec les réglages en vigueur et la confie à la lecture du moteur.
 
-        NeMo reçoit le glossaire de l'appelant, puis les termes du `prompt` et les `keywords` qui n'y sont pas déjà.
+        Le moteur reçoit le glossaire de l'appelant, puis les termes du `prompt` et les `keywords` qui n'y sont pas
+        déjà.
         """
         config = self._config
         stack = contextlib.AsyncExitStack()
@@ -440,9 +441,8 @@ class _LiveConnection:
         session = await stack.enter_async_context(
             self._engine.live(
                 sample_rate=config.rate,
-                language=to_nemo_language(config.language),
+                language=to_engine_language(config.language),
                 phrases=list(dict.fromkeys(terms)),
-                boost=self._settings.glossary_boost,
                 endpointing_ms=config.silence_ms,
             )
         )
@@ -462,7 +462,7 @@ class _LiveConnection:
         await session.commit()
 
     async def _clear(self) -> None:
-        """Vide la prise de parole en cours ; NeMo confirme par `Cleared`, que la lecture de NeMo relaie.
+        """Vide la prise de parole en cours ; le moteur confirme par `Cleared`, que la lecture du moteur relaie.
 
         Sans audio en cours, rien n'est à vider : la confirmation part aussitôt.
         """
@@ -474,10 +474,10 @@ class _LiveConnection:
         self._items.remove(item)
         await session.clear()
 
-    # --- Lecture de NeMo ---
+    # --- Lecture du moteur ---
 
-    async def _read_nemo(self) -> NoReturn:
-        """Relaie les événements des sessions NeMo, une session après l'autre, dans l'ordre de leur ouverture.
+    async def _read_engine(self) -> NoReturn:
+        """Relaie les événements des sessions du moteur, une session après l'autre, dans l'ordre de leur ouverture.
 
         Quand une session n'accepte qu'un commit (`many_commits` faux), elle se ferme après son `Committed`.
         """
@@ -491,7 +491,7 @@ class _LiveConnection:
             await self._stacks.pop(0).aclose()
 
     async def _relay(self, event: Partial | Final | Committed | Cleared) -> None:
-        """Traduit un événement de NeMo pour le client, sur la plus ancienne prise de parole qui l'attend."""
+        """Traduit un événement du moteur pour le client, sur la plus ancienne prise de parole qui l'attend."""
         item = self._items[0] if self._items else None
         if isinstance(event, Cleared):
             await self._send("input_audio_buffer.cleared")
@@ -503,7 +503,7 @@ class _LiveConnection:
             event = correct_final(event, [*self._glossary, *self._config.prompt_entries])
             item.texts.append(event.text)
             if not item.committed:
-                # NeMo a fermé seul la prise de parole après le silence de `server_vad` : il n'enverra pas de
+                # Le moteur a fermé seul la prise de parole après le silence de `server_vad` : il n'enverra pas de
                 # `Committed` pour elle, et l'audio suivant ouvre une autre prise de parole.
                 self._items.popleft()
                 if self._current is item:
@@ -512,7 +512,7 @@ class _LiveConnection:
                 await self._complete(item)
         elif isinstance(event, Committed) and item.committed:
             self._items.popleft()
-            await self._complete(item)  # NeMo a rendu tous les textes finals de la prise de parole validée
+            await self._complete(item)  # le moteur a rendu tous les textes finals de la prise de parole validée
 
     async def _announce(self, item: _Item) -> None:
         """`input_audio_buffer.committed` d'une prise de parole, liée à celle validée avant elle."""

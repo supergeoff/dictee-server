@@ -5,7 +5,7 @@ import struct
 from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 
-# NeMo transcrit du PCM16 mono à 16 kHz.
+# Les moteurs transcrivent du PCM16 mono à 16 kHz.
 TRANSCRIPTION_RATE = 16000
 SAMPLE_WIDTH = 2  # octets par échantillon
 _BYTES_PER_SECOND = TRANSCRIPTION_RATE * SAMPLE_WIDTH  # octets de PCM par seconde d'audio

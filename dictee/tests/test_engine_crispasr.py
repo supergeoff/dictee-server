@@ -7,7 +7,7 @@ import json
 import httpx
 import pytest
 from conftest import audio_task, write_wav
-from fakes import CRISPASR_FIXTURES, FakeCrispasr, FakeNemo
+from fakes import CRISPASR_FIXTURES, FakeCrispasr, FakeEngine
 
 from dictee import cuts
 from dictee.cuts import Silence, chunk_bounds
@@ -46,7 +46,7 @@ def failing(error: Exception) -> CrispasrTranscriber:
 
 
 async def chunk(adapter, language="fr-FR", phrases=()):
-    return await adapter.transcribe_chunk(b"RIFF", language=language, phrases=phrases, boost=1.0)
+    return await adapter.transcribe_chunk(b"RIFF", language=language, phrases=phrases)
 
 
 async def test_chunk_returns_words_with_times(crispasr):
@@ -75,7 +75,7 @@ async def test_chunk_never_sends_hotwords(crispasr, fake_crispasr):
     assert "hotwords" not in form and "hotwords_boost" not in form
 
 
-@pytest.mark.parametrize(("received", "sent"), [("fr-FR", "fr"), ("en-US", "en"), ("auto", "auto")])
+@pytest.mark.parametrize(("received", "sent"), [("fr", "fr"), ("fr-FR", "fr"), ("en-US", "en"), ("auto", "auto")])
 async def test_language_is_iso(crispasr, fake_crispasr, received, sent):
     await chunk(crispasr, language=received)
     assert fake_crispasr.requests[0]["form"]["language"] == sent
@@ -155,8 +155,8 @@ async def test_unreadable_answer_is_an_error(crispasr, fake_crispasr):
 
 @pytest.fixture
 def crispasr_services(store, settings, fake_llm, crispasr):
-    nemo = FakeNemo()
-    return Services(store, Engines(stt=crispasr, live=nemo, tts=nemo), settings, fake_llm.http)
+    engine = FakeEngine()
+    return Services(store, Engines(stt=crispasr, live=engine, tts=engine), settings, fake_llm.http)
 
 
 async def test_task_runs_on_crispasr_chunks(crispasr_services, fake_crispasr):
@@ -182,7 +182,7 @@ async def test_task_waits_while_engine_loads(crispasr_services, fake_crispasr):
 
 async def run(adapter, wav, **kwargs) -> list:
     """Les événements de `transcribe` sur `wav`, en français et sans glossaire."""
-    kwargs = {"language": "fr-FR", "phrases": (), "boost": 1.0, **kwargs}
+    kwargs = {"language": "fr", "phrases": (), **kwargs}
     async with contextlib.aclosing(adapter.transcribe(wav, **kwargs)) as events:
         return [event async for event in events]
 

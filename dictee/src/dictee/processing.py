@@ -1,12 +1,12 @@
-"""Traitement d'une tâche de transcription : par morceaux de 30 s, ou en une session avec les personnes (réunion).
+"""Traitement d'une tâche de transcription : par morceaux de 30 s, ou en une passe avec les personnes (réunion).
 
-Un fichier entier passe par la route REST de NeMo, un morceau à la fois, et chaque morceau fini est gardé en base :
-une reprise ne renvoie que ceux qui manquent. Une réunion passe par la session temps réel avec les personnes, qui ne
-se reprend pas à mi-chemin : une session perdue recommence au début du fichier.
+Un fichier entier passe par le moteur un morceau à la fois, et chaque morceau fini est gardé en base : une reprise ne
+renvoie que ceux qui manquent. Une réunion passe par le moteur en une seule transcription avec les personnes, qui ne
+se reprend pas à mi-chemin : une transcription perdue recommence au début du fichier.
 
-Un morceau ou une session que NeMo ne traite pas (indisponible ou saturé) est renvoyé, après le retour de NeMo, trois
-fois au plus. Rien n'est journalisé ici : le message d'une `EngineError` recopie celui de NeMo, qui peut citer la
-requête, donc le glossaire : le lanceur de tâches qui reçoit l'exception n'en journalise que le nom de la classe.
+Un morceau ou une réunion que le moteur ne traite pas (indisponible ou saturé) est renvoyé, après le retour du moteur,
+trois fois au plus. Rien n'est journalisé ici : le message d'une `EngineError` peut citer la requête, donc le
+glossaire : le lanceur de tâches qui reçoit l'exception n'en journalise que le nom de la classe.
 """
 
 import asyncio
@@ -32,16 +32,16 @@ from dictee.speakers import build_segments, label_speakers
 from dictee.taskstore import ChunkRecord, TaskRecord, TaskResult, TaskStore
 from dictee.types import Final, Segment, Word
 
-# Reprises auprès de NeMo : un essai, puis `MAX_RETRIES` reprises au plus par morceau ou par session. Chaque reprise
-# attend une réponse positive de `/ready`, puis la pause de son rang. Ces valeurs se lisent à chaque appel : les tests
-# les remplacent.
+# Reprises auprès du moteur : un essai, puis `MAX_RETRIES` reprises au plus par morceau ou par réunion. Chaque reprise
+# attend que le moteur se dise prêt (`ready`), puis la pause de son rang. Ces valeurs se lisent à chaque appel : les
+# tests les remplacent.
 MAX_RETRIES = 3
 RETRY_DELAYS_S = (2.0, 5.0, 10.0)
-# `wait_ready` interroge `/ready` toutes les `READY_POLL_S` secondes et abandonne après `READY_WAIT_S`.
+# `wait_ready` interroge le moteur toutes les `READY_POLL_S` secondes et abandonne après `READY_WAIT_S`.
 READY_POLL_S = 2.0
 READY_WAIT_S = 300.0
-# L'avancement d'une réunion s'écrit en base au plus toutes les `PROGRESS_EVERY_S` secondes de temps réel : une réunion
-# de 2 heures envoie une trame par seconde d'audio, et chaque écriture est une transaction.
+# L'avancement d'une réunion s'écrit en base au plus toutes les `PROGRESS_EVERY_S` secondes de temps réel : un moteur
+# peut l'annoncer bien plus souvent, et chaque écriture est une transaction.
 PROGRESS_EVERY_S = 5.0
 
 
@@ -59,14 +59,14 @@ class Services:
 class RunStats:
     """Ce que le traitement d'une tâche mesure, pour la ligne de journal de son lanceur.
 
-    `chunks` est le nombre de morceaux (`None` pour une réunion), `retries` le nombre de reprises auprès de NeMo,
-    `nemo_ms` le temps passé dans les appels de transcription à NeMo, essais manqués compris, pauses et attentes de
-    `/ready` exclues, et `llm_ms` la durée de la reformulation (`None` sans elle).
+    `chunks` est le nombre de morceaux (`None` pour une réunion), `retries` le nombre de reprises auprès du moteur,
+    `engine_ms` le temps passé dans les appels de transcription au moteur, essais manqués compris, pauses et attentes
+    de `ready` exclues, et `llm_ms` la durée de la reformulation (`None` sans elle).
     """
 
     chunks: int | None = None
     retries: int = 0
-    nemo_ms: int = 0
+    engine_ms: int = 0
     llm_ms: int | None = None
 
 
@@ -81,26 +81,26 @@ def task_audio(settings: Settings, task_id: str) -> Path:
 
 
 async def wait_ready(stt: FileTranscriber) -> None:
-    """Attend que NeMo réponde prêt, en l'interrogeant toutes les `READY_POLL_S` secondes.
+    """Attend que le moteur réponde prêt, en l'interrogeant toutes les `READY_POLL_S` secondes.
 
     Chaque réponse négative est suivie d'une pause de `READY_POLL_S` secondes, qui rend la main à la boucle même
-    quand elle est nulle. Lève `EngineUnavailable` quand NeMo n'est toujours pas prêt `READY_WAIT_S` secondes après le
-    premier appel.
+    quand elle est nulle. Lève `EngineUnavailable` quand le moteur n'est toujours pas prêt `READY_WAIT_S` secondes
+    après le premier appel.
     """
     deadline = time.monotonic() + READY_WAIT_S
     while not await stt.ready():
         if time.monotonic() >= deadline:
-            raise EngineUnavailable(f"NeMo did not become ready within {READY_WAIT_S:g} seconds")
+            raise EngineUnavailable(f"the engine did not become ready within {READY_WAIT_S:g} seconds")
         await asyncio.sleep(READY_POLL_S)
 
 
 async def _with_retries[T](stt: FileTranscriber, stats: RunStats, attempt: Callable[[], Awaitable[T]]) -> T:
-    """Rend le résultat de `attempt`, que NeMo indisponible ou saturé fait relancer après son retour.
+    """Rend le résultat de `attempt`, qu'un moteur indisponible ou saturé fait relancer après son retour.
 
     Chaque reprise attend `wait_ready`, puis la pause `RETRY_DELAYS_S` de son rang, et s'ajoute à `stats.retries`.
     Une `EngineError` remonte tout de suite : renvoyer la même requête n'y changerait rien. Après `MAX_RETRIES`
-    reprises, la dernière panne remonte. Une `EngineUnavailable` de `wait_ready` remonte aussi tout de suite : NeMo
-    est resté absent, et ce n'est pas une reprise de plus.
+    reprises, la dernière panne remonte. Une `EngineUnavailable` de `wait_ready` remonte aussi tout de suite : le
+    moteur est resté absent, et ce n'est pas une reprise de plus.
     """
     retry = 0
     while True:
@@ -126,7 +126,7 @@ async def _plan_cuts(wav: Path, duration: float) -> tuple[float, ...]:
 async def _transcribe_chunk(
     services: Services, task: TaskRecord, stats: RunStats, index: int, start: float, end: float
 ) -> ChunkRecord:
-    """Le morceau `index` de l'audio, de `start` à `end` secondes, passé par NeMo sous les reprises.
+    """Le morceau `index` de l'audio, de `start` à `end` secondes, passé par le moteur sous les reprises.
 
     Les mots du morceau sont décalés de `start` : ils portent leurs instants dans le fichier entier.
     """
@@ -137,10 +137,10 @@ async def _transcribe_chunk(
         started = time.monotonic()
         try:
             return await services.engines.stt.transcribe_chunk(
-                wav, language=params.language, phrases=glossary_terms(params.glossary), boost=params.boost
+                wav, language=params.language, phrases=glossary_terms(params.glossary)
             )
         finally:
-            stats.nemo_ms += elapsed_ms(started)
+            stats.engine_ms += elapsed_ms(started)
 
     final = correct_final(await _with_retries(services.engines.stt, stats, attempt), params.glossary)
     words = tuple(replace(word, start=word.start + start, end=word.end + start) for word in final.words)
@@ -175,10 +175,10 @@ async def _transcribe_chunks(services: Services, task: TaskRecord, stats: RunSta
 async def _transcribe_meeting(
     services: Services, task: TaskRecord, stats: RunStats
 ) -> tuple[str, tuple[Word, ...], tuple[Segment, ...]]:
-    """Le texte, les mots avec leur personne et les segments d'une réunion, par une session de NeMo avec les personnes.
+    """Le texte, les mots avec leur personne et les segments d'une réunion, par une passe du moteur avec les personnes.
 
-    Une session perdue recommence au début du fichier, avec des mots et des phrases neufs. L'avancement vaut les
-    secondes envoyées sur la durée de la tâche ; il s'écrit au plus toutes les `PROGRESS_EVERY_S` secondes de temps
+    Une passe perdue recommence au début du fichier, avec des mots et des phrases neufs. L'avancement vaut les
+    secondes traitées sur la durée de la tâche ; il s'écrit au plus toutes les `PROGRESS_EVERY_S` secondes de temps
     réel, tous essais confondus. Il ne redescend jamais : son plancher part de l'avancement de la tâche au départ,
     monte avec chaque écriture et vaut pour tous les essais, si bien qu'une reprise ou un redémarrage ne fait pas
     reculer la barre qu'un client lit.
@@ -206,7 +206,6 @@ async def _transcribe_meeting(
                     wav,
                     language=params.language,
                     phrases=glossary_terms(params.glossary),
-                    boost=params.boost,
                     speakers=True,
                     on_progress=on_progress,
                 )
@@ -218,7 +217,7 @@ async def _transcribe_meeting(
                         if text := event.text.strip():
                             texts.append(text)
         finally:
-            stats.nemo_ms += elapsed_ms(started)
+            stats.engine_ms += elapsed_ms(started)
         return texts, words
 
     texts, words = await _with_retries(services.engines.stt, stats, attempt)
@@ -229,9 +228,9 @@ async def _transcribe_meeting(
 async def process(services: Services, task: TaskRecord, stats: RunStats) -> TaskResult:
     """Traite la tâche et rend son résultat, sans l'enregistrer : c'est à l'appelant de le faire.
 
-    Une réunion (`Mode.DIARIZE`) passe par une session avec les personnes. Tout autre mode passe par les morceaux du
-    fichier, et `Mode.CLEAN` fait ensuite reformuler le texte entier avec le glossaire et les consignes de la tâche :
-    `cleaned` et `decision` viennent de `clean`, qui ne lève jamais d'exception à cause du LLM. Une exception de NeMo
+    Une réunion (`Mode.DIARIZE`) passe par une transcription avec les personnes. Tout autre mode passe par les morceaux
+    du fichier, et `Mode.CLEAN` fait ensuite reformuler le texte entier avec le glossaire et les consignes de la tâche :
+    `cleaned` et `decision` viennent de `clean`, qui ne lève jamais d'exception à cause du LLM. Une exception du moteur
     qui remonte ici (`EngineUnavailable` ou `EngineOverloaded` après les reprises, `EngineError`) laisse en base les
     morceaux déjà faits.
     """

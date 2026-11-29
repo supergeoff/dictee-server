@@ -10,7 +10,7 @@ from pathlib import Path
 import anyio
 import pytest
 import uvicorn
-from fakes import FINALS, FakeLlm, FakeNemo, engines_of
+from fakes import FINALS, FakeLlm, FakeEngine, engines_of
 from openai import OpenAI
 from starlette.testclient import TestClient
 from taskdata import make
@@ -27,7 +27,7 @@ from dictee.taskstore import TaskParams, TaskStore
 RATE = 16000
 
 REQUIRED_ENV = {
-    "NEMO_API_KEY": "test-nemo-key",
+    "CRISPASR_API_KEY": "test-crispasr-key",
     "LITELLM_URL": "http://litellm.test",
     "LITELLM_API_KEY": "test-litellm-key",
     "OPENWEBUI_SERVICE_KEY": "test-openwebui-key",
@@ -104,9 +104,9 @@ def store(db):
 
 
 @pytest.fixture
-def services(store, fake_nemo, settings, fake_llm):
-    """Ce que le traitement d'une tâche utilise : le registre, le faux NeMo, les réglages et le client du faux LiteLLM."""
-    return Services(store, engines_of(fake_nemo), settings, fake_llm.http)
+def services(store, fake_engine, settings, fake_llm):
+    """Ce que le traitement d'une tâche utilise : registre, faux moteur, réglages et client du faux LiteLLM."""
+    return Services(store, engines_of(fake_engine), settings, fake_llm.http)
 
 
 def write_wav(path, seconds: float, frequency: int = 400) -> None:
@@ -143,7 +143,7 @@ def wav_with_silences(directory: Path, seconds: float, silences: Sequence[tuple[
 
 def audio_task(services, seconds: float, mode: Mode = Mode.RAW):
     """Une tâche en file de `seconds` secondes, dont le WAV est déjà à sa place."""
-    params = TaskParams("fr-FR", mode, (GlossaryEntry("Nemotron"),), 1.0, "Corrige." if mode is Mode.CLEAN else None)
+    params = TaskParams("fr", mode, (GlossaryEntry("Nemotron"),), "Corrige." if mode is Mode.CLEAN else None)
     task = make(services.store, params=params, duration=seconds)
     audio = task_audio(services.settings, task.id)
     audio.parent.mkdir(parents=True)
@@ -153,7 +153,7 @@ def audio_task(services, seconds: float, mode: Mode = Mode.RAW):
 
 @pytest.fixture
 def no_retry_delays(monkeypatch):
-    """Retire les pauses des reprises auprès de NeMo : ni attente entre deux essais, ni attente de son retour.
+    """Retire les pauses des reprises auprès du moteur : ni attente entre deux essais, ni attente de son retour.
 
     Sans `autouse` : un fichier de tests l'applique à tous ses tests par `pytestmark`, un test seul par son argument.
     """
@@ -180,8 +180,8 @@ def client(settings):
 
 
 @pytest.fixture
-def fake_nemo():
-    return FakeNemo(finals=FINALS)
+def fake_engine():
+    return FakeEngine(finals=FINALS)
 
 
 @pytest.fixture
@@ -192,27 +192,27 @@ def fake_llm():
 
 
 @pytest.fixture
-def transcriptions_client(settings, fake_nemo, fake_llm):
-    """Client HTTP d'une app qui parle au faux NeMo et au faux LiteLLM."""
-    app = create_app(settings, engines=engines_of(fake_nemo), http=fake_llm.http)
+def transcriptions_client(settings, fake_engine, fake_llm):
+    """Client HTTP d'une app qui parle au faux moteur et au faux LiteLLM."""
+    app = create_app(settings, engines=engines_of(fake_engine), http=fake_llm.http)
     with TestClient(app, base_url="https://testserver") as test_client:
         yield test_client
 
 
 @pytest.fixture
 def live_client(transcriptions_client):
-    """Client de la dictée en direct : la même app, qui parle au faux NeMo ; il ouvre ses WebSocket dans un fil à part."""
+    """Client de la dictée en direct : la même app, sur le faux moteur ; il ouvre ses WebSocket dans un fil à part."""
     return transcriptions_client
 
 
 @pytest.fixture
-def live_server(settings, fake_nemo, fake_llm):
-    """URL de base d'un vrai serveur uvicorn de l'app sur le faux NeMo, sur un port libre de 127.0.0.1, dans un fil.
+def live_server(settings, fake_engine, fake_llm):
+    """URL de base d'un vrai serveur uvicorn de l'app sur le faux moteur, sur un port libre de 127.0.0.1, dans un fil.
 
     Le client temps réel du SDK d'OpenAI ouvre sa connexion par `websockets.sync` : il lui faut un vrai serveur, que
     `TestClient` ne fournit pas. `log_config=None` laisse la configuration des journaux du processus de test intacte.
     """
-    app = create_app(settings, engines=engines_of(fake_nemo), http=fake_llm.http)
+    app = create_app(settings, engines=engines_of(fake_engine), http=fake_llm.http)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_config=None, log_level="warning"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
