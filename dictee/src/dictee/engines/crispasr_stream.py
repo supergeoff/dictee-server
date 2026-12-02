@@ -48,6 +48,10 @@ MAX_PENDING_S = 120.0
 
 # Ce qui n'est ni lettre ni chiffre : la ponctuation d'un mot change d'un texte partiel à l'autre.
 _PUNCTUATION = re.compile(r"\W+")
+# Recalage d'un texte partiel dont la fenêtre a glissé (voir `_align`) : mots communs exigés, et mots que la coupe de la
+# fenêtre peut abîmer en tête du nouveau texte.
+_MIN_SHIFT_MATCH = 3
+_MAX_CUT_WORDS = 2
 
 
 def _words(text: str) -> list[tuple[str, str]]:
@@ -66,6 +70,24 @@ def _common_prefix(first: list[str], second: list[str]) -> int:
     return count
 
 
+def _align(known: list[str], keys: list[str]) -> tuple[int, int, int]:
+    """Où le texte partiel `keys` reprend les mots déjà connus de la prise de parole (`known`).
+
+    CrispASR ne décode que les `--stream-length` dernières millisecondes (10 s par défaut) : au-delà, le début de la
+    prise de parole sort du texte partiel, et sa coupe peut abîmer les premiers mots qui restent. Rend `(début, coupés,
+    stables)` : `keys[coupés:]` commence au mot `début` de `known`, et les `stables` premiers mots de la prise de
+    parole sont confirmés. Sans glissement, `début` et `coupés` valent 0 ; un glissement exige `_MIN_SHIFT_MATCH` mots
+    communs et l'emporte seulement s'il en confirme plus.
+    """
+    best = (0, 0, _common_prefix(known, keys))
+    for start in range(1, len(known)):
+        for cut in range(min(_MAX_CUT_WORDS, len(keys)) + 1):
+            run = _common_prefix(known[start:], keys[cut:])
+            if run >= _MIN_SHIFT_MATCH and run > best[2] - best[0]:
+                best = (start, cut, start + run)
+    return best
+
+
 class CrispasrLiveSession:
     """Une session de dictée en direct sur deux processus : ffmpeg, puis CrispASR.
 
@@ -77,10 +99,12 @@ class CrispasrLiveSession:
     attente.
 
     Les textes partiels sortent au fil de l'eau : un mot n'est émis qu'une fois vu à la même place dans deux événements
-    `partial` successifs de la même prise de parole, et jamais retiré ensuite. Le premier mot d'une prise de parole qui
-    suit une autre prise de parole depuis la dernière validation est précédé d'une espace. Quand CrispASR scinde un mot
-    déjà émis (`Némotron` devenu `Nemo Tron`), la suite des deltas peut répéter une partie du mot : seuls les deltas en
-    souffrent, le texte final fait foi.
+    `partial` successifs de la même prise de parole, et jamais retiré ensuite. Quand la fenêtre de CrispASR glisse sur
+    une longue prise de parole, le texte partiel perd son début : la session le recale sur les mots déjà vus (`_align`).
+    Les mots sortis de la fenêtre avant d'être confirmés sont émis tels qu'ils ont été vus en dernier. Le premier mot
+    d'une prise de parole qui suit une autre prise de parole depuis la dernière validation est précédé d'une espace.
+    Quand CrispASR scinde un mot déjà émis (`Némotron` devenu `Nemo Tron`), la suite des deltas peut répéter une partie
+    du mot : seuls les deltas en souffrent, le texte final fait foi.
 
     Les textes finals attendent la validation du client : CrispASR ferme seul une prise de parole à chaque pause, mais
     la route traite un `Final` reçu avant le commit comme une prise de parole fermée par le moteur. `commit` écrit donc
@@ -110,7 +134,7 @@ class CrispasrLiveSession:
         self._finals: list[tuple[float, str]] = []  # textes finals gardés jusqu'à la validation, avec leur début
         self._utterance: object = None  # la prise de parole dont `_previous` et `_emitted` suivent le texte
         self._utterance_start = 0.0  # le début, en temps d'audio, de cette prise de parole
-        self._previous: list[str] = []  # formes comparables du dernier texte partiel reçu
+        self._previous: list[tuple[str, str]] = []  # mots connus de la prise de parole, avec leur forme comparable
         self._emitted = 0  # mots déjà émis de la prise de parole en cours
         self._spoken = False  # un mot est sorti depuis la dernière validation
         self._reader = asyncio.create_task(self._read())
@@ -245,15 +269,14 @@ class CrispasrLiveSession:
     def _partial(self, utterance: object, text: str, start: float) -> None:
         """Émet les mots nouveaux de `text` que l'événement précédent de la même prise de parole confirme."""
         words = _words(text)
-        keys = [key for _, key in words]
         if utterance != self._utterance:
             self._utterance, self._previous, self._emitted = utterance, [], 0
             self._utterance_start = start
-        stable = _common_prefix(self._previous, keys)
-        self._previous = keys
+        begin, cut, stable = _align([key for _, key in self._previous], [key for _, key in words])
+        self._previous = self._previous[:begin] + words[cut:]
         if stable <= self._emitted:
             return
-        delta = " ".join(word for word, _ in words[self._emitted : stable])
+        delta = " ".join(word for word, _ in self._previous[self._emitted : stable])
         if self._emitted or self._spoken:
             delta = " " + delta
         self._emitted = stable

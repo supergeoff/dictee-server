@@ -149,6 +149,29 @@ async def test_revised_partial_never_retracts(scenario):
     assert [event for event in events if isinstance(event, Partial)] == [Partial("bonjour"), Partial(" à")]
 
 
+async def test_partials_follow_a_rolling_window(scenario):
+    # Au-delà de `--stream-length`, CrispASR ne décode plus que la fin de la prise de parole : le début sort du texte.
+    texts = ["un deux trois", "un deux trois quatre", "deux trois quatre cinq", "trois quatre cinq six"]
+    events = await dictate(scenario, [([*texts, texts[-1]], "Un deux trois quatre cinq six.")], speech(5))
+
+    assert [event for event in events if isinstance(event, Partial)] == [
+        Partial("un deux trois"),
+        Partial(" quatre"),
+        Partial(" cinq"),
+        Partial(" six"),
+    ]
+
+
+async def test_rolling_window_may_cut_its_first_word(scenario):
+    texts = ["un deux trois quatre cinq", "un deux trois quatre cinq", "eux trois quatre cinq six"]
+    events = await dictate(scenario, [([*texts, texts[-1]], "Un deux trois quatre cinq six.")], speech(4))
+
+    assert [event for event in events if isinstance(event, Partial)] == [
+        Partial("un deux trois quatre cinq"),
+        Partial(" six"),
+    ]
+
+
 async def test_final_event_becomes_final(scenario):
     events = await dictate(scenario, [(["bonjour"], "Bonjour à tous.")], speech(1))
 
