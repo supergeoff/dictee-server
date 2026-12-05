@@ -183,6 +183,18 @@ async def test_long_tasks_run_one_at_a_time_in_order_of_arrival(services, held):
     await wait_until(lambda: held.started == [first.id, second.id])
 
 
+async def test_the_next_long_task_starts_as_soon_as_the_running_one_is_cancelled(services, held):
+    # Le moteur s'arrête quand dictee ferme sa requête : la tâche longue suivante n'attend pas sa réponse.
+    runner = await runner_for(services, LongLane(3), held)
+    first, second = long_task(services), long_task(services)
+    runner.submit(first, None)
+    runner.submit(second, None)
+    await wait_until(lambda: held.started == [first.id])
+    with anyio.fail_after(2):
+        await runner.cancel(first.id)
+    await wait_until(lambda: held.started == [first.id, second.id])
+
+
 async def test_a_task_is_long_above_the_threshold_only(services, held):
     runner = await runner_for(services, LongLane(3), held, start=False)
     threshold = services.settings.long_audio_seconds
