@@ -11,7 +11,6 @@ from email.parser import BytesParser
 from email.policy import default
 from pathlib import Path
 
-import anyio
 import httpx
 
 from dictee.engines import Engines
@@ -183,8 +182,6 @@ class FakeEngine:
         self.pcm = pcm
         self.error = error
         self.release = release
-        # `settled` attend cet événement quand un test le pose : le moteur traite encore une requête abandonnée.
-        self.settling: anyio.Event | None = None
         self.after = after
         self.chunks = (CHUNK,) if chunks is None else tuple(chunks)
         self.ready_answers = (True,) if ready_answers is None else tuple(ready_answers)
@@ -296,10 +293,6 @@ class FakeEngine:
         if isinstance(chunk, Exception):
             raise chunk
         return chunk
-
-    async def settled(self) -> None:
-        if self.settling is not None:
-            await self.settling.wait()
 
     async def ready(self) -> bool:
         self.calls.append({"ready": True})

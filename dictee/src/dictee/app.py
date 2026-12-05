@@ -136,8 +136,7 @@ def create_app(
     app.state.engines = engines
     app.state.http = http
     app.state.store = TaskStore(app.state.db)
-    # Les moteurs peuvent n'exister qu'au démarrage : la file lit `app.state.engines` à chaque tour.
-    app.state.lane = LongLane(settings.max_queued_long, settled=lambda: app.state.engines.stt.settled())
+    app.state.lane = LongLane(settings.max_queued_long)
     app.state.voices = None
     app.state.previews = PreviewCache()
     return app

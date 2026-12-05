@@ -4,10 +4,9 @@ import asyncio
 import contextlib
 import json
 
-import anyio
 import httpx
 import pytest
-from conftest import audio_task, wait_until, write_wav
+from conftest import audio_task, write_wav
 from fakes import CRISPASR_FIXTURES, FakeCrispasr, FakeEngine
 
 from dictee import cuts
@@ -296,9 +295,8 @@ async def test_the_sent_file_is_closed_after_a_server_error(tmp_path, fake_crisp
     assert call["files"]["file"][1].closed
 
 
-async def test_the_sent_file_is_closed_once_an_abandoned_request_ends(tmp_path, fake_crispasr, crispasr, monkeypatch):
-    # La requête abandonnée garde son fichier : elle le ferme à sa fin, et non à l'annulation.
-    fake_crispasr.transcription_delay = 0.3
+async def test_the_sent_file_is_closed_after_a_cancellation(tmp_path, fake_crispasr, crispasr, monkeypatch):
+    fake_crispasr.transcription_delay = 30.0
     calls = recording_requests(crispasr, monkeypatch)
     wav = tmp_path / "audio.wav"
     write_wav(wav, 3.0)
@@ -309,64 +307,7 @@ async def test_the_sent_file_is_closed_once_an_abandoned_request_ends(tmp_path, 
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    with anyio.fail_after(2):
-        await crispasr.settled()
     assert call["files"]["file"][1].closed
-
-
-async def cancelled_whole_request(adapter, fake, wav) -> None:
-    """Lance la requête d'un fichier avec personnes, attend que le serveur l'ait reçue, puis l'annule."""
-    task = asyncio.create_task(run(adapter, wav, speakers=True))
-    await wait_until(lambda: any(r["path"] == "/v1/audio/transcriptions" for r in fake.requests))
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-
-
-async def test_a_cancelled_whole_request_stays_open_until_the_server_answers(tmp_path, fake_crispasr, crispasr):
-    # CrispASR ne s'arrête pas quand le client raccroche : la requête reste ouverte, seule façon de savoir quand il a
-    # fini. `settled` ne rend la main qu'à la réponse.
-    fake_crispasr.transcription_delay = 0.3
-    wav = tmp_path / "audio.wav"
-    write_wav(wav, 3.0)
-    await cancelled_whole_request(crispasr, fake_crispasr, wav)
-    settled = asyncio.create_task(crispasr.settled())
-    await asyncio.sleep(0.05)
-    assert not settled.done() and fake_crispasr.answered == 0
-    with anyio.fail_after(2):
-        await settled
-    assert fake_crispasr.answered == 1
-
-
-async def test_an_abandoned_request_that_fails_settles_without_raising(tmp_path, fake_crispasr, crispasr):
-    fake_crispasr.transcription_delay = 0.1
-    fake_crispasr.transcription_statuses = [500]
-    wav = tmp_path / "audio.wav"
-    write_wav(wav, 3.0)
-    await cancelled_whole_request(crispasr, fake_crispasr, wav)
-    with anyio.fail_after(2):
-        await crispasr.settled()
-
-
-async def test_settled_returns_at_once_when_nothing_was_abandoned(tmp_path, fake_crispasr, crispasr):
-    wav = tmp_path / "audio.wav"
-    write_wav(wav, 3.0)
-    await run(crispasr, wav, speakers=True)
-    with anyio.fail_after(0.1):
-        await crispasr.settled()
-
-
-async def test_a_cancelled_file_without_speakers_leaves_nothing_to_settle(wav_40s, fake_crispasr, crispasr):
-    # Sans personnes, le fichier part par morceaux : le serveur n'a plus rien à traiter une fois le morceau en cours
-    # rendu, donc rien n'est gardé ouvert.
-    fake_crispasr.transcription_delay = 30.0
-    task = asyncio.create_task(run(crispasr, wav_40s))
-    await wait_until(lambda: any(r["path"] == "/v1/audio/transcriptions" for r in fake_crispasr.requests))
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    with anyio.fail_after(0.1):
-        await crispasr.settled()
 
 
 async def test_speakers_send_the_whole_file_in_one_request(tmp_path, fake_crispasr, crispasr):
@@ -421,10 +362,8 @@ async def test_an_error_raised_by_on_progress_reaches_the_caller(tmp_path, fake_
 
 
 @pytest.mark.usefixtures("fast_progress")
-async def test_closing_the_stream_stops_the_progress_estimate_and_leaves_no_task_once_settled(
-    tmp_path, fake_crispasr, crispasr
-):
-    fake_crispasr.transcription_delay = 0.3
+async def test_closing_the_stream_stops_the_request_and_the_progress_estimate(tmp_path, fake_crispasr, crispasr):
+    fake_crispasr.transcription_delay = 30.0
     wav = tmp_path / "audio.wav"
     write_wav(wav, 3.0)
     before = set(asyncio.all_tasks())
@@ -438,8 +377,6 @@ async def test_closing_the_stream_stops_the_progress_estimate_and_leaves_no_task
     seen = len(calls)
     await asyncio.sleep(0.1)
     assert len(calls) == seen
-    with anyio.fail_after(2):
-        await crispasr.settled()
     assert set(asyncio.all_tasks()) <= before | {asyncio.current_task()}
 
 
@@ -491,3 +428,18 @@ async def test_unreachable_message_is_fixed_and_chained():
         await chunk(failing(error))
     assert str(raised.value) == "CrispASR is unreachable"
     assert raised.value.__cause__ is error
+
+
+async def test_a_cancelled_whole_request_is_cut_before_the_server_answers(tmp_path, fake_crispasr, crispasr):
+    # CrispASR 0.8.56 arrête une réunion quand dictee ferme sa requête : l'annulation doit couper la requête.
+    fake_crispasr.transcription_delay = 0.3
+    wav = tmp_path / "audio.wav"
+    write_wav(wav, 3.0)
+    task = asyncio.create_task(run(crispasr, wav, speakers=True))
+    await asyncio.sleep(0.1)
+    assert [r["path"] for r in fake_crispasr.requests] == ["/v1/audio/transcriptions"]
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.5)
+    assert fake_crispasr.answered == 0
