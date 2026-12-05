@@ -113,8 +113,6 @@ class CrispasrTranscriber:
         self._headers = {"Authorization": f"Bearer {api_key}"}
         self._http = http
         self._diar_method = diar_method
-        # Les requêtes d'un fichier entier dont l'appelant est parti, gardées ouvertes jusqu'à leur fin (`settled`).
-        self._abandoned: set[asyncio.Task] = set()
 
     async def _request(
         self, method: str, path: str, *, timeout: float, authenticated: bool = True, **kwargs
@@ -162,8 +160,7 @@ class CrispasrTranscriber:
         `PROGRESS_EVERY_S` secondes une estimation tirée du temps écoulé (`estimated_seconds`), parce que le serveur
         n'annonce pas d'avancement pour ce modèle. Sans `speakers`, le fichier est coupé aux silences en morceaux de
         `STREAM_CHUNK_S` au plus : chaque morceau fini sort en un `Final` aux instants du fichier, puis `on_progress`
-        reçoit la fin de ce morceau. Fermer le générateur avant la fin arrête l'estimation et la requête d'un morceau ;
-        la requête d'un fichier entier reste ouverte jusqu'à la réponse du serveur (voir `_transcribe_whole`).
+        reçoit la fin de ce morceau. Fermer le générateur avant la fin arrête la requête en cours et l'estimation.
         """
         if speakers:
             yield await self._transcribe_whole(wav, language, on_progress)
@@ -175,52 +172,25 @@ class CrispasrTranscriber:
     async def _transcribe_whole(self, wav: Path, language: str, on_progress: Callable[[float], None] | None) -> Final:
         """Le fichier entier en une requête avec les personnes, avec l'avancement estimé pendant l'attente.
 
-        Si l'appelant part avant la réponse (annulation, ou erreur levée par `on_progress`), l'estimation s'arrête mais
-        la requête reste ouverte : le serveur ne s'arrête pas quand le client raccroche, et sa réponse est le seul
-        signal qu'il a fini. `settled` attend ces requêtes abandonnées.
-        """
-        duration = _duration(wav)
-        request = asyncio.create_task(self._post_whole(wav, language, duration))
-        reader = None if on_progress is None else asyncio.create_task(_estimate_progress(on_progress, duration))
-        try:
-            # L'estimation ne finit jamais d'elle-même : si elle se termine, `on_progress` a levé.
-            await asyncio.wait([request] if reader is None else [request, reader], return_when=asyncio.FIRST_COMPLETED)
-            if reader is not None and reader.done():
-                reader.result()
-            response = request.result()
-        finally:
-            if reader is not None:
-                reader.cancel()
-                await asyncio.gather(reader, return_exceptions=True)
-            if request.done():
-                self._forget(request)  # lit son échec quand c'est `on_progress` qui a levé
-            else:
-                self._abandoned.add(request)
-                request.add_done_callback(self._forget)
-        return _final(response, with_speakers=True)
-
-    async def _post_whole(self, wav: Path, language: str, duration: float) -> httpx.Response:
-        """La requête d'un fichier entier, qui ouvre et ferme elle-même le fichier : elle peut survivre à son appelant.
-
         httpx lit le fichier ouvert par blocs pendant l'envoi : l'audio d'une réunion ne passe pas en mémoire d'un bloc.
         """
+        duration = _duration(wav)
         extra = {"diarize": "true", "diarize_method": self._diar_method}
         with wav.open("rb") as audio:
-            return await self._post_audio(audio, language, extra, timeout=whole_timeout(duration))
-
-    def _forget(self, request: asyncio.Task) -> None:
-        """Oublie une requête abandonnée qui vient de finir ; son échec est lu ici, personne d'autre ne l'attend."""
-        self._abandoned.discard(request)
-        if not request.cancelled():
-            request.exception()
-
-    async def settled(self) -> None:
-        """Attend que le serveur ait fini les requêtes abandonnées ; rend la main tout de suite quand il n'y en a pas.
-
-        Une requête abandonnée finit par sa réponse, par une erreur ou par son délai de lecture (`whole_timeout`).
-        """
-        while self._abandoned:
-            await asyncio.wait(set(self._abandoned))
+            request = asyncio.create_task(self._post_audio(audio, language, extra, timeout=whole_timeout(duration)))
+            reader = None if on_progress is None else asyncio.create_task(_estimate_progress(on_progress, duration))
+            tasks = [request] if reader is None else [request, reader]
+            try:
+                # L'estimation ne finit jamais d'elle-même : si elle se termine, `on_progress` a levé.
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                if reader is not None and reader.done():
+                    reader.result()
+                response = await request
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        return _final(response, with_speakers=True)
 
     async def _transcribe_chunks(
         self,

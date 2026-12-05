@@ -11,7 +11,6 @@ from email.parser import BytesParser
 from email.policy import default
 from pathlib import Path
 
-import anyio
 import httpx
 
 from dictee.engines import Engines
@@ -183,8 +182,6 @@ class FakeEngine:
         self.pcm = pcm
         self.error = error
         self.release = release
-        # `settled` attend cet événement quand un test le pose : le moteur traite encore une requête abandonnée.
-        self.settling: anyio.Event | None = None
         self.after = after
         self.chunks = (CHUNK,) if chunks is None else tuple(chunks)
         self.ready_answers = (True,) if ready_answers is None else tuple(ready_answers)
@@ -297,10 +294,6 @@ class FakeEngine:
             raise chunk
         return chunk
 
-    async def settled(self) -> None:
-        if self.settling is not None:
-            await self.settling.wait()
-
     async def ready(self) -> bool:
         self.calls.append({"ready": True})
         return self.ready_answers[min(len(self.ready_calls), len(self.ready_answers)) - 1]
@@ -360,8 +353,9 @@ class FakeCrispasr:
     formulaire hors fichier) et `file` (le contenu du fichier envoyé). `health_statuses` et `transcription_statuses`
     sont les codes que les appels successifs reçoivent ; le dernier se répète une fois la liste épuisée. Un code de
     transcription autre que 200 répond un corps d'erreur qui cite `SECRET`, pour vérifier que l'adaptateur ne le
-    reprend pas. `fixture` est le fichier de `tests/fixtures/crispasr/` que la transcription rend. `http` est le
-    client HTTP à donner à l'adaptateur.
+    reprend pas. `transcription_delay` est le délai, en secondes, avant la réponse d'une transcription, et `answered`
+    compte les transcriptions menées jusqu'à leur réponse : une requête coupée avant n'y compte pas. `fixture` est le
+    fichier de `tests/fixtures/crispasr/` que la transcription rend. `http` est le client HTTP à donner à l'adaptateur.
     """
 
     SECRET = "texte-secret-du-serveur"
