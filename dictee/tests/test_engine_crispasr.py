@@ -431,7 +431,7 @@ async def test_unreachable_message_is_fixed_and_chained():
 
 
 async def test_a_cancelled_whole_request_is_cut_before_the_server_answers(tmp_path, fake_crispasr, crispasr):
-    # CrispASR 0.8.56 arrête une réunion quand dictee ferme sa requête : l'annulation doit couper la requête.
+    # Le serveur CrispASR arrête une réunion quand dictee ferme sa requête (CrispStrobe/CrispASR#615) : l'annulation doit couper la requête.
     fake_crispasr.transcription_delay = 0.3
     wav = tmp_path / "audio.wav"
     write_wav(wav, 3.0)
