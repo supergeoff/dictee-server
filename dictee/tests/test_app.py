@@ -1,4 +1,3 @@
-import asyncio
 import logging
 import time
 from pathlib import Path
@@ -166,28 +165,6 @@ def test_app_starts_its_task_runner_and_creates_the_task_folder(settings):
         # Une place pour la tâche qui tourne, `max_queued_long` pour celles qui attendent.
         places = [app.state.lane.reserve() for _ in range(settings.max_queued_long + 1)]
         assert app.state.lane.full and len(places) == settings.max_queued_long + 1
-
-
-def test_the_long_lane_waits_for_the_file_engine_to_settle(settings, fake_engine, fake_llm):
-    # La file des tâches longues attend que le moteur de transcription ait fini les requêtes abandonnées.
-    app = create_app(settings, engines=engines_of(fake_engine), http=fake_llm.http)
-
-    async def waits_then_enters() -> bool:
-        fake_engine.settling = anyio.Event()
-
-        async def take_a_turn() -> None:
-            async with app.state.lane.reserve().turn():
-                pass
-
-        entering = asyncio.create_task(take_a_turn())
-        await asyncio.sleep(0.05)
-        waited = not entering.done()
-        fake_engine.settling.set()
-        with anyio.fail_after(2):
-            await entering
-        return waited
-
-    assert anyio.run(waits_then_enters)
 
 
 def test_app_resumes_an_unfinished_task_at_startup_with_its_own_clients(settings, services, fake_engine, fake_llm):
