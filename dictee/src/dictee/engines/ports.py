@@ -59,13 +59,6 @@ class FileTranscriber(Protocol):
         """Transcrit un morceau d'audio donné en octets WAV et rend son `Final`."""
         ...
 
-    async def settled(self) -> None:
-        """Attend la fin du travail que le moteur poursuit pour des requêtes abandonnées par leur appelant.
-
-        Un moteur qui s'arrête dès que l'appelant part rend la main tout de suite.
-        """
-        ...
-
     async def ready(self) -> bool:
         """Dit si le moteur est prêt à transcrire."""
         ...

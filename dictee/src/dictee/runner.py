@@ -60,15 +60,10 @@ class LongLane:
     test et l'incrément, donc sans course entre deux requêtes. Une place se réserve (`reserve`) avant que la tâche
     demande son tour (`LongTicket.turn`) : une tâche longue refusée l'est donc tout de suite, avant que son audio soit
     décodé en entier. Un flux long (`stream=true`) y prend sa place comme une tâche longue.
-
-    `settled`, s'il est donné, est attendu au début de chaque tour, avant le travail : il rend la main quand le moteur
-    a fini ce qu'il poursuit pour une tâche annulée. Une tâche longue n'entre donc pas dans un moteur qui en traite
-    encore une autre, et elle reste en file pendant cette attente.
     """
 
-    def __init__(self, max_waiting: int, *, settled: Callable[[], Awaitable[object]] | None = None) -> None:
+    def __init__(self, max_waiting: int) -> None:
         self._capacity = 1 + max_waiting
-        self._settled = settled
         self._lock = asyncio.Lock()
         # Les places prises : celle qui tourne, celles qui attendent et celles réservées dont le tour n'est pas demandé.
         self._taken = 0
@@ -105,15 +100,13 @@ class LongTicket:
 
     @contextlib.asynccontextmanager
     async def turn(self) -> AsyncIterator[None]:
-        """Attend derrière la tâche longue qui tourne, puis que le moteur soit libre, et tourne jusqu'à la sortie.
+        """Attend derrière la tâche longue qui tourne, puis tourne jusqu'à la sortie du bloc.
 
         La place est rendue à la sortie, quelle qu'elle soit : fin normale, erreur ou annulation, y compris pendant
         l'attente. Une tâche longue annulée pendant qu'elle attend libère donc sa place.
         """
         try:
             async with self._lane._lock:
-                if self._lane._settled is not None:
-                    await self._lane._settled()
                 yield
         finally:
             self.release()
