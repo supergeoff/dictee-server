@@ -39,7 +39,7 @@
 - Consomme : la fixture `fake_crispasr` (`FakeCrispasr`, compteur `answered` des réponses menées à leur terme, liste `requests`, délai `transcription_delay`), la fixture `crispasr` et l'aide `run(adapter, wav, **kwargs)` de `test_engine_crispasr.py`, et `write_wav` de `conftest`.
 - Produit : `CrispasrTranscriber` sans `settled`, `LongLane(max_waiting)` sans paramètre `settled`, `FileTranscriber` sans `settled`.
 
-- [ ] **Étape 1 : écrire le test qui échoue, à la fin de `dictee/tests/test_engine_crispasr.py`**
+- [x] **Étape 1 : écrire le test qui échoue, à la fin de `dictee/tests/test_engine_crispasr.py`**
 
 ```python
 async def test_a_cancelled_whole_request_is_cut_before_the_server_answers(tmp_path, fake_crispasr, crispasr):
@@ -57,33 +57,33 @@ async def test_a_cancelled_whole_request_is_cut_before_the_server_answers(tmp_pa
     assert fake_crispasr.answered == 0
 ```
 
-- [ ] **Étape 2 : vérifier qu'il échoue**
+- [x] **Étape 2 : vérifier qu'il échoue**
 
 Lancer : `make test ARGS="tests/test_engine_crispasr.py::test_a_cancelled_whole_request_is_cut_before_the_server_answers"`
 Attendu : FAIL sur `assert fake_crispasr.answered == 0` (le contournement mène la requête à sa réponse : `1 == 0`).
 
-- [ ] **Étape 3 : annuler le commit du contournement en gardant le test**
+- [x] **Étape 3 : annuler le commit du contournement en gardant le test**
 
 Lancer : `git stash push -- dictee/tests/test_engine_crispasr.py && git revert --no-commit 87ab547 && git stash pop`
 Attendu : aucun conflit ; `git status --short` liste les 11 fichiers ci-dessus, et `git stash list` est vide. En cas de conflit, arrêter et rapporter (`git revert --abort`, puis `git stash pop` si le stash reste).
 
 Puis remettre dans `FakeCrispasr` (`dictee/tests/fakes.py`) le compteur `answered` et le corps de `_serve` qui le compte, tels qu'avant le revert : `87ab547` les avait ajoutés, et le nouveau test en a besoin. `git diff b29880c -- dictee/tests/fakes.py` ne montre ensuite que le retrait de `import anyio`, de `settling` et de `settled`.
 
-- [ ] **Étape 4 : vérifier que le test passe**
+- [x] **Étape 4 : vérifier que le test passe**
 
 Lancer la commande de l'étape 2. Attendu : PASS.
 
-- [ ] **Étape 5 : lancer toute la suite**
+- [x] **Étape 5 : lancer toute la suite**
 
 Lancer : `make test`
 Attendu : tous les tests passent, sans avertissement nouveau. Noter le nombre de tests.
 
-- [ ] **Étape 6 : vérifier qu'il ne reste rien du contournement**
+- [x] **Étape 6 : vérifier qu'il ne reste rien du contournement**
 
 Lancer : `git grep -n -e settled -e _abandoned -e _forget -e _post_whole -e settling -- dictee/src/dictee/engines dictee/src/dictee/runner.py dictee/src/dictee/app.py dictee/tests/fakes.py dictee/tests/test_app.py dictee/tests/test_runner.py dictee/tests/test_engine_crispasr.py`
 Attendu : aucune ligne. (`SETTLED_DECISIONS` de `taskstore.py` et `_forget` de `lifecycle.py` existent ailleurs et n'ont rien à voir avec le contournement.)
 
-- [ ] **Étape 7 : commit**
+- [x] **Étape 7 : commit**
 
 ```bash
 git add -A dictee README.md docs/superpowers/specs/2026-10-31-dictee-server-design.md docs/superpowers/specs/2026-11-28-moteurs-audio-design.md
@@ -106,17 +106,17 @@ EOF
 
 **Interfaces :** aucune ; la tâche 1 a remis ces trois textes dans leur état d'avant le 29 novembre.
 
-- [ ] **Étape 1 : `README.md`**
+- [x] **Étape 1 : `README.md`**
 
 Remplacer la phrase `Le serveur CrispASR termine la requête qu'il a déjà reçue : une réunion annulée occupe encore un worker et sa mémoire jusqu'à la fin de son traitement.` par :
 
-`dictee ferme alors la requête qu'il avait envoyée au serveur CrispASR. Depuis la version 0.8.56, le serveur s'arrête avant le morceau suivant ou avant la séparation des locuteurs et libère son worker ; un morceau ou une séparation des locuteurs déjà commencés vont jusqu'au bout.`
+`dictee ferme alors la requête qu'il avait envoyée au serveur CrispASR. Depuis la version 0.8.56 de CrispASR, le serveur s'arrête avant le morceau suivant ou avant la séparation des locuteurs et libère son worker ; un morceau ou une séparation des locuteurs déjà commencés vont jusqu'au bout.`
 
-- [ ] **Étape 2 : spec du 31 octobre**
+- [x] **Étape 2 : spec du 31 octobre**
 
 Remplacer la phrase `Le serveur CrispASR termine la requête qu'il a déjà reçue : une réunion annulée y occupe encore un worker et sa mémoire jusqu'à la fin de son traitement.` par la même phrase de remplacement qu'à l'étape 1.
 
-- [ ] **Étape 3 : constat de la spec du 28 novembre**
+- [x] **Étape 3 : constat de la spec du 28 novembre**
 
 Remplacer toute la puce qui commence par `- **Annulation et moteur.**` par :
 
@@ -124,12 +124,12 @@ Remplacer toute la puce qui commence par `- **Annulation et moteur.**` par :
 
 (Les accents graves autour de `cancelled` sont de vrais accents graves Markdown dans le fichier.)
 
-- [ ] **Étape 4 : vérifier**
+- [x] **Étape 4 : vérifier**
 
 Lancer : `git grep -n "termine la requête qu'il a déjà reçue" -- README.md docs/superpowers/specs/` puis `git grep -c "0.8.56" -- README.md docs/superpowers/specs/2026-10-31-dictee-server-design.md docs/superpowers/specs/2026-11-28-moteurs-audio-design.md`
 Attendu : la première commande ne rend rien ; la seconde rend au moins 1 pour chacun des trois fichiers. Relire les trois paragraphes modifiés dans leur contexte.
 
-- [ ] **Étape 5 : commit**
+- [x] **Étape 5 : commit**
 
 ```bash
 git add README.md docs/superpowers/specs/2026-10-31-dictee-server-design.md docs/superpowers/specs/2026-11-28-moteurs-audio-design.md

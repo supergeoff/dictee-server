@@ -18,7 +18,7 @@ Quand une réunion est annulée, dictee ferme sa requête au serveur CrispASR, q
 
 Le contournement est retiré par l'annulation du commit `87ab547` (`git revert`), qui s'applique sans conflit sur `main` (vérifié le 5 décembre 2026 sur `b0ddd6b`). Le code revient à son état d'avant le 29 novembre : à l'annulation, `_transcribe_whole` annule la requête HTTP, ce qui ferme la connexion. Le revert retire `_abandoned`, `_forget`, `_post_whole` et `settled` de l'adaptateur `crispasr`, `settled` du rôle `FileTranscriber`, le paramètre `settled` de `LongLane` et son branchement dans `create_app`, l'attribut `settling` du faux moteur, ainsi que les tests de ce mécanisme. Il rétablit les deux tests d'avant, qui vérifient la fermeture du fichier envoyé et l'absence de tâche asyncio restante après une annulation.
 
-Un nouveau test vérifie que la requête d'une réunion annulée est coupée avant la réponse du faux serveur. Il échoue avec le contournement et passe après le revert.
+Un nouveau test vérifie que la requête d'une réunion annulée est coupée avant la réponse du faux serveur. Il échoue avec le contournement et passe après le revert. Un second test vérifie que la tâche longue suivante démarre dès l'annulation de celle qui tourne.
 
 La documentation décrit ensuite le nouveau comportement : le paragraphe de l'annulation dans `README.md` et dans la spec du 31 octobre, et le constat « Annulation et moteur » de la spec du 28 novembre.
 
