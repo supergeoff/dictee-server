@@ -46,6 +46,10 @@ Un retour arrière suit l'ordre inverse : dictee revient d'abord au code avec co
 - Après l'étape 1 de la mise en production, `/health` répond 200, une dictée courte est transcrite, et la dictée en direct de Dictate fonctionne, car son protocole a été relevé sur la version 0.8.55.
 - Après l'étape 4, une réunion lancée depuis dictee-app puis annulée en cours fait apparaître `client disconnected, stopping transcription` dans le journal du conteneur `crispasr`, et le CPU de ce conteneur retombe.
 
+## Constat en production
+
+Le 5 décembre 2026, une réunion synthétique de 8 minutes (`dictee-diarize`, en arrière-plan) a été annulée 31 s après son départ. Le serveur CrispASR 0.8.56 a écrit `client disconnected, stopping transcription (before diarization)` 17 s plus tard, à la fin de la transcription, puis son CPU est retombé à zéro sans séparation des locuteurs. Avec le moteur parakeet, le serveur ne vérifie donc pas la connexion entre les morceaux : seul le point de contrôle placé avant la séparation des locuteurs agit. La limite acceptée s'étend ainsi à la fin de la transcription d'une réunion annulée, pendant laquelle une réunion suivante peut démarrer. La mémoire de cette phase est celle de la transcription, plus basse que celle de la séparation des locuteurs, qui est désormais épargnée dès qu'elle n'a pas commencé.
+
 ## Hors périmètre
 
 - Aucune route d'annulation n'existe chez CrispASR : le mainteneur a fait de la fermeture de connexion le seul moyen d'annuler.
