@@ -96,7 +96,7 @@ main { overflow-x: auto; }
 <section class="slide" id="slide-2">
 <svg viewBox="0 0 1280 720" role="img" aria-labelledby="2026-12-05-annulation-moteur-amont-schema-2-title 2026-12-05-annulation-moteur-amont-schema-2-desc">
   <title id="2026-12-05-annulation-moteur-amont-schema-2-title">Après : CrispASR 0.8.56 sans contournement</title>
-  <desc id="2026-12-05-annulation-moteur-amont-schema-2-desc">Quand la réunion A est annulée pendant son calcul, dictee ferme sa requête, CrispASR s’arrête avant le morceau suivant et B part aussitôt.</desc>
+  <desc id="2026-12-05-annulation-moteur-amont-schema-2-desc">Quand la réunion A est annulée pendant son calcul, dictee ferme sa requête, CrispASR s’arrête avant la séparation des locuteurs et B part aussitôt.</desc>
   <defs>
     <marker id="s2-blue" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="10" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#1a4fc0"/></marker>
     <marker id="s2-green" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="10" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#05713a"/></marker>
@@ -121,7 +121,7 @@ main { overflow-x: auto; }
   <text class="name" x="1004" y="324">CrispASR</text>
   <text class="sub" x="1004" y="348">serveur, 2 workers</text>
 
-  <text class="note" x="1232" y="262" text-anchor="end">S’arrête avant le morceau suivant</text>
+  <text class="note" x="1232" y="262" text-anchor="end">S’arrête avant la séparation des locuteurs</text>
 
   <rect class="mask" x="362" y="304" width="88" height="18" rx="2"/>
   <text class="label t-green" x="406" y="317">ANNULER</text>
@@ -130,7 +130,7 @@ main { overflow-x: auto; }
   <rect class="mask" x="846" y="550" width="96" height="18" rx="2"/>
   <text class="label t-blue" x="894" y="563">REQUÊTE</text>
 
-  <text class="limit" x="48" y="616">Limite : une séparation des locuteurs déjà commencée va jusqu’au bout, et B peut alors s’y ajouter.</text>
+  <text class="limit" x="48" y="616">Limite : la transcription en cours et une séparation des locuteurs déjà commencée vont jusqu’au bout, et B peut alors s’y ajouter.</text>
 
   <line x1="48" y1="648" x2="1232" y2="648" stroke="#e2e2e2" stroke-width="1"/>
   <path class="link s-blue" d="M48,684 H84"/>
