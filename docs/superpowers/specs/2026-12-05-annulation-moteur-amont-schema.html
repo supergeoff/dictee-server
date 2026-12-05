@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CrispASR : annulation d’une réunion avant et après le contournement</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@500;700&display=swap" rel="stylesheet">
+<style>
+html, body { margin: 0; background: #ffffff; }
+main { overflow-x: auto; }
+.slide svg { display: block; width: 100%; min-width: 1280px; height: auto; font-family: "Figtree", system-ui, sans-serif; }
+.title { font-size: 40px; font-weight: 700; letter-spacing: -0.02em; fill: #0b0b0b; }
+.lede { font-size: 18px; font-weight: 500; fill: #5c5c5c; }
+.cond { font-size: 16px; font-weight: 500; fill: #0b0b0b; }
+.name { font-size: 16px; font-weight: 700; fill: #0b0b0b; }
+.sub, .note { font-size: 12px; font-weight: 500; fill: #5c5c5c; }
+.limit { font-size: 14px; font-weight: 500; fill: #5c5c5c; }
+.legend { font-size: 12px; font-weight: 500; fill: #0b0b0b; }
+.label { font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-anchor: middle; }
+.box { fill: #f3f3f3; stroke: #e2e2e2; stroke-width: 1.5; }
+.meet { fill: #ffffff; stroke: #e2e2e2; stroke-width: 1.5; }
+.focus { fill: #ececec; stroke: #0b0b0b; stroke-width: 2; }
+.chip { fill: #f3f3f3; stroke: #e2e2e2; stroke-width: 1; }
+.mask { fill: #ffffff; }
+.link { fill: none; stroke-width: 2; }
+.dash { stroke-dasharray: 6 5; stroke-width: 1.5; }
+.s-blue { stroke: #1a4fc0; } .s-green { stroke: #05713a; } .s-amber { stroke: #7c4a00; } .s-gray { stroke: #5c5c5c; }
+.t-blue { fill: #1a4fc0; } .t-green { fill: #05713a; } .t-amber { fill: #7c4a00; } .t-gray { fill: #5c5c5c; }
+</style>
+</head>
+<body>
+<main>
+
+<section class="slide" id="slide-1">
+<svg viewBox="0 0 1280 720" role="img" aria-labelledby="2026-12-05-annulation-moteur-amont-schema-1-title 2026-12-05-annulation-moteur-amont-schema-1-desc">
+  <title id="2026-12-05-annulation-moteur-amont-schema-1-title">Aujourd’hui : CrispASR 0.8.55 et contournement</title>
+  <desc id="2026-12-05-annulation-moteur-amont-schema-1-desc">Quand la réunion A est annulée pendant son calcul, dictee garde sa requête ouverte, CrispASR calcule A jusqu’au bout et B attend la fin de A.</desc>
+  <defs>
+    <marker id="s1-blue" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="10" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#1a4fc0"/></marker>
+    <marker id="s1-green" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="10" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#05713a"/></marker>
+    <marker id="s1-amber" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="10" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#7c4a00"/></marker>
+    <marker id="s1-gray" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="10" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#5c5c5c"/></marker>
+  </defs>
+  <rect width="1280" height="720" fill="#ffffff"/>
+  <text class="title" x="48" y="92">Aujourd’hui : CrispASR 0.8.55 et contournement</text>
+  <rect class="chip" x="48" y="116" width="452" height="36" rx="6"/>
+  <text class="cond" x="64" y="140">Condition : Réunion A annulée pendant son calcul</text>
+  <text class="lede" x="48" y="196">Le calcul de A est perdu : B attend toute la fin de A.</text>
+
+  <path class="link s-green" d="M296,330 H516" marker-end="url(#s1-green)"/>
+  <path class="link s-blue" d="M764,330 H984" marker-end="url(#s1-blue)"/>
+  <path class="link s-amber dash" d="M1060,378 V462 Q1060,470 1052,470 H708 Q700,470 700,462 V378" marker-end="url(#s1-amber)"/>
+  <path class="link s-gray" d="M604,378 V540" marker-end="url(#s1-gray)"/>
+  <path class="link s-blue" d="M764,576 H1132 Q1140,576 1140,568 V378" marker-end="url(#s1-blue)"/>
+
+  <rect class="box" x="48" y="282" width="248" height="96" rx="10"/>
+  <text class="name" x="68" y="324">dictee-app</text>
+  <text class="sub" x="68" y="348">bouton Annuler</text>
+  <rect class="box" x="516" y="282" width="248" height="96" rx="10"/>
+  <text class="name" x="536" y="324">dictee</text>
+  <text class="sub" x="536" y="348">file des tâches longues</text>
+  <rect class="focus" x="984" y="282" width="248" height="96" rx="10"/>
+  <text class="name" x="1004" y="324">CrispASR</text>
+  <text class="sub" x="1004" y="348">serveur, 2 workers</text>
+  <rect class="meet" x="516" y="540" width="248" height="72" rx="10"/>
+  <text class="name" x="536" y="574">Réunion B</text>
+  <text class="sub" x="536" y="596">en file</text>
+
+  <text class="note" x="1232" y="262" text-anchor="end">Calcule A jusqu’au bout : worker et mémoire occupés</text>
+
+  <rect class="mask" x="362" y="304" width="88" height="18" rx="2"/>
+  <text class="label t-green" x="406" y="317">ANNULER</text>
+  <rect class="mask" x="830" y="304" width="88" height="18" rx="2"/>
+  <text class="label t-blue" x="874" y="317">REQUÊTE</text>
+  <rect class="mask" x="832" y="444" width="96" height="18" rx="2"/>
+  <text class="label t-amber" x="880" y="457">RÉPONSE</text>
+  <rect class="mask" x="540" y="450" width="56" height="18" rx="2"/>
+  <text class="label t-gray" x="568" y="463">FILE</text>
+  <rect class="mask" x="900" y="550" width="96" height="18" rx="2"/>
+  <text class="label t-blue" x="948" y="563">REQUÊTE</text>
+
+  <line x1="48" y1="648" x2="1232" y2="648" stroke="#e2e2e2" stroke-width="1"/>
+  <path class="link s-blue" d="M48,684 H84"/>
+  <text class="legend" x="96" y="688">Requête</text>
+  <path class="link s-green" d="M240,684 H276"/>
+  <text class="legend" x="288" y="688">Annulation</text>
+  <path class="link s-amber dash" d="M440,684 H476"/>
+  <text class="legend" x="488" y="688">Réponse</text>
+  <path class="link s-gray" d="M620,684 H656"/>
+  <text class="legend" x="668" y="688">File</text>
+</svg>
+</section>
+
+<section class="slide" id="slide-2">
+<svg viewBox="0 0 1280 720" role="img" aria-labelledby="2026-12-05-annulation-moteur-amont-schema-2-title 2026-12-05-annulation-moteur-amont-schema-2-desc">
+  <title id="2026-12-05-annulation-moteur-amont-schema-2-title">Après : CrispASR 0.8.56 sans contournement</title>
+  <desc id="2026-12-05-annulation-moteur-amont-schema-2-desc">Quand la réunion A est annulée pendant son calcul, dictee ferme sa requête, CrispASR s’arrête avant le morceau suivant et B part aussitôt.</desc>
+  <defs>
+    <marker id="s2-blue" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="10" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#1a4fc0"/></marker>
+    <marker id="s2-green" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="10" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#05713a"/></marker>
+  </defs>
+  <rect width="1280" height="720" fill="#ffffff"/>
+  <text class="title" x="48" y="92">Après : CrispASR 0.8.56 sans contournement</text>
+  <rect class="chip" x="48" y="116" width="452" height="36" rx="6"/>
+  <text class="cond" x="64" y="140">Condition : Réunion A annulée pendant son calcul</text>
+  <text class="lede" x="48" y="196">dictee ferme A, puis envoie B tout de suite.</text>
+
+  <path class="link s-green" d="M296,330 H516" marker-end="url(#s2-green)"/>
+  <path class="link s-green" d="M764,330 H984" marker-end="url(#s2-green)"/>
+  <path class="link s-blue" d="M640,378 V568 Q640,576 648,576 H1132 Q1140,576 1140,568 V378" marker-end="url(#s2-blue)"/>
+
+  <rect class="box" x="48" y="282" width="248" height="96" rx="10"/>
+  <text class="name" x="68" y="324">dictee-app</text>
+  <text class="sub" x="68" y="348">bouton Annuler</text>
+  <rect class="box" x="516" y="282" width="248" height="96" rx="10"/>
+  <text class="name" x="536" y="324">dictee</text>
+  <text class="sub" x="536" y="348">file des tâches longues</text>
+  <rect class="focus" x="984" y="282" width="248" height="96" rx="10"/>
+  <text class="name" x="1004" y="324">CrispASR</text>
+  <text class="sub" x="1004" y="348">serveur, 2 workers</text>
+
+  <text class="note" x="1232" y="262" text-anchor="end">S’arrête avant le morceau suivant</text>
+
+  <rect class="mask" x="362" y="304" width="88" height="18" rx="2"/>
+  <text class="label t-green" x="406" y="317">ANNULER</text>
+  <rect class="mask" x="836" y="304" width="76" height="18" rx="2"/>
+  <text class="label t-green" x="874" y="317">FERMER</text>
+  <rect class="mask" x="846" y="550" width="96" height="18" rx="2"/>
+  <text class="label t-blue" x="894" y="563">REQUÊTE</text>
+
+  <text class="limit" x="48" y="616">Limite : une séparation des locuteurs déjà commencée va jusqu’au bout, et B peut alors s’y ajouter.</text>
+
+  <line x1="48" y1="648" x2="1232" y2="648" stroke="#e2e2e2" stroke-width="1"/>
+  <path class="link s-blue" d="M48,684 H84"/>
+  <text class="legend" x="96" y="688">Requête</text>
+  <path class="link s-green" d="M240,684 H276"/>
+  <text class="legend" x="288" y="688">Annulation</text>
+</svg>
+</section>
+
+</main>
+</body>
+</html>
