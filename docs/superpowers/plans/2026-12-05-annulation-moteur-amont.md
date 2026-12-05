@@ -145,7 +145,6 @@ EOF
 
 ## Après le plan (hors agents, avec l'accord de Geoff à chaque étape)
 
-1. Push de la branche et ouverture de la PR.
-2. Fusion sur `main` par Geoff.
-3. `CRISPASR_VERSION` passée de 0.8.55 à 0.8.56 dans le compose `dictee` de Dokploy, puis redéploiement.
-4. Contrôles en production décrits dans la section « Vérification » de la spec.
+1. `CRISPASR_VERSION` passée de 0.8.55 à 0.8.56 dans le compose `dictee` de Dokploy, puis redéploiement avec le code actuel de `main` et premiers contrôles de la spec (`/health`, dictée courte, dictée en direct de Dictate).
+2. Push de la branche, ouverture de la PR, puis fusion sur `main` par Geoff.
+3. Redéploiement du compose, puis contrôle de l'annulation décrit dans la section « Vérification » de la spec.
