@@ -298,7 +298,7 @@ Le POST en arrière-plan rend `output` dans le format et les granularités de sa
 
 Une lecture ne modifie pas le traitement effectué. Une tâche brute refuse `diarized_json`, une tâche reformulée n'accepte que `json` et `text`, et une tâche avec locuteurs accepte tous les formats. Une combinaison incompatible reçoit HTTP 400 `incompatible_response_format`.
 
-L'annulation arrête la tâche partagée par tous les envois qui l'ont rejointe, efface son audio et rend l'objet au statut `cancelled`. Elle est idempotente et sans effet sur une tâche déjà finie, que l'objet rend telle qu'elle est. Le serveur CrispASR termine la requête qu'il a déjà reçue : une réunion annulée y occupe encore un worker et sa mémoire jusqu'à la fin de son traitement.
+L'annulation arrête la tâche partagée par tous les envois qui l'ont rejointe, efface son audio et rend l'objet au statut `cancelled`. Elle est idempotente et sans effet sur une tâche déjà finie, que l'objet rend telle qu'elle est. dictee ferme alors la requête qu'il avait envoyée au serveur CrispASR. Depuis la version 0.8.56, le serveur s'arrête avant le morceau suivant ou avant la séparation des locuteurs et libère son worker ; un morceau ou une séparation des locuteurs déjà commencés vont jusqu'au bout.
 
 Une tâche n'est visible que de son propriétaire, le compte que désigne la clé (le compte par défaut pour la clé de service d'Open WebUI sans email connu). Pour tout autre appelant, l'identifiant répond 404, comme un identifiant inconnu ou effacé.
 
