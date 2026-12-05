@@ -15,8 +15,7 @@
 - Travail dans le worktree `/home/supergeoff/projects/dictee-server-615`, sur la branche `fix/annulation-moteur-amont`, partie de `origin/main` (`b0ddd6b`).
 - `make test` se lance depuis la racine du worktree. `ARGS` prend des chemins relatifs à `dictee/` : `make test ARGS="tests/test_engine_crispasr.py::<nom>"`.
 - Aucun push, aucune PR, aucune fusion et aucune action dans Dokploy : Geoff les fait ou les autorise après le plan.
-- Documentation et messages de commit en français, en phrases complètes. Chaque message de commit se termine par ces deux lignes :
-  `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`
+- Documentation et messages de commit en français, en phrases complètes. Chaque message de commit se termine par la ligne `Co-Authored-By` du modèle qui écrit le commit (Claude Haiku 5.5 pour un agent Haiku), puis par la ligne :
   `Claude-Session: https://claude.ai/code/session_01TWBpD3F5wL7qQ3jHpVoPgj`
 - La version minimale de CrispASR pour ce code est 0.8.56 ; le dépôt n'écrit aucune version (`AGENTS.md`).
 
@@ -68,6 +67,8 @@ Attendu : FAIL sur `assert fake_crispasr.answered == 0` (le contournement mène 
 Lancer : `git stash push -- dictee/tests/test_engine_crispasr.py && git revert --no-commit 87ab547 && git stash pop`
 Attendu : aucun conflit ; `git status --short` liste les 11 fichiers ci-dessus, et `git stash list` est vide. En cas de conflit, arrêter et rapporter (`git revert --abort`, puis `git stash pop` si le stash reste).
 
+Puis remettre dans `FakeCrispasr` (`dictee/tests/fakes.py`) le compteur `answered` et le corps de `_serve` qui le compte, tels qu'avant le revert : `87ab547` les avait ajoutés, et le nouveau test en a besoin. `git diff b29880c -- dictee/tests/fakes.py` ne montre ensuite que le retrait de `import anyio`, de `settling` et de `settled`.
+
 - [ ] **Étape 4 : vérifier que le test passe**
 
 Lancer la commande de l'étape 2. Attendu : PASS.
@@ -91,7 +92,7 @@ Ferme la requête d'une réunion annulée au lieu de la garder ouverte
 
 CrispASR 0.8.56 s'arrête quand le client raccroche (CrispStrobe/CrispASR#615). Le contournement de 87ab547, qui gardait ouverte la requête d'une réunion annulée et faisait attendre la file des tâches longues, empêchait le serveur de voir ce raccroché : il est annulé. Un test vérifie que la requête d'une réunion annulée est coupée avant la réponse du serveur.
 
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01TWBpD3F5wL7qQ3jHpVoPgj
 EOF
 ```
@@ -137,7 +138,7 @@ Décrit l'arrêt du serveur CrispASR à l'annulation d'une réunion
 
 Le README, la spec du 31 octobre et le constat « Annulation et moteur » de la spec du 28 novembre disent maintenant que dictee ferme sa requête, que CrispASR 0.8.56 s'arrête au point de contrôle suivant, et qu'un morceau ou une séparation des locuteurs déjà commencés vont jusqu'au bout.
 
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01TWBpD3F5wL7qQ3jHpVoPgj
 EOF
 ```
