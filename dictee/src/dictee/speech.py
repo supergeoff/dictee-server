@@ -22,7 +22,7 @@ from typing import Any
 from starlette.background import BackgroundTask
 from starlette.datastructures import State
 from starlette.requests import ClientDisconnect, Request
-from starlette.responses import Response, StreamingResponse
+from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from dictee.audio import MAX_SPEED, MIN_SPEED, OUTPUT_FORMATS, encode_stream
 from dictee.auth import require_caller
@@ -439,3 +439,17 @@ async def speech(request: Request) -> Response:
         # Une réponse en continu écrit sa ligne à la fin du flux.
         if not streaming:
             trace.log()
+
+
+async def speech_voices(request: Request) -> Response:
+    """`GET /v1/audio/voices` : les voix du moteur de synthèse, au format de la liste de voix d'OpenAI.
+
+    Les voix viennent de `list_voices`, lues une fois puis gardées. Une panne du moteur donne 429 ou 502, comme la
+    synthèse.
+    """
+    require_caller(request)
+    try:
+        voices = await list_voices(request.app.state)
+    except ENGINE_ERRORS as error:
+        raise engine_failure(error) from None
+    return JSONResponse({"voices": [{"id": voice, "name": voice} for voice in voices]})

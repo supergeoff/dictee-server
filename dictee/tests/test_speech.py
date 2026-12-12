@@ -15,7 +15,7 @@ from io import BytesIO
 import anyio
 import pytest
 from conftest import wait_until
-from fakes import TTS_SAMPLE_RATE, FakeEngine, FakeVoiceServer, engines_of
+from fakes import TTS_SAMPLE_RATE, VOICES, FakeEngine, FakeVoiceServer, engines_of
 from starlette.requests import Request
 from starlette.testclient import TestClient
 
@@ -1016,3 +1016,41 @@ def test_unreachable_voice_server_is_upstream_error(voice_client, voice_server, 
     r = voice_client.post(URL, headers=service_headers, json={"input": "Bonjour."})
     assert r.status_code == 502
     assert r.json()["error"]["code"] == "upstream_error"
+
+
+# --- La liste des voix ---
+
+VOICES_URL = "/v1/audio/voices"
+
+
+def test_voices_route_lists_the_engine_voices_in_the_openai_shape(transcriptions_client, service_headers):
+    r = transcriptions_client.get(VOICES_URL, headers=service_headers)
+    assert r.status_code == 200
+    assert r.json() == {"voices": [{"id": voice, "name": voice} for voice in VOICES]}
+
+
+def test_voices_route_reads_the_engine_once_and_keeps_the_list(transcriptions_client, service_headers, fake_engine):
+    for _ in range(2):
+        assert transcriptions_client.get(VOICES_URL, headers=service_headers).status_code == 200
+    assert len(fake_engine.voices_calls) == 1
+
+
+def test_voices_route_refuses_a_call_without_a_key(transcriptions_client, fake_engine):
+    assert transcriptions_client.get(VOICES_URL).status_code == 401
+    assert fake_engine.voices_calls == []
+
+
+@pytest.mark.parametrize(
+    "error,status,code",
+    [
+        (EngineOverloaded("the queue is full"), 429, "overloaded"),
+        (EngineUnavailable("connection refused"), 502, "upstream_error"),
+    ],
+)
+def test_voices_route_answers_an_engine_failure_as_429_or_502(
+    transcriptions_client, service_headers, fake_engine, error, status, code
+):
+    fake_engine.error = error
+    r = transcriptions_client.get(VOICES_URL, headers=service_headers)
+    assert r.status_code == status
+    assert r.json()["error"]["code"] == code

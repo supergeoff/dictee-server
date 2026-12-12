@@ -22,7 +22,7 @@ from dictee.modes import MODELS
 from dictee.processing import Services
 from dictee.runner import LongLane, TaskRunner
 from dictee.settings import Settings
-from dictee.speech import speech
+from dictee.speech import speech, speech_voices
 from dictee.tasks_api import cancel_task, get_task
 from dictee.taskstore import TaskStore
 from dictee.transcribe import transcriptions
@@ -117,6 +117,7 @@ def create_app(
             Route("/v1/audio/transcriptions/{task_id}", get_task),
             Route("/v1/audio/transcriptions/{task_id}/cancel", cancel_task, methods=["POST"]),
             Route("/v1/audio/speech", speech, methods=["POST"]),
+            Route("/v1/audio/voices", speech_voices),
             WebSocketRoute("/v1/realtime", realtime),
         ],
         middleware=[
