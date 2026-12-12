@@ -300,6 +300,20 @@ def is_transcript_done(ev: dict) -> bool:
     ).strip() != ""
 
 
+TURN_CLOSING_TYPES = frozenset(
+    {
+        "input_audio_buffer.speech_stopped",
+        "input_audio_buffer.committed",
+        "conversation.item.input_audio_transcription.completed",
+    }
+)
+
+
+def closes_turn(ev: dict) -> bool:
+    """Vrai si l'événement prouve que le tour s'est fermé avant le clear."""
+    return ev.get("type") in TURN_CLOSING_TYPES
+
+
 class PointFail(Exception):
     pass
 
@@ -856,9 +870,10 @@ async def point9(ctx: Ctx) -> str:
 async def point10(ctx: Ctx) -> str:
     """Micro coupé : la question est diffusée sans silence final, puis le client envoie input_audio_buffer.clear.
 
-    Témoin : pendant OPEN_TURN_WAIT_S secondes, rien n'est envoyé. Si une transcription arrive dans ce délai,
-    le tour s'est fermé sans le clear et le point échoue, car il ne prouve rien. Ensuite le client envoie le clear
-    et n'envoie plus rien. Derrière le gardien, le clear devient du silence, qui ferme le tour : la question est
+    Témoin : pendant OPEN_TURN_WAIT_S secondes, rien n'est envoyé. Si une transcription, un speech_stopped
+    ou un committed arrive dans ce délai, le tour s'est fermé sans le clear et le point échoue, car il ne prouve rien.
+    Ensuite le client envoie le clear et n'envoie plus rien. Derrière le gardien, le clear devient du silence, qui ferme
+    le tour : la question est
     transcrite et reçoit une réponse, sans événement error. Deux cas d'échec. Derrière un relais qui retire le
     clear sans le remplacer, aucune erreur n'arrive : le tour reste ouvert et le point échoue faute de transcription
     sous 30 s. Sans relais (--skip-gate), speech-to-speech répond error au clear et le point échoue sur cette erreur.
@@ -871,7 +886,7 @@ async def point10(ctx: Ctx) -> str:
         early = [
             e
             for _, e in conn.events[mark:]
-            if e.get("type") == "conversation.item.input_audio_transcription.completed"
+            if closes_turn(e)
         ]
         if early:
             raise PointFail("le tour s'est fermé sans le clear : le point ne prouve rien")

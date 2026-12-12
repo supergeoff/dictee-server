@@ -101,6 +101,22 @@ def test_is_transcript_done_rejects_empty_and_null_transcripts():
     assert not ct.is_transcript_done({"type": "response.done", "transcript": "Bonjour"})
 
 
+def test_closes_turn_lists_the_events_that_prove_an_early_close():
+    for kind in (
+        "input_audio_buffer.speech_stopped",
+        "input_audio_buffer.committed",
+        "conversation.item.input_audio_transcription.completed",
+    ):
+        assert ct.closes_turn({"type": kind})
+    for kind in (
+        "input_audio_buffer.speech_started",
+        "conversation.item.input_audio_transcription.delta",
+        "response.done",
+    ):
+        assert not ct.closes_turn({"type": kind})
+    assert not ct.closes_turn({})
+
+
 def test_context_events_first_snapshot_has_no_delete():
     events = ct.context_events(0, [{"role": "user", "content": "Salut"}])
     assert [e["type"] for e in events] == ["conversation.item.create"]
