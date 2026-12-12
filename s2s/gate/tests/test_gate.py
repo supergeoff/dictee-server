@@ -299,14 +299,21 @@ def test_client_close_code_reaches_the_upstream():
     run(go())
 
 
-def test_upstream_close_code_reaches_the_client():
+@pytest.mark.parametrize(
+    ("frame", "code"),
+    [
+        pytest.param("ferme-moi", 4001, id="code-du-service-transmis-au-client"),
+        pytest.param("coupe-net", 1011, id="coupure-sans-code-donne-1011"),
+    ],
+)
+def test_upstream_close_reaches_the_client(frame, code):
     async def go():
         async with stack() as (addr, _), aiohttp.ClientSession() as http:
             async with http.ws_connect(f"http://{addr}/v1/realtime", headers=AUTH) as ws:
-                await ws.send_str("ferme-moi")
+                await ws.send_str(frame)
                 msg = await ws.receive()
                 assert msg.type == aiohttp.WSMsgType.CLOSE
-                assert msg.data == 4001
+                assert msg.data == code
 
     run(go())
 
@@ -390,18 +397,6 @@ def test_idle_connection_stays_open_for_three_seconds():
                 await ws.send_str("toujours la")
                 msg = await ws.receive()
                 assert (msg.type, msg.data) == (aiohttp.WSMsgType.TEXT, "toujours la")
-
-    run(go())
-
-
-def test_upstream_dropped_without_a_close_code_gives_1011_to_the_client():
-    async def go():
-        async with stack() as (addr, _), aiohttp.ClientSession() as http:
-            async with http.ws_connect(f"http://{addr}/v1/realtime", headers=AUTH) as ws:
-                await ws.send_str("coupe-net")
-                msg = await ws.receive()
-                assert msg.type == aiohttp.WSMsgType.CLOSE
-                assert msg.data == 1011
 
     run(go())
 
