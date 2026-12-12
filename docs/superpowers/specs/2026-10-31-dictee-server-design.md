@@ -168,6 +168,7 @@ Le WAV décodé vit sur le disque, dans le dossier `tasks` à côté de la base 
 | `POST /v1/audio/transcriptions/{id}/cancel` | Annulation d'une tâche (section 5.6) |
 | `GET /v1/realtime?intent=transcription` (WebSocket) | Dictée en direct (section 5.7) |
 | `POST /v1/audio/speech` | Synthèse vocale |
+| `GET /v1/audio/voices` | Liste des voix de la synthèse, au format lu par Open WebUI |
 | `GET /v1/models` | Liste des modèles, pour les apps qui découvrent les modèles avant d'appeler |
 | `GET /health` | Santé, pour le healthcheck du compose |
 | `GET /` | Page de configuration |

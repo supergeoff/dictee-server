@@ -442,7 +442,7 @@ async def speech(request: Request) -> Response:
 
 
 async def speech_voices(request: Request) -> Response:
-    """`GET /v1/audio/voices` : les voix du moteur de synthèse, au format de la liste de voix d'OpenAI.
+    """`GET /v1/audio/voices` : les voix du moteur de synthèse, au format lu par Open WebUI.
 
     Les voix viennent de `list_voices`, lues une fois puis gardées. Une panne du moteur donne 429 ou 502, comme la
     synthèse.

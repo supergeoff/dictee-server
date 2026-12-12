@@ -1023,7 +1023,7 @@ def test_unreachable_voice_server_is_upstream_error(voice_client, voice_server, 
 VOICES_URL = "/v1/audio/voices"
 
 
-def test_voices_route_lists_the_engine_voices_in_the_openai_shape(transcriptions_client, service_headers):
+def test_voices_route_lists_the_engine_voices_in_the_open_webui_shape(transcriptions_client, service_headers):
     r = transcriptions_client.get(VOICES_URL, headers=service_headers)
     assert r.status_code == 200
     assert r.json() == {"voices": [{"id": voice, "name": voice} for voice in VOICES]}
