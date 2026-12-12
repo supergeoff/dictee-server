@@ -91,6 +91,16 @@ def test_point_10_is_the_muted_microphone_point():
     assert needs == ()
 
 
+def test_is_transcript_done_rejects_empty_and_null_transcripts():
+    done = "conversation.item.input_audio_transcription.completed"
+    assert ct.is_transcript_done({"type": done, "transcript": "Bonjour"})
+    assert not ct.is_transcript_done({"type": done, "transcript": ""})
+    assert not ct.is_transcript_done({"type": done, "transcript": "   "})
+    assert not ct.is_transcript_done({"type": done, "transcript": None})
+    assert not ct.is_transcript_done({"type": done})
+    assert not ct.is_transcript_done({"type": "response.done", "transcript": "Bonjour"})
+
+
 def test_context_events_first_snapshot_has_no_delete():
     events = ct.context_events(0, [{"role": "user", "content": "Salut"}])
     assert [e["type"] for e in events] == ["conversation.item.create"]

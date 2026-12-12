@@ -29,7 +29,8 @@ PORT = 8080
 KEY_VARIABLE = "CONVERSATION_GATE_KEY"
 CLEAR_TYPE = "input_audio_buffer.clear"
 PCM_RATE = 24000  # Hz ; PCM 16 bits mono, le format négocié par le bridge d'Open WebUI
-MUTE_SILENCE_S = 2  # trames d'une seconde par clear : deux secondes dépassent silence_duration_ms (800 ms), voir README
+# Deux secondes couvrent un silence_duration_ms jusqu'à 1,8 s : le détecteur veut ce silence, plus un bloc de 32 ms et sa traîne après rééchantillonnage (voir README).
+MUTE_SILENCE_S = 2  # trames d'une seconde envoyées à la place d'un clear
 SILENCE_FRAME = json.dumps(
     {"type": "input_audio_buffer.append", "audio": base64.b64encode(bytes(2 * PCM_RATE)).decode("ascii")}
 )

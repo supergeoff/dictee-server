@@ -17,8 +17,8 @@ Aucune clé n'est affichée.
 
 Usage : compat_test.py [--points 1,2,3] [--skip-gate]
 
-Le point 10 envoie input_audio_buffer.clear, que speech-to-speech ne connaît pas : le gardien le remplace par du silence.
-Sans ce remplacement, speech-to-speech répond par une erreur, y compris avec --skip-gate.
+Le point 10 envoie input_audio_buffer.clear, que speech-to-speech ne connaît pas : le gardien doit le remplacer par du silence.
+Deux cas d'échec. Derrière un relais qui retire le clear sans le remplacer, aucune erreur n'arrive : le tour reste ouvert et le point échoue faute de transcription sous 30 s. Sans relais (--skip-gate), speech-to-speech répond error au clear et le point échoue sur cette erreur.
 
 --skip-gate vise un service local sans gardien : le point 1 n'est pas joué (SKIP, non
 applicable en local) et CONVERSATION_GATE_KEY n'est plus requise.
@@ -53,6 +53,7 @@ QUESTION = "Bonjour, peux-tu me dire quelle heure il est à Tokyo ?"
 SECOND_QUESTION = "Tu m'entends toujours ?"
 FACTUAL_QUESTION = "Et à Paris ?"
 SILENCE_S = 1.5
+OPEN_TURN_WAIT_S = 3  # secondes sans rien envoyer après la question, avant le clear
 CHUNK_MS = 50
 SLOT_RETRIES = 8
 MAX_APPEND_BYTES = 48000  # limite du bridge : une seconde de PCM par événement
@@ -290,6 +291,13 @@ def check_input_pcm(pcm: bytes) -> None:
 def looks_french(text: str) -> bool:
     words = set(text.lower().replace("-", " ").replace("?", " ").replace(",", " ").split())
     return len(words & set(FRENCH_HINTS)) >= 3
+
+
+def is_transcript_done(ev: dict) -> bool:
+    """Vrai pour une transcription non vide. Un transcript null compte comme vide."""
+    return ev.get("type") == "conversation.item.input_audio_transcription.completed" and (
+        ev.get("transcript") or ""
+    ).strip() != ""
 
 
 class PointFail(Exception):
@@ -846,24 +854,30 @@ async def point9(ctx: Ctx) -> str:
 
 
 async def point10(ctx: Ctx) -> str:
-    """Micro coupé : le client envoie input_audio_buffer.clear, puis n'envoie plus rien.
+    """Micro coupé : la question est diffusée sans silence final, puis le client envoie input_audio_buffer.clear.
 
-    Le gardien remplace le clear par du silence, qui ferme le tour : la question est transcrite et
-    reçoit une réponse, sans événement error. Sans ce remplacement, speech-to-speech répond error
-    au clear, et le point échoue.
+    Témoin : pendant OPEN_TURN_WAIT_S secondes, rien n'est envoyé. Si une transcription arrive dans ce délai,
+    le tour s'est fermé sans le clear et le point échoue, car il ne prouve rien. Ensuite le client envoie le clear
+    et n'envoie plus rien. Derrière le gardien, le clear devient du silence, qui ferme le tour : la question est
+    transcrite et reçoit une réponse, sans événement error. Deux cas d'échec. Derrière un relais qui retire le
+    clear sans le remplacer, aucune erreur n'arrive : le tour reste ouvert et le point échoue faute de transcription
+    sous 30 s. Sans relais (--skip-gate), speech-to-speech répond error au clear et le point échoue sur cette erreur.
     """
     conn = await ctx.open()
     try:
         mark = conn.mark()
         await stream_pcm(conn, trim_trailing_silence(ctx.question))
+        await asyncio.sleep(OPEN_TURN_WAIT_S)
+        early = [
+            e
+            for _, e in conn.events[mark:]
+            if e.get("type") == "conversation.item.input_audio_transcription.completed"
+        ]
+        if early:
+            raise PointFail("le tour s'est fermé sans le clear : le point ne prouve rien")
         await conn.send(input_audio_buffer_clear())
         try:
-            _, _, tr = await conn.wait_for(
-                lambda e: e.get("type") == "conversation.item.input_audio_transcription.completed"
-                and e.get("transcript", "").strip() != "",
-                30,
-                start=mark,
-            )
+            _, _, tr = await conn.wait_for(is_transcript_done, 30, start=mark)
         except WaitTimeout:
             seen = [e.get("type") for _, e in conn.events[mark:]]
             raise PointFail(f"pas de transcription non vide sous 30 s après le micro coupé ; événements : {seen}") from None
@@ -898,7 +912,7 @@ POINTS: list[tuple[int, str, Callable, float, tuple[int, ...]]] = [
     (7, "question pendant un appel d'outil", point7, 330, ()),
     (8, "30 s sans audio", point8, 90, ()),
     (9, "délai fin d'audio vers premier delta", point9, 420, ()),
-    (10, "micro coupé : la session reste ouverte", point10, 150, ()),
+    (10, "micro coupé : la question est transcrite et reçoit une réponse", point10, 150, ()),
 ]
 
 
