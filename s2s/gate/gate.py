@@ -2,14 +2,16 @@
 
 Chaque requête doit porter `Authorization: Bearer <CONVERSATION_GATE_KEY>`, sinon 401 sans corps.
 Une ouverture WebSocket autorisée est relayée vers le service avec le même chemin et la même
-query string. Une seule trame client est retirée : l'événement `input_audio_buffer.clear` que
-l'appel vocal d'Open WebUI envoie à chaque coupure du micro, que speech-to-speech ne connaît pas
-encore et que le bridge traiterait comme une erreur fatale. Tout le reste passe sans changement.
+query string. Un seul événement client est remplacé : `input_audio_buffer.clear`, que l'appel vocal d'Open WebUI
+envoie à chaque coupure du micro. speech-to-speech ne le connaît pas, et le bridge le traiterait comme
+une erreur fatale. Le relais ne le transmet donc pas : il envoie à sa place `MUTE_SILENCE_S` secondes de
+silence, pour que le détecteur de parole du service ferme le tour. Tout le reste passe sans changement.
 
 Les journaux ne contiennent ni en-tête, ni clé, ni chemin, ni contenu de trame.
 """
 
 import asyncio
+import base64
 import hmac
 import itertools
 import json
@@ -25,7 +27,12 @@ UPSTREAM = "ws://conversation:8765"
 HOST = "0.0.0.0"
 PORT = 8080
 KEY_VARIABLE = "CONVERSATION_GATE_KEY"
-DROPPED_TYPE = "input_audio_buffer.clear"
+CLEAR_TYPE = "input_audio_buffer.clear"
+PCM_RATE = 24000  # Hz ; PCM 16 bits mono, le format négocié par le bridge d'Open WebUI
+MUTE_SILENCE_S = 2  # trames d'une seconde par clear : deux secondes dépassent silence_duration_ms (800 ms), voir README
+SILENCE_FRAME = json.dumps(
+    {"type": "input_audio_buffer.append", "audio": base64.b64encode(bytes(2 * PCM_RATE)).decode("ascii")}
+)
 MAX_MESSAGE_SIZE = 16 * 2**20
 CONNECT_TIMEOUT = 10  # secondes ; ni délai total ni délai de lecture : un appel muet ne doit jamais être coupé
 # Codes qui ne se mettent jamais dans une trame Close (RFC 6455, 7.4.1).
@@ -54,15 +61,15 @@ def is_authorized(request: web.Request, key: str) -> bool:
     )
 
 
-def is_dropped(text: str) -> bool:
-    """Vrai pour l'événement à retirer. Le test de sous-chaîne évite de lire le JSON des trames audio."""
-    if DROPPED_TYPE not in text:
+def is_clear(text: str) -> bool:
+    """Vrai pour l'événement à remplacer par du silence. Le test de sous-chaîne évite de lire le JSON des trames audio."""
+    if CLEAR_TYPE not in text:
         return False
     try:
         event = json.loads(text)
     except (ValueError, RecursionError):
         return False
-    return isinstance(event, dict) and event.get("type") == DROPPED_TYPE
+    return isinstance(event, dict) and event.get("type") == CLEAR_TYPE
 
 
 def close_code(ws, default: int = 1000) -> int:
@@ -75,8 +82,10 @@ def close_code(ws, default: int = 1000) -> int:
 async def client_to_upstream(client, upstream, stats: dict) -> None:
     async for msg in client:
         if msg.type == aiohttp.WSMsgType.TEXT:
-            if is_dropped(msg.data):
-                stats["dropped"] += 1
+            if is_clear(msg.data):
+                stats["replaced"] += 1
+                for _ in range(MUTE_SILENCE_S):
+                    await upstream.send_str(SILENCE_FRAME)
                 continue
             await upstream.send_str(msg.data)
         elif msg.type == aiohttp.WSMsgType.BINARY:
@@ -103,7 +112,7 @@ async def relay(request: web.Request) -> web.StreamResponse:
     await client.prepare(request)
 
     conn_id = next(connection_ids)
-    stats = {"dropped": 0}
+    stats = {"replaced": 0}
     log.info("open id=%d", conn_id)
     code = 1011
     try:
@@ -135,7 +144,7 @@ async def relay(request: web.Request) -> web.StreamResponse:
         finally:
             await upstream.close()
     finally:
-        log.info("close id=%d code=%d dropped_clear=%d", conn_id, code, stats["dropped"])
+        log.info("close id=%d code=%d replaced_clear=%d", conn_id, code, stats["replaced"])
     return client
 
 
