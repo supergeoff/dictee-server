@@ -17,8 +17,8 @@ Aucune clé n'est affichée.
 
 Usage : compat_test.py [--points 1,2,3] [--skip-gate]
 
-Le point 10 envoie input_audio_buffer.clear : le gardien le retire, speech-to-speech ne le connaît pas.
-Sans gardien, il échoue donc, y compris avec --skip-gate.
+Le point 10 envoie input_audio_buffer.clear, que speech-to-speech ne connaît pas : le gardien doit le remplacer par du silence.
+Deux cas d'échec. Derrière un relais qui retire le clear sans le remplacer, aucune erreur n'arrive : le tour reste ouvert et le point échoue faute de transcription sous 30 s. Sans relais (--skip-gate), speech-to-speech répond error au clear et le point échoue sur cette erreur.
 
 --skip-gate vise un service local sans gardien : le point 1 n'est pas joué (SKIP, non
 applicable en local) et CONVERSATION_GATE_KEY n'est plus requise.
@@ -29,6 +29,7 @@ import base64
 import json
 import os
 import statistics
+import struct
 import sys
 import time
 from collections.abc import Callable, Iterator
@@ -52,9 +53,12 @@ QUESTION = "Bonjour, peux-tu me dire quelle heure il est à Tokyo ?"
 SECOND_QUESTION = "Tu m'entends toujours ?"
 FACTUAL_QUESTION = "Et à Paris ?"
 SILENCE_S = 1.5
+OPEN_TURN_WAIT_S = 3  # secondes sans rien envoyer après la question, avant le clear
 CHUNK_MS = 50
 SLOT_RETRIES = 8
 MAX_APPEND_BYTES = 48000  # limite du bridge : une seconde de PCM par événement
+SILENCE_BLOCK_BYTES = PCM_RATE // 50 * 2  # 20 ms de PCM 16 bits mono : 480 échantillons
+SILENCE_PEAK = 500  # au-dessus de ce pic absolu, un bloc contient de la parole
 FRENCH_HINTS = ("bonjour", "heure", "tokyo", "peux", "quelle", "est", "dire")
 
 DIRECT_INSTRUCTIONS = (
@@ -245,6 +249,18 @@ def silence(seconds: float) -> bytes:
     return b"\x00\x00" * int(PCM_RATE * seconds)
 
 
+def trim_trailing_silence(pcm: bytes) -> bytes:
+    """Retire de la fin les blocs de 20 ms dont aucun échantillon ne dépasse SILENCE_PEAK (PCM 16 bits little-endian)."""
+    end = len(pcm) - len(pcm) % 2
+    while end > 0:
+        start = max(0, end - SILENCE_BLOCK_BYTES)
+        samples = struct.unpack(f"<{(end - start) // 2}h", pcm[start:end])
+        if any(abs(s) > SILENCE_PEAK for s in samples):
+            break
+        end = start
+    return pcm[:end]
+
+
 def chunk_pcm(pcm: bytes, chunk_ms: int = CHUNK_MS) -> Iterator[bytes]:
     if not 20 <= chunk_ms <= 100:
         raise ValueError("morceaux de 20 à 100 ms")
@@ -275,6 +291,27 @@ def check_input_pcm(pcm: bytes) -> None:
 def looks_french(text: str) -> bool:
     words = set(text.lower().replace("-", " ").replace("?", " ").replace(",", " ").split())
     return len(words & set(FRENCH_HINTS)) >= 3
+
+
+def is_transcript_done(ev: dict) -> bool:
+    """Vrai pour une transcription non vide. Un transcript null compte comme vide."""
+    return ev.get("type") == "conversation.item.input_audio_transcription.completed" and (
+        ev.get("transcript") or ""
+    ).strip() != ""
+
+
+TURN_CLOSING_TYPES = frozenset(
+    {
+        "input_audio_buffer.speech_stopped",
+        "input_audio_buffer.committed",
+        "conversation.item.input_audio_transcription.completed",
+    }
+)
+
+
+def closes_turn(ev: dict) -> bool:
+    """Vrai si l'événement prouve que le tour s'est fermé avant le clear."""
+    return ev.get("type") in TURN_CLOSING_TYPES
 
 
 class PointFail(Exception):
@@ -831,34 +868,43 @@ async def point9(ctx: Ctx) -> str:
 
 
 async def point10(ctx: Ctx) -> str:
-    """Micro coupé : le client envoie input_audio_buffer.clear après de l'audio.
+    """Micro coupé : la question est diffusée sans silence final, puis le client envoie input_audio_buffer.clear.
 
-    La session doit rester ouverte, sans événement error, et répondre à une question parlée ensuite.
-    Sans le gardien, speech-to-speech répond error à cet événement : le point échoue.
+    Témoin : pendant OPEN_TURN_WAIT_S secondes, rien n'est envoyé. Si une transcription, un speech_stopped
+    ou un committed arrive dans ce délai, le tour s'est fermé sans le clear et le point échoue, car il ne prouve rien.
+    Ensuite le client envoie le clear et n'envoie plus rien. Derrière le gardien, le clear devient du silence, qui ferme
+    le tour : la question est
+    transcrite et reçoit une réponse, sans événement error. Deux cas d'échec. Derrière un relais qui retire le
+    clear sans le remplacer, aucune erreur n'arrive : le tour reste ouvert et le point échoue faute de transcription
+    sous 30 s. Sans relais (--skip-gate), speech-to-speech répond error au clear et le point échoue sur cette erreur.
     """
     conn = await ctx.open()
     try:
-        await stream_pcm(conn, ctx.question[: PCM_RATE * 2])  # une seconde d'audio, sans silence
         mark = conn.mark()
+        await stream_pcm(conn, trim_trailing_silence(ctx.question))
+        await asyncio.sleep(OPEN_TURN_WAIT_S)
+        early = [
+            e
+            for _, e in conn.events[mark:]
+            if closes_turn(e)
+        ]
+        if early:
+            raise PointFail("le tour s'est fermé sans le clear : le point ne prouve rien")
         await conn.send(input_audio_buffer_clear())
-        await asyncio.sleep(2)
-        conn.assert_healthy(mark)
-        mark = conn.mark()
-        await stream_pcm(conn, ctx.second_question + silence(SILENCE_S))
         try:
-            _, _, tr = await conn.wait_for(
-                of_type("conversation.item.input_audio_transcription.completed"), 30, start=mark
-            )
+            _, _, tr = await conn.wait_for(is_transcript_done, 30, start=mark)
         except WaitTimeout:
             seen = [e.get("type") for _, e in conn.events[mark:]]
-            raise PointFail(f"pas de transcription après le micro coupé sous 30 s ; événements : {seen}") from None
+            raise PointFail(f"pas de transcription non vide sous 30 s après le micro coupé ; événements : {seen}") from None
+        if "item_id" not in tr:
+            raise PointFail(f"transcription sans item_id : {short(tr)}")
         mark = conn.mark()
         await conn.send(respond_to_input(tr["item_id"]))
         try:
             idx, _, done = await conn.wait_for(of_type("response.done"), 60, start=mark)
         except WaitTimeout:
             seen = [e.get("type") for _, e in conn.events[mark:]]
-            raise PointFail(f"pas de réponse après le micro coupé sous 60 s ; événements : {seen}") from None
+            raise PointFail(f"pas de réponse sous 60 s après le micro coupé ; événements : {seen}") from None
         status = (done.get("response") or {}).get("status")
         if status != "completed":
             raise PointFail(f"response.done avec le statut {status!r} : {short(done)}")
@@ -866,10 +912,7 @@ async def point10(ctx: Ctx) -> str:
         if not deltas:
             raise PointFail(f"aucun response.output_audio.delta après le micro coupé : {short(done)}")
         conn.assert_healthy(0)
-        return (
-            f"session ouverte après input_audio_buffer.clear, transcription {tr.get('transcript', '')!r}, "
-            f"puis réponse de {len(deltas)} deltas"
-        )
+        return f"transcription {tr['transcript']!r}, réponse de {len(deltas)} deltas, session ouverte"
     finally:
         await conn.close()
 
@@ -884,7 +927,7 @@ POINTS: list[tuple[int, str, Callable, float, tuple[int, ...]]] = [
     (7, "question pendant un appel d'outil", point7, 330, ()),
     (8, "30 s sans audio", point8, 90, ()),
     (9, "délai fin d'audio vers premier delta", point9, 420, ()),
-    (10, "micro coupé : la session reste ouverte", point10, 150, ()),
+    (10, "micro coupé : la question est transcrite et reçoit une réponse", point10, 150, ()),
 ]
 
 

@@ -1,5 +1,6 @@
 import base64
 import json
+import struct
 import sys
 from pathlib import Path
 
@@ -90,6 +91,32 @@ def test_point_10_is_the_muted_microphone_point():
     assert needs == ()
 
 
+def test_is_transcript_done_rejects_empty_and_null_transcripts():
+    done = "conversation.item.input_audio_transcription.completed"
+    assert ct.is_transcript_done({"type": done, "transcript": "Bonjour"})
+    assert not ct.is_transcript_done({"type": done, "transcript": ""})
+    assert not ct.is_transcript_done({"type": done, "transcript": "   "})
+    assert not ct.is_transcript_done({"type": done, "transcript": None})
+    assert not ct.is_transcript_done({"type": done})
+    assert not ct.is_transcript_done({"type": "response.done", "transcript": "Bonjour"})
+
+
+def test_closes_turn_lists_the_events_that_prove_an_early_close():
+    for kind in (
+        "input_audio_buffer.speech_stopped",
+        "input_audio_buffer.committed",
+        "conversation.item.input_audio_transcription.completed",
+    ):
+        assert ct.closes_turn({"type": kind})
+    for kind in (
+        "input_audio_buffer.speech_started",
+        "conversation.item.input_audio_transcription.delta",
+        "response.done",
+    ):
+        assert not ct.closes_turn({"type": kind})
+    assert not ct.closes_turn({})
+
+
 def test_context_events_first_snapshot_has_no_delete():
     events = ct.context_events(0, [{"role": "user", "content": "Salut"}])
     assert [e["type"] for e in events] == ["conversation.item.create"]
@@ -138,6 +165,38 @@ def test_chunk_pcm_is_between_20_and_100_ms():
 
 def test_silence_duration():
     assert len(ct.silence(1.5)) == 72000
+
+
+def speech(samples: int = 4000) -> bytes:
+    """Parole factice : une alternance à ±3000, bien au-dessus du seuil de silence."""
+    return struct.pack(f"<{samples}h", *([3000, -3000] * (samples // 2)))
+
+
+def test_trim_trailing_silence_removes_a_final_silence_and_keeps_the_speech():
+    assert ct.trim_trailing_silence(speech() + ct.silence(0.5)) == speech()
+
+
+def test_trim_trailing_silence_keeps_audio_without_final_silence():
+    audio = ct.silence(0.5) + speech()
+    assert ct.trim_trailing_silence(audio) == audio
+
+
+def test_trim_trailing_silence_turns_an_all_silent_audio_into_nothing():
+    assert ct.trim_trailing_silence(ct.silence(1.0)) == b""
+    assert ct.trim_trailing_silence(b"\x00\x00" * 100) == b""
+
+
+def test_trim_trailing_silence_result_has_an_even_number_of_bytes():
+    out = ct.trim_trailing_silence(speech() + ct.silence(0.5) + b"\x01")
+    assert out == speech()
+    assert len(out) % 2 == 0
+
+
+def test_trim_trailing_silence_threshold_is_500_on_a_20_ms_block():
+    quiet = struct.pack("<480h", *([500] + [0] * 479))
+    loud = struct.pack("<480h", *([501] + [0] * 479))
+    assert ct.trim_trailing_silence(speech() + quiet) == speech()
+    assert ct.trim_trailing_silence(speech() + loud) == speech() + loud
 
 
 def test_short_truncates_audio_payloads():
