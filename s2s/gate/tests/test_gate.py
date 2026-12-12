@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -185,27 +186,56 @@ def test_text_and_binary_frames_go_both_ways_unchanged_and_in_order():
     run(go())
 
 
-def test_clear_event_is_dropped_and_the_next_append_is_forwarded():
-    other = json.dumps({"type": "conversation.item.create", "item": {"text": "input_audio_buffer.clear"}})
-    spaced = '{ "type" :  "input_audio_buffer.clear" , "event_id": "x" }'
+def assert_silence_frame(text: str) -> None:
+    event = json.loads(text)
+    assert event["type"] == "input_audio_buffer.append"
+    assert base64.b64decode(event["audio"]) == bytes(48_000)
+
+
+def test_clear_event_is_replaced_by_two_seconds_of_silence_before_the_next_frame():
+    later = json.dumps({"type": "input_audio_buffer.append", "audio": "BBBB"})
 
     async def go():
         async with stack() as (addr, fake), aiohttp.ClientSession() as http:
             async with http.ws_connect(f"http://{addr}/v1/realtime", headers=AUTH) as ws:
-                await ws.send_str(CLEAR)
-                await ws.send_str(spaced)
                 await ws.send_str(APPEND)
-                await ws.send_str(other)
-                await ws.send_str("pas du json input_audio_buffer.clear")
-                await ws.send_str("[\"input_audio_buffer.clear\"]")
-                got = [(await ws.receive()).data for _ in range(4)]
-            assert fake.received == [
-                ("text", APPEND),
-                ("text", other),
-                ("text", "pas du json input_audio_buffer.clear"),
-                ("text", "[\"input_audio_buffer.clear\"]"),
-            ]
-            assert got == [APPEND, other, "pas du json input_audio_buffer.clear", "[\"input_audio_buffer.clear\"]"]
+                await ws.send_str(CLEAR)
+                await ws.send_str(later)
+                while True:
+                    msg = await ws.receive()
+                    assert msg.type == aiohttp.WSMsgType.TEXT
+                    if msg.data == later:
+                        break
+            assert len(fake.received) == 4
+            assert fake.received[0] == ("text", APPEND)
+            assert fake.received[3] == ("text", later)
+            for kind, data in fake.received[1:3]:
+                assert kind == "text"
+                assert_silence_frame(data)
+
+    run(go())
+
+
+def test_only_the_exact_clear_event_is_replaced_and_other_frames_pass_unchanged():
+    other = json.dumps({"type": "conversation.item.create", "item": {"text": "input_audio_buffer.clear"}})
+    spaced = '{ "type" :  "input_audio_buffer.clear" , "event_id": "x" }'
+    plain = "pas du json input_audio_buffer.clear"
+    bracket = '["input_audio_buffer.clear"]'
+
+    async def go():
+        async with stack() as (addr, fake), aiohttp.ClientSession() as http:
+            async with http.ws_connect(f"http://{addr}/v1/realtime", headers=AUTH) as ws:
+                for frame in (CLEAR, spaced, APPEND, other, plain, bracket):
+                    await ws.send_str(frame)
+                while True:
+                    msg = await ws.receive()
+                    assert msg.type == aiohttp.WSMsgType.TEXT
+                    if msg.data == bracket:
+                        break
+            assert len(fake.received) == 8
+            for _, data in fake.received[:4]:
+                assert_silence_frame(data)
+            assert fake.received[4:] == [("text", APPEND), ("text", other), ("text", plain), ("text", bracket)]
 
     run(go())
 
@@ -269,19 +299,26 @@ def test_client_close_code_reaches_the_upstream():
     run(go())
 
 
-def test_upstream_close_code_reaches_the_client():
+@pytest.mark.parametrize(
+    ("frame", "code"),
+    [
+        pytest.param("ferme-moi", 4001, id="code-du-service-transmis-au-client"),
+        pytest.param("coupe-net", 1011, id="coupure-sans-code-donne-1011"),
+    ],
+)
+def test_upstream_close_reaches_the_client(frame, code):
     async def go():
         async with stack() as (addr, _), aiohttp.ClientSession() as http:
             async with http.ws_connect(f"http://{addr}/v1/realtime", headers=AUTH) as ws:
-                await ws.send_str("ferme-moi")
+                await ws.send_str(frame)
                 msg = await ws.receive()
                 assert msg.type == aiohttp.WSMsgType.CLOSE
-                assert msg.data == 4001
+                assert msg.data == code
 
     run(go())
 
 
-def test_logs_one_line_per_open_and_close_with_the_dropped_count_and_no_secret(caplog):
+def test_logs_one_line_per_open_and_close_with_the_replaced_count_and_no_secret(caplog):
     secret_frame = "contenu-de-trame-secret"
 
     async def go():
@@ -300,7 +337,7 @@ def test_logs_one_line_per_open_and_close_with_the_dropped_count_and_no_secret(c
     assert len([m for m in lines if m.startswith("open ")]) == 1
     closes = [m for m in lines if m.startswith("close ")]
     assert len(closes) == 1
-    assert "dropped_clear=2" in closes[0]
+    assert "replaced_clear=2" in closes[0]
     text = "\n".join(lines)
     for forbidden in (KEY, secret_frame, "Bearer", "model=medium", "input_audio_buffer"):
         assert forbidden not in text
@@ -364,18 +401,6 @@ def test_idle_connection_stays_open_for_three_seconds():
     run(go())
 
 
-def test_upstream_dropped_without_a_close_code_gives_1011_to_the_client():
-    async def go():
-        async with stack() as (addr, _), aiohttp.ClientSession() as http:
-            async with http.ws_connect(f"http://{addr}/v1/realtime", headers=AUTH) as ws:
-                await ws.send_str("coupe-net")
-                msg = await ws.receive()
-                assert msg.type == aiohttp.WSMsgType.CLOSE
-                assert msg.data == 1011
-
-    run(go())
-
-
 @pytest.mark.parametrize("code", [None, 1005, 1006, 1015])
 def test_upstream_close_without_a_usable_code_maps_to_1011(code):
     assert gate.close_code(SimpleNamespace(close_code=code), default=1011) == 1011
@@ -391,8 +416,8 @@ def test_a_frame_that_makes_the_json_parser_recurse_too_deep_is_forwarded():
     deep = "[" * 200_000 + "input_audio_buffer.clear"
     with pytest.raises(RecursionError):
         json.loads(deep)
-    assert gate.is_dropped(deep) is False
-    assert gate.is_dropped(CLEAR) is True
+    assert gate.is_clear(deep) is False
+    assert gate.is_clear(CLEAR) is True
 
     async def go():
         async with stack() as (addr, fake), aiohttp.ClientSession() as http:
