@@ -24,6 +24,8 @@ s2s-check: check-s2s-version
 		-e LITELLM_URL=http://litellm.invalid/v1 -e CONVERSATION_LITELLM_KEY=test -e CRISPASR_API_KEY=test \
 		-v $(PWD)/s2s/conversation.yaml:/config/conversation.yaml:ro \
 		conversation-check -c "from speech_to_speech.config import load_config, validate_config; validate_config(load_config('/config/conversation.yaml')); print('Configuration valide')"
+	# Le VAD silero se charge par torch.jit.load au démarrage : une image dont torch ne l'a plus ne démarre pas.
+	docker run --rm --entrypoint python conversation-check -c "import torch; assert hasattr(torch.jit, 'load'), 'torch.jit.load absent'; print('torch.jit.load présent, torch', torch.__version__)"
 	docker build --target test -t conversation-gate-check s2s/gate
 	docker run --rm conversation-gate-check
 
