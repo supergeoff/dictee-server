@@ -18,4 +18,4 @@ journal <date et heure> ERROR dictee unexpected error class=<classe>
 journal <date et heure> ERROR dictee unexpected error class=<classe>
 journal <date et heure> INFO dictee user=- route=speech model=- chars=- sentences=- voice=- format=- first_ms=- engine_ms=- status=500
 journal <date et heure> INFO dictee user=- route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=500 task=-
-le message de la panne est au journal : true
+le message de la panne est au journal : false

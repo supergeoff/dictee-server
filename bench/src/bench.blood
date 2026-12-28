@@ -194,6 +194,7 @@ pub fn Bench.case(mut b: Bench, id: str) -> bool
     b.case_id = id.clone()
     b.out.clear()
     b.norm = Norm.new()
+    if b.target is .Image(_) { pause(150) }
     b.log_at = b.log_text().len()
     Shared.with_mutex(b.fakes) { mut s => s = FakeState.new() }
     for name in ["live.json", "live-argv", "live-audio", "live-lire"] {
@@ -444,7 +445,9 @@ pub fn Bench.log_text(b: Bench) -> str needs { std.sys.Fs } {
 }
 
 /// Les lignes du journal écrites depuis le début du cas. ECA-01 : celles d'uvicorn sont omises.
-pub fn Bench.case_log(b: Bench) -> Vec<str> needs { std.sys.Fs } {
+pub fn Bench.case_log(b: Bench) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    // Le journal d'un conteneur traverse le client Docker avant d'arriver au fichier.
+    if b.target is .Image(_) { pause(150) }
     let all = b.log_text()
     let out: Vec<str> = []
     let tail: str = all[std.num.min(b.log_at, all.len())..].clone()
@@ -634,7 +637,8 @@ pub fn Bench.stop(mut b: Bench) -> str needs { std.sys.Process } {
     let _ = try std.sys.Process.kill(c.pid().to_u64(), 15)
     let end = c.wait_within(40_000_000_000) ?? .None
     let shown = match end {
-        .Some(.Code { code }) => "code $code",
+        // Le client Docker rend 128 + 15 pour un programme arrêté par SIGTERM.
+        .Some(.Code { code }) => if b.target is .Image(_) && code == 143 { "signal 15" } else { "code $code" },
         .Some(.Signal { number }) => "signal $number",
         _ => "toujours en marche",
     }

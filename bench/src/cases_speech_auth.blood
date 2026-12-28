@@ -133,7 +133,12 @@ priv fn auth_failures(mut b: Bench)
             b.http(tone_req(ANNA_KEY, [], 1000))
             note_error_lines(mut b, 3)
             b.note_log("route=", 2)
-            b.note("le message de la panne est au journal : ${b.log_text().contains("Magpie")}")
+            // LOG-08 et LOG-09 l'interdisent. Sur l'original, uvicorn écrit la trace de la panne après la ligne de dictee
+            // (ECA-01) : seules les lignes de dictee y sont regardées, alors que tout le journal de Blood doit être propre.
+            let written: Vec<str> = b.log_text().lines()
+            let own = b.target is .Python(_)
+            let leaked = written.any { l => l.contains("Magpie") && (!own || l.contains(" dictee ")) }
+            b.note("le message de la panne est au journal : $leaked")
         }
     }
     if b.group("AUTH", []) {

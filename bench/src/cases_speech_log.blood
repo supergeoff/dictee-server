@@ -186,7 +186,7 @@ pub fn run_group_cases(mut b: Bench)
     }
 }
 
-priv fn count_log(b: Bench, needle: str) -> u64 needs { std.sys.Fs } {
+priv fn count_log(b: Bench, needle: str) -> u64 needs { std.sys.Clock, std.sys.Fs } {
     let n: u64 = 0
     for line in b.case_log() {
         if line.contains(needle) { n += 1 }
