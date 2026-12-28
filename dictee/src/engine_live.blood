@@ -24,6 +24,10 @@ const MAX_PENDING_S: u64 = 120
 const LIVE_MAX_LINE: u64 = 65536
 /// Attente d'un événement de CrispASR quand la session n'a rien d'autre à faire.
 const LIVE_IDLE_NS: u64 = 5_000_000
+/// La même attente tant que de l'audio a bougé depuis moins de `LIVE_ACTIVE_NS` : ffmpeg ou CrispASR vont bientôt en
+/// prendre ou en rendre.
+const LIVE_BUSY_NS: u64 = 500_000
+const LIVE_ACTIVE_NS: u64 = 50_000_000
 
 /// Le rôle `LiveTranscriber` joué par un processus CrispASR par session, au plus `max_sessions` à la fois. La session
 /// garde les textes finals jusqu'à la validation du client (`server_vad` faux) et accepte plusieurs validations.
@@ -154,6 +158,7 @@ priv fn relay(
     let lines = std.bytes.Bytes.new()
     let deaf = false
     let busy = true
+    let moved_at = std.sys.Clock.now()
     loop {
         if std.tasks.scope_cancelled() { return .None }
         let events: Vec<LiveOut> = []
@@ -172,7 +177,13 @@ priv fn relay(
         if !forward(move events, output) { return .None }
 
         // La sortie de CrispASR : sa fin signale l'arrêt du processus. Une session sans autre travail attend ici.
-        let wait: u64 = if busy || moved { 0 } else { LIVE_IDLE_NS }
+        let wait: u64 = if busy || moved {
+            0
+        } else if std.sys.Clock.now() - moved_at < LIVE_ACTIVE_NS {
+            LIVE_BUSY_NS
+        } else {
+            LIVE_IDLE_NS
+        }
         match move try crispasr.read_stdout_within(mut lines, wait) {
             .Ok(n) => {
                 let found: Vec<LiveOut> = []
@@ -226,6 +237,7 @@ priv fn relay(
             }
         }
         busy = moved
+        if moved { moved_at = std.sys.Clock.now() }
     }
 }
 
