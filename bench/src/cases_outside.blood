@@ -1,0 +1,7 @@
+/// Les cas de le relais, les outils et le serveur CrispASR : familles GAT et OUT.
+namespace bench
+
+pub fn outside_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let _ = b.ran
+}

@@ -1,0 +1,7 @@
+/// Les cas de la dictée en direct et le Realtime : familles LIV et RT.
+namespace bench
+
+pub fn live_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let _ = b.ran
+}

@@ -1,0 +1,121 @@
+/// Le banc de comportement de dictee : il enregistre ce que fait l'original, puis rejoue les mêmes cas sur la version
+/// Blood et compare.
+namespace bench
+
+/// Les familles de comportements de la section 8 de la spec.
+pub const FAMILIES: [str; 22] = [
+    "CPL", "CFG", "AUTH", "DB", "GLO", "CLN", "ENV", "TRX", "FMT", "SSE", "TSK", "EXE", "CUT", "CSP", "LIV", "RT", "TTS",
+    "WEB", "LOG", "RUN", "GAT", "OUT",
+]
+
+const USAGE: str = """
+banc de dictee
+
+  blood run bench.main -- record [--only FAM,…] [--case TEXTE]
+  blood run bench.main -- replay --target python|blood|image [--only FAM,…] [--case TEXTE]
+
+DICTEE_REFERENCE : dossier dictee/ de l'original, avec son environnement .venv.
+DICTEE_BLOOD : programme Blood à tester (bin/dictee par défaut). DICTEE_IMAGE : image à tester.
+"""
+
+priv struct Options {
+    command: str
+    target: str
+    only: Vec<str>
+    case_filter: str
+}
+
+priv fn parse(args: Vec<str>) -> Options {
+    let o = Options { command: "", target: "blood", only: [], case_filter: "" }
+    let i: u64 = 0
+    while i < args.len() {
+        let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        match args[i] {
+            "--target" => {
+                o.target = next.clone()
+                i += 1
+            },
+            "--only" => {
+                for f in next.split(",") { o.only.push(f.clone()) }
+                i += 1
+            },
+            "--case" => {
+                o.case_filter = next.clone()
+                i += 1
+            },
+            other => {
+                o.command = other.clone()
+            },
+        }
+        i += 1
+    }
+    o
+}
+
+priv fn pick_target(name: str) -> Target needs { std.sys.Env } {
+    match name {
+        "python" => .Python { dir: std.sys.Env.var("DICTEE_REFERENCE") ?? "../reference/dictee" },
+        "image" => .Image { tag: std.sys.Env.var("DICTEE_IMAGE") ?? "dictee:blood" },
+        _ => .Blood { program: std.sys.Env.var("DICTEE_BLOOD") ?? "bin/dictee" },
+    }
+}
+
+/// Sert les quatre faux services jusqu'à l'annulation.
+priv fn serve_all(state: Shared<Mutex<FakeState>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let _ = std.tasks.run_workers(4) { i =>
+        match i {
+            0 => serve_fake("asr", ASR_PORT, state),
+            1 => serve_fake("tts", TTS_PORT, state),
+            2 => serve_fake("llm", LLM_PORT, state),
+            _ => serve_fake("oidc", OIDC_PORT, state),
+        }
+    }
+}
+
+/// Joue toutes les familles demandées et rend le nombre de cas et la liste des échecs.
+priv fn play(move fakes: Shared<Mutex<FakeState>>, mode: Mode, target: Target, only: Vec<str>, case_filter: str) -> (u64, Vec<str>, Vec<str>)
+    needs {
+        std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio
+    } {
+    let dir = std.sys.Env.var("BENCH_DIR") ?? "/tmp/banc-dictee"
+    let records = std.sys.Env.var("BENCH_RECORDS") ?? "bench/records"
+    let b = Bench.new(move fakes, mode, target, only, case_filter, records, dir)
+    run_cases(mut b)
+    b.close()
+}
+
+pub fn main() -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.contains("--stream") { return live_main(args) }
+    let o = parse(args)
+    let mode: Mode = match o.command {
+        "record" => .Record,
+        "replay" => .Replay,
+        _ => {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        },
+    }
+    let target = if mode == .Record { pick_target("python") } else { pick_target(o.target) }
+    let state = Shared.new_mutex(FakeState.new())
+    let ran: u64 = 0
+    let failed: Vec<str> = []
+    let missing: Vec<str> = []
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let fakes = fork { serve_all(state) }
+            let result = play(state.share(), mode, target, o.only, o.case_filter)
+            ran = result.0
+            failed = result.1.clone()
+            missing = result.2.clone()
+            std.tasks.Task.cancel(move fakes)
+        }
+    }
+    Shared.release_mutex(move state)
+    std.sys.Stdio.eprintln("$ran cas joués, ${failed.len()} échecs")
+    for f in failed { std.sys.Stdio.eprintln("  échec : $f") }
+    std.sys.Stdio.eprintln("familles non branchées : [${std.text.join(missing, ", ")}]")
+    if failed.is_empty() && ran > 0 { 0 } else { 1 }
+}

@@ -1,0 +1,18 @@
+/// Les cas de la transcription, ses formats et son flux : familles TRX, FMT et SSE.
+namespace bench
+
+pub fn transcription_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("TRX", []) { return }
+    if b.case("TRX-01/json") {
+        let form = Form.new().field("model", "cohere-transcribe").file("file", "essai.wav", "audio/wav", tone_wav(3000))
+        b.http(post("/v1/audio/transcriptions").auth(ANNA_KEY).form(move form, "{model=cohere-transcribe, file=3 s}"))
+        b.note_seen("asr")
+        b.note_log("route=transcriptions", 1)
+    }
+}
+
+/// Un son de `ms` millisecondes en WAV mono 16 kHz.
+pub fn tone_wav(ms: u64) -> Vec<u8> {
+    wav_of(triangle_pcm(16000, ms, 8000), 16000)
+}

@@ -1,0 +1,7 @@
+/// Les cas de les tâches, leur exécution, le découpage, CrispASR et la base : familles TSK, EXE, CUT, CSP et DB.
+namespace bench
+
+pub fn tasks_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let _ = b.ran
+}
