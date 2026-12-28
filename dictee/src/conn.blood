@@ -35,7 +35,7 @@ pub linear struct Conn {
     /// La fin d'une réponse que le client n'a pas encore lue.
     tx: std.bytes.Bytes
     /// Vrai si la fermeture d'une WebSocket est partie et que celle du client manque.
-    pub farewell: bool
+    farewell: bool
 }
 
 /// Ce qui attend une connexion une fois sa réponse écrite.
@@ -91,12 +91,6 @@ fn Conn.after(c: Conn) -> After {
 /// Vrai si le client a pris toute la réponse.
 pub fn Conn.sent_all(c: Conn) -> bool {
     c.tx.is_empty()
-}
-
-/// Attend que le client prenne le reste de la réponse.
-pub fn Conn.flush(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let _ = try write_fd(c.fd, mut c.poll, c.tx, std.sys.Clock.now() + IO_NS)
-    c.tx.clear()
 }
 
 /// Ferme la connexion sans attendre le client.
@@ -195,6 +189,9 @@ pub fn Conn.next_request(mut c: Conn) -> Option<Request>
                     c.closing = true
                     return .Some(request)
                 }
+                // La suite de l'envoi n'est pas lisible et sa fin est inconnue : elle sera lue et jetée.
+                c.rx.clear()
+                c.left = std.u64.MAX
                 let _ = try c.send(text_reply(status, "text/plain; charset=utf-8", "Invalid HTTP request received."))
                 return .None
             },
@@ -294,6 +291,13 @@ pub fn Conn.send(mut c: Conn, r: Reply) needs { std.sys.Net, std.sys.Poll, std.s
         c.tx.clear()
         fail Gone {}
     }
+}
+
+/// Envoie les dernières trames d'une WebSocket, dont la fermeture. Celle du client s'attend dans la salle d'attente.
+pub fn Conn.say_goodbye(mut c: Conn, move frames: std.bytes.Bytes) needs { std.sys.Net } {
+    c.farewell = true
+    c.tx = move frames
+    if !write_some(c.fd, mut c.tx) { c.tx.clear() }
 }
 
 /// Commence une réponse au fil de l'eau, dont la taille n'est pas connue.

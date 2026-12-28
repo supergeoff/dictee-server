@@ -1,0 +1,84 @@
+/// Les tests de la salle d'attente, sur de vraies connexions.
+namespace dictee
+
+/// Une réponse plus grande que les tampons du noyau.
+const BIG: u64 = 30_000_000
+
+fn listening() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 4 })?
+}
+
+fn caller(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+}
+
+/// Compte ce que le client reçoit jusqu'à la fermeture.
+fn read_all(client: std.os.Fd) -> u64 needs { std.sys.Net } {
+    let count: u64 = 0
+    let part = std.bytes.Bytes.new()
+    loop {
+        part.clear()
+        let .Ok(n) = try std.sys.Net.recv_upto(client, mut part, 65536) else { return count }
+        if n == 0 { return count }
+        count += n
+    }
+}
+
+/// Met dans `back` une connexion acceptée à qui `size` octets sont encore dus.
+fn owe(listener: std.os.Fd, back: std.sync.Channel<Guest>, owed: std.sync.Atomic<u64>, size: u64)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_bytes(Vec.filled(size, 7u8))
+    let fd = std.sys.Net.accept(listener)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let _ = owed.fetch_add(1, .AcqRel)
+    let _ = back.send(Guest { raw: std.os.into_raw(move fd), rx: std.bytes.Bytes.new(), tx: move tx, after: .Close })
+}
+
+test "un lecteur lent reçoit sa réponse entière, même quand l'arrêt survient" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = listening()?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = caller(listener)?
+        defer std.sys.Net.close_quiet(move client)
+        let ready = std.sync.Channel.unbounded<Guest>()
+        defer std.sync.Channel.release(move ready)
+        let back = std.sync.Channel.unbounded<Guest>()
+        defer std.sync.Channel.release(move back)
+        let owed = std.sync.Atomic.new(0u64)
+        owe(listener, back, owed, BIG)?
+        scope {
+            let lobby = fork { receive_guests(listener, ready, back, owed) }
+            let _ = try std.tasks.sleep(std.time.millis(200))
+            std.tasks.Task.cancel(move lobby)
+        }
+        assert owed.load(.Acquire) == 1
+        scope {
+            let leaving = fork { see_off(back, owed) }
+            assert read_all(client) == BIG
+            assert owed.load(.Acquire) == 0
+            std.tasks.Task.cancel(move leaving)
+        }
+        let _ = std.sync.Atomic.into_inner(move owed)
+    }
+}
+
+test "une WebSocket refusée n'écrit rien avant que la salle d'attente ne la prenne" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = listening()?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = caller(listener)?
+        defer std.sys.Net.close_quiet(move client)
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let opening = std.bytes.Bytes.new()
+        opening.push_str("101")
+        let writer = WsWriter.new(move opening)
+        assert writer.text(fd, "non")
+        writer.close(fd, 1008, "")
+        assert !writer.text(fd, "trop tard")
+        let frames = writer.held()
+        assert frames.view_of() == b"101\x81\x03non\x88\x02\x03\xf0"
+        writer.release()
+    }
+}

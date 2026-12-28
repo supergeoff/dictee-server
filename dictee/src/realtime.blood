@@ -134,8 +134,8 @@ pub fn realtime(mut c: Conn, r: Request, app: App, limits: LiveLimits) needs { L
             return
         },
     }
-    if !c.accept_ws(r, "") { return }
-    let link = LiveLink { writer: WsWriter.new(), commands: std.sync.Channel.unbounded<LiveCommand>() }
+    let .Some(opening) = move c.accept_ws(r) else { return }
+    let link = LiveLink { writer: WsWriter.new(move opening), commands: std.sync.Channel.unbounded<LiveCommand>() }
     let state = LiveState {
         id: "sess_${random_hex(12)}",
         config: LiveSettings {},
@@ -161,10 +161,11 @@ pub fn realtime(mut c: Conn, r: Request, app: App, limits: LiveLimits) needs { L
         .Some(end) => {
             finish_live(c.fd, link, mut state, end)
             live_line(user, state.audio_s, state.turns, end.status)
-            // La salle d'attente laisse au client le temps de répondre à la fermeture.
-            c.farewell = true
+            // La salle d'attente laisse au client le temps de lire le refus et de répondre à la fermeture.
+            c.say_goodbye(link.writer.held())
         },
         .None => {
+            link.writer.start(c.fd)
             converse_live(c.fd, c.rx, link, mut state, app, limits, user)
             app.lanes.live.give(LIVE_THREADS)
         },

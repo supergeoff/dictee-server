@@ -23,7 +23,13 @@ pub struct WsReader {
 
 /// L'écriture d'une WebSocket, que plusieurs tâches peuvent partager.
 pub struct WsWriter {
-    lock: Mutex<bool>
+    lock: Mutex<WsOut>
+}
+
+struct WsOut {
+    closed: bool = false
+    /// Ce qui attend `start` ou `held` : un refus ne doit pas retenir un travailleur devant un client qui ne lit pas.
+    held: Option<std.bytes.Bytes>
 }
 
 /// Le refus d'une ouverture incomplète, avec le texte de la bibliothèque `websockets`, ou `None` si elle est acceptable.
@@ -56,16 +62,14 @@ fn handshake_fault(r: Request) -> str {
     ""
 }
 
-/// Accepte l'ouverture demandée par `r`, avec le sous-protocole `protocol` s'il n'est pas vide.
-pub fn Conn.accept_ws(mut c: Conn, r: Request, protocol: str) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let extra = if protocol == "" { "" } else { "sec-websocket-protocol: $protocol\r\n" }
+/// La réponse qui accepte l'ouverture demandée par `r`, à confier au `WsWriter` de la connexion.
+pub fn Conn.accept_ws(mut c: Conn, r: Request) -> Option<std.bytes.Bytes> needs { std.sys.Clock } {
     let tx = std.bytes.Bytes.new()
     let key = r.header("sec-websocket-key") ?? ""
-    if !http.write_websocket_upgrade(mut tx, key, extra, http.date_header(std.sys.Clock.wall())) { return false }
+    if !http.write_websocket_upgrade(mut tx, key, "", http.date_header(std.sys.Clock.wall())) { return .None }
     c.answered = true
     c.closing = true
-    (try write_fd(c.fd, mut c.poll, tx, std.sys.Clock.now() + IO_NS)).is_ok()
+    .Some(move tx)
 }
 
 pub fn WsReader.open(fd: std.os.Fd, rx: std.bytes.Bytes) -> WsReader
@@ -77,8 +81,33 @@ pub fn WsReader.close(mut r: WsReader) needs { std.sys.Poll } {
     unwatch(mut r.poll)
 }
 
-pub fn WsWriter.new() -> WsWriter {
-    WsWriter { lock: Mutex.new(false) }
+/// Une écriture qui garde tout, à la suite de `opening`, jusqu'à `start`.
+pub fn WsWriter.new(move opening: std.bytes.Bytes) -> WsWriter {
+    WsWriter { lock: Mutex.new(WsOut { held: .Some(move opening) }) }
+}
+
+/// Écrit ce qui était gardé, puis chaque trame dès qu'elle arrive.
+pub fn WsWriter.start(w: WsWriter, fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let kept = w.held()
+    if !write_whole(fd, kept) {
+        w.lock.with { mut out => out.closed = true }
+    }
+}
+
+/// Ce qui est gardé et pas encore écrit.
+pub fn WsWriter.held(w: WsWriter) -> std.bytes.Bytes {
+    w.lock.with { mut out =>
+        let kept = (out.held ?? std.bytes.Bytes.new()).clone()
+        out.held = .None
+        kept
+    }
+}
+
+fn write_whole(fd: std.os.Fd, tx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Ok(poll) = try watch(fd) else { return false }
+    let sent = (try write_fd(fd, mut poll, tx, std.sys.Clock.now() + IO_NS)).is_ok()
+    unwatch(mut poll)
+    sent
 }
 
 pub fn WsWriter.release(move w: WsWriter) {
@@ -220,13 +249,17 @@ fn WsWriter.frame(w: WsWriter, fd: std.os.Fd, opcode: u8, payload: [u8]) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let tx = std.bytes.Bytes.new()
     http.ws_encode_frame_into(mut tx, true, opcode, payload, .None)
-    w.lock.with { mut closed =>
-        if closed { return false }
-        if opcode == 8 { closed = true }
-        let .Ok(poll) = try watch(fd) else { return false }
-        let sent = (try write_fd(fd, mut poll, tx, std.sys.Clock.now() + IO_NS)).is_ok()
-        unwatch(mut poll)
-        if !sent { closed = true }
+    w.lock.with { mut out =>
+        if out.closed { return false }
+        if opcode == 8 { out.closed = true }
+        if out.held is .Some(kept) {
+            let all = kept.clone()
+            all.push_bytes(tx)
+            out.held = .Some(move all)
+            return true
+        }
+        let sent = write_whole(fd, tx)
+        if !sent { out.closed = true }
         sent
     }
 }

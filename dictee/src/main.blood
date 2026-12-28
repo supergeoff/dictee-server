@@ -86,18 +86,19 @@ fn serve(app: App) -> u8 needs { World, std.sys.Signals } {
     let ready = std.sync.Channel.unbounded<Guest>()
     let back = std.sync.Channel.unbounded<Guest>()
     let busy = std.sync.Atomic.new(0u64)
+    let owed = std.sync.Atomic.new(0u64)
     // `Task.cancel` annule toute la portée de sa tâche : les connexions, le lanceur et l'écoute ont chacun la leur.
     let code: u8 = scope {
         // `run_workers` ne fait tourner que 64 travailleurs à la fois : deux groupes en font davantage.
         let serving = fork {
             std.tasks.run_workers(2) { _i =>
-                std.tasks.run_workers(request_workers() / 2) { _j => work(ready, back, app, busy) }
+                std.tasks.run_workers(request_workers() / 2) { _j => work(ready, back, app, busy, owed) }
             }
         }
         let code: u8 = scope {
             let running = fork { app.runner.serve() }
             let caught: Option<Option<std.sys.Signal>> = scope {
-                let accepting = fork { receive_guests(listener, ready, back) }
+                let accepting = fork { receive_guests(listener, ready, back, owed) }
                 let caught: Option<Option<std.sys.Signal>> = try std.sys.Signals.wait(signals, .None)
                 app.stopping.store(true, .Release)
                 std.tasks.Task.cancel(move accepting)
@@ -106,8 +107,12 @@ fn serve(app: App) -> u8 needs { World, std.sys.Signals } {
             // Une connexion qui arrive pendant l'arrêt est refusée tout de suite.
             std.sys.Net.close_quiet(move listener)
             let until = std.sys.Clock.now() + GRACE_NS
-            while busy.load(.Acquire) > 0 && std.sys.Clock.now() < until {
-                let _ = try std.tasks.sleep(std.time.millis(20))
+            scope {
+                let leaving = fork { see_off(back, owed) }
+                while (busy.load(.Acquire) > 0 || owed.load(.Acquire) > 0) && std.sys.Clock.now() < until {
+                    let _ = try std.tasks.sleep(std.time.millis(20))
+                }
+                std.tasks.Task.cancel(move leaving)
             }
             // Le travail en cours s'arrête sans finir ses tâches, que le prochain démarrage reprend.
             app.runner.stop()
@@ -122,6 +127,7 @@ fn serve(app: App) -> u8 needs { World, std.sys.Signals } {
     std.sync.Channel.close_drain(move ready) { move guest => guest.dismiss() }
     std.sync.Channel.close_drain(move back) { move guest => guest.dismiss() }
     let _ = std.sync.Atomic.into_inner(move busy)
+    let _ = std.sync.Atomic.into_inner(move owed)
     // Comme uvicorn, le programme se renvoie le signal une fois arrêté. Un PID 1, qui l'ignore, sort avec `code`.
     let number: i32 = if code == 130 { 2 } else { 15 }
     let _ = try std.sys.Process.kill(std.os.current_pid().to_u64(), number)
@@ -131,6 +137,7 @@ fn serve(app: App) -> u8 needs { World, std.sys.Signals } {
 /// Sert une connexion après l'autre. Une connexion qui attend son client retourne dans la salle d'attente.
 fn work(
     ready: std.sync.Channel<Guest>, back: std.sync.Channel<Guest>, app: App, busy: std.sync.Atomic<u64>,
+    owed: std.sync.Atomic<u64>,
 ) needs { World } {
     loop {
         match move try ready.recv() {
@@ -138,7 +145,7 @@ fn work(
                 let Guest { raw, rx, .. } = move guest
                 match move Conn.open(std.os.from_raw(raw), move rx) {
                     .Some(c) => {
-                        converse(mut c, app, busy)
+                        converse(mut c, app, busy, owed)
                         if move c.release() is .Some(rest) {
                             match move back.send(move rest) {
                                 .Ok(_) => {},
@@ -155,15 +162,17 @@ fn work(
     }
 }
 
-/// Répond aux requêtes d'une connexion, l'une après l'autre.
-fn converse(mut c: Conn, app: App, busy: std.sync.Atomic<u64>) needs { World } {
+/// Répond aux requêtes d'une connexion, l'une après l'autre. Une réponse que le client n'a pas finie s'ajoute à `owed`.
+fn converse(mut c: Conn, app: App, busy: std.sync.Atomic<u64>, owed: std.sync.Atomic<u64>) needs { World } {
     loop {
-        let .Some(request) = c.next_request() else { return }
+        let .Some(request) = c.next_request() else {
+            if !c.sent_all() { let _ = owed.fetch_add(1, .AcqRel) }
+            return
+        }
         let _ = busy.fetch_add(1, .AcqRel)
         if app.stopping.load(.Acquire) { c.closing = true }
         let sent = (try answer(mut c, request, app)).is_ok()
-        // À l'arrêt, la salle d'attente ne finit plus les réponses.
-        if app.stopping.load(.Acquire) { c.flush() }
+        if !c.sent_all() { let _ = owed.fetch_add(1, .AcqRel) }
         let _ = busy.fetch_sub(1, .AcqRel)
         if !sent || c.closing || !c.sent_all() || app.stopping.load(.Acquire) { return }
     }
