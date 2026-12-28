@@ -1,0 +1,46 @@
+/// L'événement `input_audio_buffer.clear`, que l'appel vocal d'Open WebUI envoie à chaque coupure du micro. Le service
+/// le traiterait comme une erreur fatale : le relais envoie du silence à sa place, pour que le détecteur de parole ferme
+/// le tour.
+namespace gate
+
+const CLEAR_TYPE: str = "input_audio_buffer.clear"
+/// Trames d'une seconde envoyées à la place d'un `clear`. Deux secondes couvrent un `silence_duration_ms` jusqu'à 1,8 s
+/// environ (voir README).
+pub const MUTE_SILENCE_S: u64 = 2
+/// Une seconde de PCM 16 bits mono à 24 kHz, le format négocié par Open WebUI.
+const SILENCE_BYTES: u64 = 48_000
+
+pub fn silence_frame() -> str {
+    // Trois octets nuls s'écrivent `AAAA` en base64.
+    "{\"type\": \"input_audio_buffer.append\", \"audio\": \"${"AAAA".repeat(SILENCE_BYTES / 3)}\"}"
+}
+
+/// Vrai pour l'événement à remplacer. Le test de sous-chaîne évite de lire le JSON des trames audio.
+pub fn is_clear(text: str) -> bool {
+    if !text.contains(CLEAR_TYPE) { return false }
+    let .Ok(event) = try std.json.decode<std.json.Value>(finite(text)) else { return false }
+    match event {
+        .Object { keys, values } => {
+            // Comme en Python, le dernier exemplaire d'un champ l'emporte.
+            let last = ""
+            for i in 0..keys.len() {
+                if keys[i] == "type" { last = if values[i] is .Str { value } { value.clone() } else { "" } }
+            }
+            last == CLEAR_TYPE
+        },
+        _ => false,
+    }
+}
+
+/// Le lecteur JSON de l'original accepte `NaN` et `Infinity` : ils deviennent des zéros, hors des chaînes.
+fn finite(text: str) -> str {
+    if !text.contains("NaN") && !text.contains("Infinity") { return text.clone() }
+    let out = ""
+    let quoted = false
+    for part in text.split("\"") {
+        if out != "" || quoted { out.push("\"") }
+        out.push(if quoted { part.clone() } else { part.replace("NaN", "0").replace("Infinity", "0") })
+        if !quoted || !part.ends_with("\\") { quoted = !quoted }
+    }
+    out
+}

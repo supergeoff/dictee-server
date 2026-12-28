@@ -1,0 +1,50 @@
+namespace gate
+
+test "seul un clear bien formé devient du silence (GAT-05)" {
+    for text in [
+        "{\"type\": \"input_audio_buffer.clear\"}",
+        "{ \"type\" :  \"input_audio_buffer.clear\" , \"event_id\": \"x\" }",
+        " \n{\"a\": NaN, \"b\": -Infinity, \"type\": \"input_audio_buffer.clear\"} \n",
+        "{\"type\": \"autre\", \"type\": \"input_audio_buffer.clear\"}",
+        "{\"a\": \"\\\"NaN\", \"b\": Infinity, \"type\": \"input_audio_buffer.clear\"}",
+    ] {
+        assert(is_clear(text))
+    }
+    for text in [
+        "input_audio_buffer.clear",
+        "[\"input_audio_buffer.clear\"]",
+        "\"input_audio_buffer.clear\"",
+        "{\"item\": {\"type\": \"input_audio_buffer.clear\"}}",
+        "{\"type\": \"input_audio_buffer.clear\", \"type\": \"autre\"}",
+        "{\"type\": \"input_audio_buffer.clear\"} reste",
+        "{\"type\": \"input_audio_buffer.clear\",}",
+        "{\"type\": \"input_audio_buffer.clear2\"}",
+        "${"[".repeat(200000)}input_audio_buffer.clear",
+    ] {
+        assert(!is_clear(text))
+    }
+}
+
+test "le silence dure une seconde de PCM à 24 kHz (GAT-05)" {
+    let frame = silence_frame()
+    let audio = frame[frame.len() - 64_002..frame.len() - 2].clone()
+    let bytes = try std.enc.base64_decode_vec(std.bytes.of_str(audio), .Standard)
+    assert(bytes is .Ok(b) && b.len() == 48_000)
+}
+
+test "les codes de fermeture (GAT-07, GAT-10)" {
+    assert(close_code(0) == 0)
+    assert(close_code(4002) == 4002)
+    for code in [1005u16, 1006, 1015] { assert(close_code(code) == 1011) }
+}
+
+test "le jugement d'une requête (GAT-01, GAT-03)" {
+    let open = "Upgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA=="
+    let good = "Authorization: Bearer cle\r\n$open"
+    assert(judge(good, "/v1", "cle") == 101)
+    assert(judge(open, "/v1", "cle") == 401)
+    assert(judge("authorization: bearer cle\r\n$open", "/v1", "cle") == 401)
+    assert(judge("Authorization: Bearer faux\r\n$good", "/v1", "cle") == 401)
+    assert(judge("Authorization: Bearer cle", "/v1", "cle") == 404)
+    assert(judge(good, "http://x/v1", "cle") == 400)
+}

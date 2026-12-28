@@ -1,5 +1,247 @@
+/// Relais WebSocket devant le service conversation (speech-to-speech).
+///
+/// Chaque requête doit porter `Authorization: Bearer <CONVERSATION_GATE_KEY>`, sinon 401 sans corps. Une ouverture
+/// autorisée est relayée vers le service avec le même chemin. Les journaux ne contiennent ni en-tête, ni clé, ni chemin,
+/// ni contenu de trame.
 namespace gate
 
-pub fn main() -> u8 {
+const PORT: u16 = 8080
+const KEY_VARIABLE: str = "CONVERSATION_GATE_KEY"
+const SERVICE_HOST: str = "conversation"
+const SERVICE_PORT: u16 = 8765
+/// Les appels servis en même temps ; les suivants attendent leur tour.
+const CONNECTIONS: u64 = 64
+const CONNECT_NS: u64 = 10_000_000_000
+/// Une connexion qui n'envoie pas sa requête se ferme après ce temps.
+const HEAD_NS: u64 = 75_000_000_000
+
+bundle Network = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup }
+
+pub fn main() -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random,
+    std.sys.Dns
+} {
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "healthcheck" { return if healthy() { 0 } else { 1 } }
+    let key = std.os.env(KEY_VARIABLE) ?? ""
+    if key == "" {
+        std.sys.Stdio.eprintln("$KEY_VARIABLE est requise et ne doit pas être vide : le relais refuse de démarrer.")
+        return 1
+    }
+    provide { std.tasks.PoolTasks, http.DnsLookup } { serve(key) }
+}
+
+/// Vrai si le relais local répond : sans clé, il refuse par un 401.
+fn healthy() -> bool needs { std.sys.Net } {
+    let local: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(0x7f000001), port: PORT }
+    let limit = std.os.Timespec { sec: 5, nsec: 0 }
+    let opened: Option<std.os.Fd> = try std.sys.Net.connect(local, .Some(limit))
+    let .Some(fd) = move opened else { return false }
+    defer std.sys.Net.close_quiet(move fd)
+    let request = std.bytes.Bytes.new()
+    request.push_str("GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")
+    let answer = std.bytes.Bytes.new()
+    if (try std.sys.Net.send_from(fd, request, 0)).is_err() { return false }
+    let _ = try std.sys.Net.recv_upto(fd, mut answer, 1024)
+    std.bytes.starts_with(answer, std.bytes.of_str("HTTP/1.1 401"))
+}
+
+fn serve(key: str) -> u8 needs { Network, std.sys.Signals, std.tasks.Tasks } {
+    let address: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(0), port: PORT }
+    let opened: Option<std.os.Fd> = try std.sys.Net.listen(address, .{ backlog: 128 })
+    let .Some(listener) = move opened else {
+        std.sys.Stdio.eprintln("le port $PORT est déjà pris : le relais refuse de démarrer.")
+        return 1
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let watched: Option<std.sys.SignalWatcher> = try std.sys.Signals.open([.Term, .Int])
+    let .Some(signals) = move watched else { return 1 }
+    let ids = std.sync.Atomic.new(0u64)
+    scope {
+        let serving = fork { std.tasks.run_workers(CONNECTIONS) { _i => accept_calls(listener, key, ids) } }
+        let _ = try std.sys.Signals.wait(signals, .None)
+        std.tasks.Task.cancel(move serving)
+    }
+    let _ = try std.sys.Signals.close(move signals)
+    let _ = std.sync.Atomic.into_inner(move ids)
     0
+}
+
+fn accept_calls(listener: std.os.Fd, key: str, ids: std.sync.Atomic<u64>) needs { Network, std.tasks.Tasks } {
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        match move try std.sys.Net.accept(listener) {
+            .Ok(fd) => {
+                converse(fd, key, ids)
+                std.sys.Net.close_quiet(move fd)
+            },
+            .Err(_) => { let _ = try std.tasks.sleep(std.time.millis(20)) },
+        }
+    }
+}
+
+/// Lit les requêtes d'une connexion jusqu'à ce qu'elle se ferme ou devienne un appel.
+fn converse(fd: std.os.Fd, key: str, ids: std.sync.Atomic<u64>) needs { Network } {
+    let client = Side.new(false)
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() { return }
+    loop {
+        let scan: u64 = 0
+        let deadline = std.sys.Clock.now() + HEAD_NS
+        let step = http.next_head(client.rx, mut scan)
+        while step is .More {
+            if !receive(fd, mut client.rx, deadline) { return }
+            step = http.next_head(client.rx, mut scan)
+        }
+        let .Whole { head, end } = step else {
+            let _ = send(fd, "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+            return
+        }
+        let headers = std.text.from_utf8_lossy(client.rx.view_span(head.headers))
+        let target = std.text.from_utf8_lossy(client.rx.view_span(head.target))
+        client.rx.consume(end)
+        let status = judge(headers, target, key)
+        if status == 101 {
+            return call(fd, mut client, target, header(headers, "sec-websocket-key") ?? "", ids)
+        }
+        // Un corps que personne ne lit rendrait la suite illisible.
+        let closing = !head.keep_alive || head.content_length > 0 || head.chunked
+        let end_line = if closing { "connection: close\r\n" } else { "" }
+        let headers = if head.method.name() == "HEAD" { "" } else { "content-length: 0\r\n" }
+        let body = ""
+        if status == 404 && target == "*" {
+            body = "404: Not Found"
+            headers = "content-length: 14\r\ncontent-type: text/plain; charset=utf-8\r\n"
+        }
+        let reply = "HTTP/1.1 $status ${http.reason(status)}\r\n$headers$end_line\r\n$body"
+        if !send(fd, reply) || closing { return }
+    }
+}
+
+/// Le statut de la réponse : 101 pour une ouverture autorisée.
+pub fn judge(headers: str, target: str, key: str) -> u16 {
+    let received = header(headers, "authorization") ?? ""
+    if !std.crypto.ct_eq(std.bytes.of_str(received), std.bytes.of_str("Bearer $key")) { return 401 }
+    if target == "*" { return 404 }
+    if !target.starts_with("/") { return 400 }
+    let upgrade = (header(headers, "upgrade") ?? "").lower()
+    let connection = (header(headers, "connection") ?? "").lower()
+    let version = header(headers, "sec-websocket-version") ?? ""
+    let nonce = try std.enc.base64_decode_vec(std.bytes.of_str(header(headers, "sec-websocket-key") ?? ""), .Standard)
+    let whole = if nonce is .Ok(bytes) { bytes.len() == 16 } else { false }
+    let known = version == "13" || version == "8" || version == "7"
+    if upgrade == "websocket" && connection.contains("upgrade") && known && whole { 101 } else { 404 }
+}
+
+/// La première valeur de l'en-tête `name`, donné en minuscules.
+fn header(headers: str, name: str) -> Option<str> {
+    for line in headers.split("\r\n") {
+        let at = line.find(":") ?? continue
+        let found: str = line[0..at].lower()
+        if found == name { return .Some(std.text.trim(line[at + 1..]).clone()) }
+    }
+    .None
+}
+
+/// Relaie un appel autorisé, du 101 à la fermeture des deux côtés.
+fn call(fd: std.os.Fd, mut client: Side, target: str, client_key: str, ids: std.sync.Atomic<u64>) needs { Network } {
+    let accept = http.websocket_accept_key(client_key)
+    let hello = "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\n"
+    if !send(fd, "${hello}sec-websocket-accept: $accept\r\n\r\n") { return }
+    let id = ids.fetch_add(1, .AcqRel) + 1
+    log_line("open id=$id")
+    let service = Side.new(true)
+    let key = std.enc.base64_str(std.sys.Random.bytes(16) ?? [], .Standard)
+    let path = if target.ends_with("?") { target[0..target.len() - 1].clone() } else { target.clone() }
+    service.tx.push_str("GET $path HTTP/1.1\r\nhost: $SERVICE_HOST:$SERVICE_PORT\r\nupgrade: websocket\r\n")
+    service.tx.push_str("connection: upgrade\r\nsec-websocket-version: 13\r\nsec-websocket-key: $key\r\n\r\n")
+    let outcome = Outcome { code: 1011, replaced: 0 }
+    match move dial() {
+        .Some(service_fd) => {
+            outcome = pump(fd, service_fd, mut client, mut service, key)
+            std.sys.Net.close_quiet(move service_fd)
+        },
+        .None => { refuse(fd) },
+    }
+    log_line("close id=$id code=${outcome.code} replaced_clear=${outcome.replaced}")
+}
+
+/// Le service ne répond pas : le client reçoit le code 1011.
+fn refuse(fd: std.os.Fd) needs { Network } {
+    let frame = http.ws_encode_frame(true, 8, [3, 243], .None)
+    if !send_bytes(fd, frame) { return }
+    let rest = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    while receive(fd, mut rest, deadline) { rest.clear() }
+}
+
+/// Se connecte au service, en dix secondes au plus.
+fn dial() -> Option<std.os.Fd> needs { Network } {
+    let deadline = std.sys.Clock.now() + CONNECT_NS
+    let names: Option<Vec<str>> = try http.HostLookup.resolve(SERVICE_HOST)
+    for name in names ?? [] {
+        let target: std.sys.SocketAddr = match http.parse_ip(name) {
+            .Some(.V4 { addr }) => .V4 { ip: std.sys.Ipv4Addr.from_bits(addr), port: SERVICE_PORT },
+            .Some(.V6 { hi, lo }) => .V6 { ip: std.sys.Ipv6Addr { hi, lo }, port: SERVICE_PORT },
+            .None => continue,
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let left = deadline - now
+        let limit = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+        let opened: Option<std.os.Fd> = try std.sys.Net.connect(target, .Some(limit))
+        let .Some(fd) = move opened else { continue }
+        if (try std.sys.Net.set_nonblocking(fd, true)).is_ok() { return .Some(move fd) }
+        std.sys.Net.close_quiet(move fd)
+    }
+    .None
+}
+
+/// Attend que `fd` se lise ou s'écrive. Rend faux après `deadline`, ou si la tâche est annulée.
+fn ready(fd: std.os.Fd, writing: bool, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let .Ok(poll) = move try std.sys.Poll.open() else { return false }
+    let want = std.sys.Interest.of(if writing { .Writable } else { .Readable })
+    let events: Vec<std.sys.PollEvent> = []
+    let now = std.sys.Clock.now()
+    let count: u64 = 0
+    if now < deadline && (try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 0 }, want)).is_ok() {
+        count = (try std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))).ok() ?? 0
+    }
+    let _ = try std.sys.Poll.close(mut poll)
+    count > 0
+}
+
+/// Lit la suite. Rend faux quand l'autre côté est parti ou n'envoie rien avant `deadline`.
+fn receive(fd: std.os.Fd, mut into: std.bytes.Bytes, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        if !ready(fd, false, deadline) { return false }
+        match try std.sys.Net.recv_upto(fd, mut into, 65536) {
+            .Ok(got) => return got > 0,
+            .Err(e) => { if !(e.kind is .WouldBlock) { return false } },
+        }
+    }
+}
+
+fn send(fd: std.os.Fd, text: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    send_bytes(fd, bytes)
+}
+
+fn send_bytes(fd: std.os.Fd, bytes: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let at: u64 = 0
+    let deadline = std.sys.Clock.now() + CONNECT_NS
+    while at < bytes.len() {
+        match try std.sys.Net.send_from(fd, bytes, at) {
+            .Ok(sent) => { at += sent },
+            .Err(e) => { if !(e.kind is .WouldBlock) || !ready(fd, true, deadline) { return false } },
+        }
+    }
+    true
+}
+
+/// Écrit `2026-12-28 13:05:43,398 gate message` sur la sortie d'erreur, en temps universel.
+fn log_line(message: str) needs { std.sys.Stdio, std.sys.Clock } {
+    let civil = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y-%m-%d %H:%M:%S,%N")
+    std.sys.Stdio.eprintln("${civil[0..23]} gate $message")
 }
