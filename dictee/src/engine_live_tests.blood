@@ -1,0 +1,563 @@
+/// Tests de la dictée en direct : l'état des prises de parole seul, puis des sessions entières sur un faux CrispASR
+/// écrit en sh, avec le vrai ffmpeg.
+namespace dictee
+
+/// Le faux `crispasr --stream` : il lit des pas d'une seconde (32 000 octets à 16 kHz) et suit le protocole de la
+/// version 0.8.55. Un pas dont plus d'un octet sur dix n'est pas nul compte comme de la parole. Son scénario, l'audio
+/// reçu, ses arguments et son numéro de processus sont des fichiers du dossier qui le contient.
+const FAKE: str = r#"#!/bin/sh
+here=${0%/*}
+. "$here/scenario.sh"
+echo $$ > "$here/engine.pid"
+printf '%s\n' "$@" > "$here/argv"
+partial() {
+    printf '{"type":"partial","utterance_id":%s,"text":"%s","t0":%s}\n' "$1" "$2" "$3"
+}
+final() {
+    eval "last=\$final$n"
+    printf '{"type":"final","utterance_id":%s,"text":"%s","t0":%s}\n' "$n" "$last" "$t0"
+}
+# ffmpeg a noté son numéro avant que le moteur ne réponde quoi que ce soit : les tests peuvent le vérifier.
+while [ ! -s "$here/ffmpeg.pid" ]; do sleep 0.01; done
+if [ -n "$ready" ]; then
+    partial 0 prêt 0
+    partial 0 prêt 0
+fi
+[ -n "$code" ] && exit "$code"
+if [ -n "$long_line" ]; then
+    printf '{"type":"partial","text":"'
+    head -c 70000 /dev/zero | tr '\000' x
+    printf '"}\n'
+fi
+if [ -n "$wait" ]; then
+    i=0
+    while [ ! -e "$here/go" ]; do
+        i=$((i + 1))
+        [ $i -gt 6000 ] && exit 3
+        sleep 0.01
+    done
+fi
+t=0
+n=0
+open=
+received=0
+while :; do
+    dd bs=32000 count=1 iflag=fullblock of="$here/step" 2>/dev/null
+    size=$(wc -c < "$here/step")
+    cat "$here/step" >> "$here/audio.raw"
+    received=$((received + size))
+    [ -n "$exit_after" ] && [ $received -ge "$exit_after" ] && exit 1
+    [ $size -lt 32000 ] && break
+    start=$t
+    t=$((t + 1))
+    if [ $(tr -d '\000' < "$here/step" | wc -c) -gt 3200 ]; then
+        if [ -z "$open" ]; then
+            open=1
+            n=$((n + 1))
+            t0=$start
+            eval "words=\$partials$n"
+        fi
+        if [ -n "$words" ]; then
+            word=${words%% *}
+            partial "$n" "$word" "$t0"
+            [ "$words" != "$word" ] && words=${words#* }
+        fi
+    elif [ -n "$open" ]; then
+        final
+        open=
+    else
+        printf '{"type":"silence","t":%s}\n' "$t"
+    fi
+done
+[ -n "$open" ] && final
+exit 0
+"#
+
+/// Un ffmpeg qui note son numéro de processus avant de laisser la place au vrai.
+const FFMPEG: str = r#"#!/bin/sh
+echo $$ > "$(dirname "$0")/ffmpeg.pid"
+exec ffmpeg "$@"
+"#
+
+const RATE: u64 = 24000
+
+fn script(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 493)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+}
+
+/// Pose dans `dir` le faux moteur, son scénario, ses deux modèles et le ffmpeg qui se note.
+fn prepare(dir: str, scenario: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    script("$dir/crispasr", FAKE)?
+    script("$dir/ffmpeg", FFMPEG)?
+    std.sys.write_text("$dir/scenario.sh", scenario)?
+    std.sys.write_text("$dir/asr.gguf", "")?
+    std.sys.write_text("$dir/vad.bin", "")?
+}
+
+/// Le scénario où chaque prise de parole a les textes partiels, un mot chacun, et le texte final donnés.
+fn utterances(list: Vec<(str, str)>) -> str {
+    let scenario = ""
+    for i in 0..list.len() {
+        let (partials, last) = (list[i].0.clone(), list[i].1.clone())
+        scenario.push("partials${i + 1}='$partials'\nfinal${i + 1}='$last'\n")
+    }
+    scenario
+}
+
+/// `seconds` dixièmes de seconde d'un signal constant, que le faux moteur prend pour de la parole.
+fn speech(tenths: u64) -> LiveIn {
+    let pcm: Vec<u8> = []
+    for _ in 0..RATE / 10 * tenths {
+        pcm.push(64u8)
+        pcm.push(31u8)
+    }
+    .Audio(pcm)
+}
+
+fn live_silence(tenths: u64) -> LiveIn {
+    .Audio(Vec.filled(RATE / 5 * tenths, 0u8))
+}
+
+fn tag(event: LiveOut) -> str {
+    match event {
+        .Opened => "opened",
+        .Partial(text) => "partial:$text",
+        .Final(text) => "final:$text",
+        .Committed => "committed",
+        .Cleared => "cleared",
+        .Overloaded => "overloaded",
+        .Failed(error) => "failed:${error.class_name()}",
+    }
+}
+
+/// L'événement suivant, ou `closed` quand la session a fermé sa sortie.
+fn next(output: std.sync.Channel<LiveOut>) -> str {
+    match move try output.recv() {
+        .Ok(event) => tag(event),
+        .Err(_) => "closed",
+    }
+}
+
+/// Les événements jusqu'à `last` compris, ou jusqu'à la fermeture de la sortie.
+fn until(output: std.sync.Channel<LiveOut>, last: str) -> Vec<str> {
+    let seen: Vec<str> = []
+    loop {
+        let event = next(output)
+        let done = event == last || event == "closed"
+        seen.push(event)
+        if done { return seen }
+    }
+}
+
+fn send(input: std.sync.Channel<LiveIn>, move message: LiveIn) {
+    let _ = input.send(move message)
+}
+
+/// Vrai si le processus noté dans `path` n'existe plus, même à l'état de zombie.
+fn gone(path: str) -> bool needs { std.sys.Fs } {
+    let pid: str = std.sys.Fs.read_text(path) ?? ""
+    let trimmed = py_strip(pid)
+    !trimmed.is_empty() && !(std.sys.Fs.exists("/proc/$trimmed") ?? true)
+}
+
+fn fake_engine(dir: str, max: u64) -> (str, str, str, u64, i64, Vec<str>, str) {
+    ("$dir/crispasr", "$dir/asr.gguf", "$dir/vad.bin", max, 3, [], "$dir/ffmpeg")
+}
+
+/// Mène une session qui reçoit `messages` et rend ses événements jusqu'au `commits`-ième `committed` compris.
+fn dictate(move messages: Vec<LiveIn>, commits: u64) -> Vec<str> needs { LiveTranscriber, std.tasks.Tasks } {
+    let input = std.sync.Channel.new<LiveIn>(0)
+    let output = std.sync.Channel.new<LiveOut>(0)
+    let seen: Vec<str> = []
+    scope {
+        let session = fork { LiveTranscriber.session(RATE, "fr-FR", input, output) }
+        for m in messages { send(input, m.clone()) }
+        for _ in 0..commits {
+            for e in until(output, "committed") { seen.push(e.clone()) }
+        }
+        std.sync.Channel.close(input)
+        let _ = std.tasks.Task.join(move session)
+    }
+    std.sync.Channel.release(move input)
+    std.sync.Channel.release(move output)
+    seen
+}
+
+fn texts(events: Vec<LiveOut>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in events { out.push(tag(e)) }
+    out
+}
+
+fn partial_line(utterance: u64, text: str, t0: str) -> str {
+    "{\"type\": \"partial\", \"utterance_id\": $utterance, \"text\": \"$text\", \"t0\": $t0}"
+}
+
+fn final_line(text: str, t0: str) -> str {
+    "{\"type\": \"final\", \"utterance_id\": 1, \"text\": \"$text\", \"t0\": $t0}"
+}
+
+fn silence_line(t: str) -> str {
+    "{\"type\": \"silence\", \"t\": $t}"
+}
+
+/// Les événements que donnent les textes partiels successifs d'une même prise de parole.
+fn partials(list: Vec<str>) -> Vec<str> {
+    let turns = Turns.new(RATE)
+    let out: Vec<LiveOut> = []
+    for text in list { turns.line(partial_line(1, text, "0.0"), mut out) }
+    texts(out)
+}
+
+/// Range `seconds` secondes d'audio, puis le message s'il y en a un.
+fn feed(mut turns: Turns, mut pending: std.bytes.Bytes, mut out: Vec<LiveOut>, seconds: u64) {
+    turns.take(.Audio(Vec.filled(seconds * 2 * RATE, 0u8)), mut pending, mut out)
+}
+
+test "un mot sort après deux textes partiels qui s'accordent" {
+    assert partials(["bonjour", "bonjour à", "bonjour à tous", "bonjour à tous"])
+        == ["partial:bonjour", "partial: à", "partial: tous"]
+}
+
+test "la ponctuation et la casse sont ignorées et la dernière forme l'emporte" {
+    assert partials(["Bonjour.", "Bonjour, je", "bonjour je teste"]) == ["partial:Bonjour,", "partial: je"]
+    assert partials(["STRASSE été l’an ?", "straße Été l'an\u{a0}deux"]) == ["partial:straße Été l'an"]
+}
+
+test "un texte partiel révisé ne retire rien" {
+    assert partials(["bonjour", "bonjour à", "bonjour à tous", "bonsoir à tous"])
+        == ["partial:bonjour", "partial: à"]
+}
+
+test "les deltas suivent une fenêtre glissante, même quand son premier mot est coupé" {
+    assert partials([
+        "un deux trois", "un deux trois quatre", "deux trois quatre cinq", "trois quatre cinq six",
+        "trois quatre cinq six",
+    ]) == ["partial:un deux trois", "partial: quatre", "partial: cinq", "partial: six"]
+    assert partials([
+        "un deux trois quatre cinq", "un deux trois quatre cinq", "eux trois quatre cinq six",
+        "eux trois quatre cinq six",
+    ]) == ["partial:un deux trois quatre cinq", "partial: six"]
+}
+
+test "un même silence qui clôt deux validations répartit les textes selon leur début" {
+    let turns = Turns.new(RATE)
+    let pending = std.bytes.Bytes.new()
+    let out: Vec<LiveOut> = []
+    feed(mut turns, mut pending, mut out, 1)
+    turns.take(.Commit, mut pending, mut out)
+    turns.take(.Commit, mut pending, mut out)
+    turns.line(final_line("Un.", "0.0"), mut out)
+    turns.line(final_line("Deux.", "2.0"), mut out)
+    turns.line(silence_line("2.5"), mut out)
+    assert out.is_empty()
+    // La première validation est au temps 1 s, la seconde au temps 4 s.
+    turns.line(silence_line("5.8"), mut out)
+    assert texts(out) == ["final:Un.", "committed", "final:Deux.", "committed"]
+}
+
+test "une validation se clôt au silence daté d'au moins 1,8 s après elle" {
+    let turns = Turns.new(RATE)
+    let pending = std.bytes.Bytes.new()
+    let out: Vec<LiveOut> = []
+    feed(mut turns, mut pending, mut out, 1)
+    turns.take(.Commit, mut pending, mut out)
+    assert pending.len() == 4 * 2 * RATE
+    turns.line(silence_line("2.7"), mut out)
+    assert out.is_empty()
+    turns.line(silence_line("2.8"), mut out)
+    assert texts(out) == ["committed"]
+}
+
+test "un vidage garde le texte d'une validation ouverte et jette ce qui suit" {
+    let turns = Turns.new(RATE)
+    let pending = std.bytes.Bytes.new()
+    let out: Vec<LiveOut> = []
+    feed(mut turns, mut pending, mut out, 1)
+    turns.take(.Commit, mut pending, mut out)
+    feed(mut turns, mut pending, mut out, 1)
+    turns.take(.Clear, mut pending, mut out)
+    turns.line(final_line("Gardé.", "0.0"), mut out)
+    turns.line(silence_line("3.0"), mut out)
+    turns.line(final_line("Vidé.", "4.0"), mut out)
+    assert texts(out) == ["cleared", "final:Gardé.", "committed"]
+}
+
+test "un vidage ne fait pas répéter les mots d'une validation ouverte" {
+    let turns = Turns.new(RATE)
+    let pending = std.bytes.Bytes.new()
+    let out: Vec<LiveOut> = []
+    feed(mut turns, mut pending, mut out, 3)
+    turns.line(partial_line(1, "un", "0.0"), mut out)
+    turns.line(partial_line(1, "un deux", "0.0"), mut out)
+    turns.take(.Commit, mut pending, mut out)
+    feed(mut turns, mut pending, mut out, 1)
+    turns.take(.Clear, mut pending, mut out)
+    turns.line(partial_line(1, "un deux trois", "0.0"), mut out)
+    turns.line(partial_line(1, "un deux trois", "0.0"), mut out)
+    assert texts(out) == ["partial:un", "cleared", "partial: deux", "partial: trois"]
+}
+
+test "une ligne de plus de 64 Kio est refusée et une ligne illisible est ignorée" {
+    let turns = Turns.new(RATE)
+    let out: Vec<LiveOut> = []
+    let lines = std.bytes.Bytes.new()
+    lines.push_str("pas du json\n[1]\n${partial_line(1, "a", "0")}\n${partial_line(1, "a", "0")}")
+    assert turns.read_lines(mut lines, false, mut out)
+    assert out.is_empty()
+    assert turns.read_lines(mut lines, true, mut out)
+    assert texts(out) == ["partial:a"]
+    lines.push_str("x".repeat(65537))
+    assert !turns.read_lines(mut lines, false, mut out)
+}
+
+test "la ligne de commande suit les réglages et la langue" {
+    let cmd = stream_command("crispasr", "/m/asr", "/m/vad", "fr-FR", 3, ["--stream-length", "8000"])
+    assert cmd.args == [
+        "--stream", "--stream-json", "--vad", "-vm", "/m/vad", "-m", "/m/asr", "-l", "fr", "-t", "3",
+        "--stream-step", "1000", "--stream-final-on-silence-ms", "800", "--stream-length", "8000",
+    ]
+    assert stream_command("c", "a", "v", "auto", 1, []).args[8] == "auto"
+    assert stream_command("c", "a", "v", "", 1, []).args[8] == "auto"
+}
+
+test "une dictée passe par ffmpeg à 16 kHz et la validation écrit son silence" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-live")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path().clone()
+        prepare(root, utterances([("bonjour bonjour", "Bonjour.")]))?
+        let (command, model, vad, max, threads, extra, ffmpeg) = fake_engine(root, 2)
+        provide { CrispasrStream(command, model, vad, max, threads, extra, ffmpeg) } {
+            assert !LiveTranscriber.server_vad()
+            assert LiveTranscriber.many_commits()
+            // La seconde validation ne se clôt qu'une fois tout le silence de la première reçu par le moteur.
+            assert dictate([speech(20), .Commit, .Commit], 2) == [
+                "opened", "partial:bonjour", "final:Bonjour.", "committed", "committed",
+            ]
+        }
+        let audio = std.sys.Fs.read("$root/audio.raw")?
+        let loud: u64 = 0
+        let last: u64 = 0
+        for i in 0..audio.len() / 2 {
+            if audio[2 * i] != 0 || audio[2 * i + 1] != 0 {
+                let v = audio[2 * i].to_u64() + 256 * audio[2 * i + 1].to_u64()
+                if v > 100 && v < 65436 {
+                    loud += 1
+                    last = i
+                }
+            }
+        }
+        assert loud > 31680 && loud < 32320
+        assert audio.len() / 2 - last >= 44800
+        assert gone("$root/engine.pid")
+        assert gone("$root/ffmpeg.pid")
+    }
+}
+
+test "les textes finals attendent la validation et les mots suivants n'ont pas d'espace après elle" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-live")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path().clone()
+        prepare(root, utterances([("un un", "Un."), ("deux deux", "Deux.")]))?
+        let (command, model, vad, max, threads, extra, ffmpeg) = fake_engine(root, 2)
+        provide { CrispasrStream(command, model, vad, max, threads, extra, ffmpeg) } {
+            assert dictate([speech(20), .Commit, speech(20), .Commit], 2) == [
+                "opened", "partial:un", "final:Un.", "committed", "partial:deux", "final:Deux.", "committed",
+            ]
+        }
+    }
+}
+
+test "au-delà du nombre de sessions le moteur est saturé, et la place est rendue" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-live")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path().clone()
+        prepare(root, "")?
+        let (command, model, vad, max, threads, extra, ffmpeg) = fake_engine(root, 1)
+        provide { CrispasrStream(command, model, vad, max, threads, extra, ffmpeg) } {
+            let input = std.sync.Channel.new<LiveIn>(0)
+            let output = std.sync.Channel.new<LiveOut>(0)
+            scope {
+                let first = fork { LiveTranscriber.session(RATE, "auto", input, output) }
+                assert next(output) == "opened"
+                assert dictate([], 1) == ["failed:EngineOverloaded", "closed"]
+                std.sync.Channel.close(input)
+                let _ = std.tasks.Task.join(move first)
+            }
+            assert next(output) == "closed"
+            assert dictate([.Commit], 1) == ["opened", "committed"]
+            std.sync.Channel.release(move input)
+            std.sync.Channel.release(move output)
+        }
+    }
+}
+
+test "un modèle, ffmpeg ou un binaire absent rend le moteur indisponible sans lancer CrispASR" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-live")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path().clone()
+        prepare(root, "")?
+        let absent = "$root/absent"
+        let broken: Vec<(str, str, str, str)> = [
+            ("$root/crispasr", absent.clone(), "$root/vad.bin", "$root/ffmpeg"),
+            ("$root/crispasr", "$root/asr.gguf", absent.clone(), "$root/ffmpeg"),
+            ("$root/crispasr", "$root/asr.gguf", "$root/vad.bin", absent.clone()),
+            (absent, "$root/asr.gguf", "$root/vad.bin", "$root/ffmpeg"),
+        ]
+        for (command, model, vad, ffmpeg) in broken {
+            provide { CrispasrStream(command.clone(), model.clone(), vad.clone(), 1, 3, [], ffmpeg.clone()) } {
+                // Une place prise à tort donnerait `EngineOverloaded` au second essai.
+                for _ in 0..2 { assert dictate([], 1) == ["failed:EngineUnavailable", "closed"] }
+            }
+        }
+        assert !std.sys.Fs.exists("$root/argv")?
+    }
+}
+
+test "un moteur qui s'arrête rend la session indisponible et rend sa place" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for scenario in ["code=0", "code=1", "exit_after=40000"] {
+            let dir = std.r#test.TempDir.with_prefix("dictee-live")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root: str = dir.path().clone()
+            prepare(root, scenario)?
+            let (command, model, vad, max, threads, extra, ffmpeg) = fake_engine(root, 1)
+            provide { CrispasrStream(command, model, vad, max, threads, extra, ffmpeg) } {
+                for _ in 0..2 {
+                    assert dictate([speech(10), .Commit], 1) == ["opened", "failed:EngineUnavailable", "closed"]
+                }
+            }
+            assert gone("$root/engine.pid")
+            assert gone("$root/ffmpeg.pid")
+        }
+    }
+}
+
+test "une ligne trop longue arrête la lecture et ne laisse au journal que le nom de la classe" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-live")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path().clone()
+        prepare(root, "long_line=1")?
+        let (command, model, vad, max, threads, extra, ffmpeg) = fake_engine(root, 1)
+        provide { CrispasrStream(command, model, vad, max, threads, extra, ffmpeg) } {
+            assert dictate([], 1) == ["opened", "failed:EngineUnavailable", "closed"]
+        }
+        let journal = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert journal.ends_with(" WARNING dictee live transcription read stopped error=ValueError\n")
+        assert !journal.contains("xxxx")
+        }
+    }
+}
+
+test "l'arrêt de ffmpeg rend la session indisponible" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-live")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path().clone()
+        prepare(root, "ready=1")?
+        let (command, model, vad, max, threads, extra, ffmpeg) = fake_engine(root, 1)
+        provide { CrispasrStream(command, model, vad, max, threads, extra, ffmpeg) } {
+            let input = std.sync.Channel.new<LiveIn>(0)
+            let output = std.sync.Channel.new<LiveOut>(0)
+            scope {
+                let session = fork { LiveTranscriber.session(RATE, "fr", input, output) }
+                assert next(output) == "opened"
+                assert next(output) == "partial:prêt"
+                let noted: str = std.sys.Fs.read_text("$root/ffmpeg.pid") ?? ""
+                let _ = try std.sys.Process.kill(std.num.parse_u64(py_strip(noted)) ?? std.u64.MAX, 9)
+                send(input, speech(1))
+                std.test.assert_eq("events", std.text.join(until(output, "closed"), " "), "failed:EngineUnavailable closed")
+                let _ = std.tasks.Task.join(move session)
+            }
+            std.sync.Channel.release(move input)
+            std.sync.Channel.release(move output)
+        }
+        assert gone("$root/engine.pid")
+    }
+}
+
+test "l'envoi d'audio n'attend pas un moteur bloqué, au-delà de 120 s il est refusé puis de nouveau accepté" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-live")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path().clone()
+        prepare(root, "wait=1")?
+        let (command, model, vad, max, threads, extra, ffmpeg) = fake_engine(root, 1)
+        provide { CrispasrStream(command, model, vad, max, threads, extra, ffmpeg) } {
+            let input = std.sync.Channel.new<LiveIn>(0)
+            let output = std.sync.Channel.new<LiveOut>(0)
+            scope {
+                let session = fork { LiveTranscriber.session(RATE, "fr", input, output) }
+                assert next(output) == "opened"
+                for _ in 0..130 { send(input, live_silence(10)) }
+                send(input, .Commit)
+                send(input, .Clear)
+                let refused: u64 = 0
+                loop {
+                    let event = next(output)
+                    if event != "overloaded" {
+                        // Le vidage se confirme : son silence, comme celui de la validation, n'est jamais refusé.
+                        assert event == "cleared"
+                        break
+                    }
+                    refused += 1
+                }
+                assert refused > 0 && refused <= 10
+                let _ = try std.sys.write_text("$root/go", "")
+                // La validation qui suit la reprise se clôt quand toute la file est passée : l'audio est de nouveau pris.
+                send(input, .Commit)
+                for _ in 0..2 { assert until(output, "committed") == ["committed"] }
+                send(input, speech(10))
+                send(input, .Commit)
+                assert !until(output, "committed").contains("overloaded")
+                std.sync.Channel.close(input)
+                let _ = std.tasks.Task.join(move session)
+            }
+            std.sync.Channel.release(move input)
+            std.sync.Channel.release(move output)
+        }
+        assert gone("$root/engine.pid")
+        assert gone("$root/ffmpeg.pid")
+    }
+}
+
+test "fermer l'entrée ou annuler la tâche tue et attend les deux processus, même bloqués" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for cancel in [false, true] {
+            let dir = std.r#test.TempDir.with_prefix("dictee-live")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root: str = dir.path().clone()
+            prepare(root, "wait=1\nready=1")?
+            let (command, model, vad, max, threads, extra, ffmpeg) = fake_engine(root, 1)
+            provide { CrispasrStream(command, model, vad, max, threads, extra, ffmpeg) } {
+                let input = std.sync.Channel.new<LiveIn>(0)
+                let output = std.sync.Channel.new<LiveOut>(0)
+                scope {
+                    let session = fork { LiveTranscriber.session(RATE, "fr", input, output) }
+                    assert next(output) == "opened"
+                    for _ in 0..30 { send(input, live_silence(10)) }
+                    assert next(output) == "partial:prêt"
+                    if cancel {
+                        std.tasks.Task.cancel(move session)
+                    } else {
+                        std.sync.Channel.close(input)
+                        let _ = std.tasks.Task.join(move session)
+                    }
+                }
+                assert next(output) == "closed"
+                std.sync.Channel.release(move input)
+                std.sync.Channel.release(move output)
+            }
+            assert gone("$root/engine.pid")
+            assert gone("$root/ffmpeg.pid")
+        }
+    }
+}

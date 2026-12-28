@@ -41,6 +41,8 @@ pub enum LiveOut {
     Committed,
     /// L'audio de la prise de parole en cours est vidé.
     Cleared,
+    /// Un morceau d'audio est refusé, car le moteur a trop d'audio en attente. La session reste ouverte.
+    Overloaded,
     /// La session s'arrête sur un échec : c'est son dernier événement.
     Failed(EngineError),
 }

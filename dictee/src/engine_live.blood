@@ -1,0 +1,489 @@
+/// Dictée en direct par CrispASR : un processus `crispasr --stream` par session, précédé d'un ffmpeg.
+///
+/// ffmpeg ramène le PCM du client à du PCM16 mono 16 kHz, et la session le relaie à CrispASR. CrispASR répond un objet
+/// JSON par ligne : `partial` porte tout le texte révisé de la prise de parole en cours, `final` son texte redécodé
+/// après le silence qui la ferme, et `silence` la fin d'un pas sans parole quand aucune prise de parole n'est ouverte.
+/// Ses temps sont ceux de l'audio reçu. La sortie d'erreur des deux processus est jetée, car elle peut citer le texte
+/// transcrit.
+namespace dictee
+
+/// Pas de traitement de CrispASR, en millisecondes. Avec le pas par défaut (3000 ms), des textes finals perdaient leurs
+/// derniers mots.
+const STREAM_STEP_MS: u64 = 1000
+/// Silence qui ferme une prise de parole, en millisecondes.
+const FINAL_ON_SILENCE_MS: u64 = 800
+/// Silence écrit à la validation et au vidage, en secondes : celui qui ferme la prise de parole, deux pas entiers et
+/// une marge.
+const CLOSING_SILENCE_S: f64 = 3.0
+/// Un `silence` dont le temps atteint celui de la validation plus cette durée prouve que tout ce qui précède est fermé.
+const CLOSED_AFTER_S: f64 = 1.8
+/// Audio en attente d'écriture vers ffmpeg, en secondes, au-delà duquel l'audio du client est refusé. Les silences de
+/// validation et de vidage comptent dans cette attente, mais ne sont jamais refusés.
+const MAX_PENDING_S: u64 = 120
+/// Longueur maximale d'une ligne de CrispASR, en octets.
+const LIVE_MAX_LINE: u64 = 65536
+/// Attente d'un événement de CrispASR quand la session n'a rien d'autre à faire.
+const LIVE_IDLE_NS: u64 = 5_000_000
+
+/// Le rôle `LiveTranscriber` joué par un processus CrispASR par session, au plus `max_sessions` à la fois. La session
+/// garde les textes finals jusqu'à la validation du client (`server_vad` faux) et accepte plusieurs validations.
+/// `stream_args` vient après les réglages de fenêtre et peut donc les redéfinir.
+pub layer CrispasrStream(
+    command: str,
+    model_path: str,
+    vad_model_path: str,
+    max_sessions: u64,
+    threads: i64,
+    stream_args: Vec<str>,
+    ffmpeg: str,
+): LiveTranscriber needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let open: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn server_vad() -> bool {
+        false
+    }
+
+    fn many_commits() -> bool {
+        true
+    }
+
+    fn session(sample_rate: u64, language: str, input: std.sync.Channel<LiveIn>, output: std.sync.Channel<LiveOut>) {
+        // Les deux modèles sont vérifiés avant de prendre une place : sans son modèle de voix, CrispASR continue sans
+        // détection de voix et ne ferme jamais une prise de parole.
+        let failure: Option<EngineError> = if !is_file(model_path) || !is_file(vad_model_path) {
+            .Some(.Unavailable)
+        } else if open.fetch_add(1, .AcqRel) >= max_sessions {
+            let _ = open.fetch_sub(1, .AcqRel)
+            .Some(.Overloaded)
+        } else {
+            let args = stream_command(command, model_path, vad_model_path, language, threads, stream_args)
+            let ended = run_session(ffmpeg, args, std.num.max(sample_rate, 1u64), input, output)
+            let _ = open.fetch_sub(1, .AcqRel)
+            ended
+        }
+        if failure is .Some(e) { let _ = output.send(.Failed(e)) }
+        std.sync.Channel.close(output)
+    }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match move try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(found) => found.kind == .File,
+        .Err(_) => false,
+    }
+}
+
+/// La ligne de commande de CrispASR. Une langue absente ou `auto` n'en impose aucune, et une région est retirée.
+priv fn stream_command(
+    command: str,
+    model_path: str,
+    vad_model_path: str,
+    language: str,
+    threads: i64,
+    stream_args: Vec<str>,
+) -> std.sys.Command {
+    let code = std.text.lower(language)
+    let dash = code.find("-") ?? code.len()
+    let iso: str = if code.is_empty() || code == "auto" { "auto" } else { code[0..dash].clone() }
+    let cmd = std.sys.command(command)
+    cmd.args = [
+        "--stream", "--stream-json", "--vad", "-vm", vad_model_path.clone(), "-m", model_path.clone(), "-l", iso,
+        "-t", "$threads", "--stream-step", "$STREAM_STEP_MS", "--stream-final-on-silence-ms", "$FINAL_ON_SILENCE_MS",
+    ]
+    for a in stream_args { cmd.args.push(a.clone()) }
+    cmd
+}
+
+priv fn ffmpeg_command(program: str, rate: u64) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    // Le format de l'entrée est donné en entier : sans ces options, ffmpeg sonderait l'entrée d'abord. `-fflags
+    // nobuffer` n'y est pas, car ffmpeg perdrait alors le début de l'audio reçu par le tube.
+    cmd.args = [
+        "-nostdin", "-hide_banner", "-loglevel", "error", "-probesize", "32", "-analyzeduration", "0", "-f", "s16le",
+        "-ar", "$rate", "-ac", "1", "-i", "pipe:0", "-f", "s16le", "-ar", "16000", "-ac", "1", "-flush_packets", "1",
+        "pipe:1",
+    ]
+    cmd
+}
+
+priv fn child_options() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+}
+
+/// Lance les deux processus, mène la session, puis les tue et les attend. Rend l'échec à annoncer, ou `None` quand
+/// l'entrée est fermée ou la tâche annulée. CrispASR n'est pas lancé si ffmpeg ne se lance pas.
+priv fn run_session(
+    ffmpeg: str,
+    command: std.sys.Command,
+    rate: u64,
+    input: std.sync.Channel<LiveIn>,
+    output: std.sync.Channel<LiveOut>,
+) -> Option<EngineError> needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let .Ok(resampler) = move try std.sys.spawn_io(ffmpeg_command(ffmpeg, rate), child_options()) else {
+        return .Some(.Unavailable)
+    }
+    let converter = move resampler
+    let .Ok(engine) = move try std.sys.spawn_io(command, child_options()) else {
+        converter.abort()
+        return .Some(.Unavailable)
+    }
+    let crispasr = move engine
+    let ended: Option<EngineError> = if output.send(.Opened).is_ok() {
+        relay(mut converter, mut crispasr, rate, input, output)
+    } else {
+        .None
+    }
+    converter.abort()
+    crispasr.abort()
+    ended
+}
+
+/// La boucle d'une session : elle seule touche aux deux processus, sans jamais attendre qu'un tube accepte des octets.
+/// L'entrée de la session est donc toujours lue, même quand CrispASR prend du retard.
+priv fn relay(
+    mut ffmpeg: std.sys.IoChild,
+    mut crispasr: std.sys.IoChild,
+    rate: u64,
+    input: std.sync.Channel<LiveIn>,
+    output: std.sync.Channel<LiveOut>,
+) -> Option<EngineError> needs { std.sys.Stdio, std.sys.Clock } {
+    let turns = Turns.new(rate)
+    let pending = std.bytes.Bytes.new()
+    let resampled = std.bytes.Bytes.new()
+    let lines = std.bytes.Bytes.new()
+    let deaf = false
+    let busy = true
+    loop {
+        if std.tasks.scope_cancelled() { return .None }
+        let events: Vec<LiveOut> = []
+        let moved = false
+
+        for _ in 0..256 {
+            match move input.try_recv() {
+                .Ok(message) => {
+                    turns.take(message, mut pending, mut events)
+                    moved = true
+                },
+                .Err(.Empty) => break,
+                .Err(.Closed) => return .None,
+            }
+        }
+        if !forward(move events, output) { return .None }
+
+        // La sortie de CrispASR : sa fin signale l'arrêt du processus. Une session sans autre travail attend ici.
+        let wait: u64 = if busy || moved { 0 } else { LIVE_IDLE_NS }
+        match move try crispasr.read_stdout_within(mut lines, wait) {
+            .Ok(n) => {
+                let found: Vec<LiveOut> = []
+                let fits = turns.read_lines(mut lines, n == 0, mut found)
+                if !forward(move found, output) { return .None }
+                if !fits {
+                    warning("live transcription read stopped error=ValueError")
+                    return .Some(.Unavailable)
+                }
+                if n == 0 { return .Some(.Unavailable) }
+                moved = true
+            },
+            .Err(e) => {
+                if std.tasks.scope_cancelled() { return .None }
+                if !(e.kind is .TimedOut) {
+                    warning("live transcription read stopped error=OSError")
+                    return .Some(.Unavailable)
+                }
+            },
+        }
+
+        if !pending.is_empty() {
+            match move try ffmpeg.write_some(pending.view_of()[0..std.num.min(pending.len(), LIVE_MAX_LINE)]) {
+                .Ok(n) => {
+                    pending.consume(n)
+                    moved = moved || n > 0
+                },
+                .Err(e) => { if !(e.kind is .WouldBlock) { return .Some(.Unavailable) } },
+            }
+        }
+
+        // ffmpeg n'est lu que quand CrispASR a pris ce qui précède : le retard remonte jusqu'à `pending`.
+        if resampled.is_empty() {
+            match move try ffmpeg.read_stdout_within(mut resampled, 0) {
+                .Ok(n) => {
+                    if n == 0 { return .Some(.Unavailable) }
+                    moved = true
+                },
+                .Err(e) => { if !(e.kind is .TimedOut) { return .Some(.Unavailable) } },
+            }
+        }
+        if deaf { resampled.clear() }
+        if !resampled.is_empty() {
+            match move try crispasr.write_some(resampled.view_of()) {
+                .Ok(n) => {
+                    resampled.consume(n)
+                    moved = moved || n > 0
+                },
+                // CrispASR n'écoute plus : la fin de sa sortie dira qu'il est arrêté.
+                .Err(e) => { if !(e.kind is .WouldBlock) { deaf = true } },
+            }
+        }
+        busy = moved
+    }
+}
+
+/// Envoie les événements dans l'ordre. Rend faux quand personne ne les lit plus.
+priv fn forward(move events: Vec<LiveOut>, output: std.sync.Channel<LiveOut>) -> bool {
+    for e in events {
+        let sent = match e {
+            .Opened => output.send(.Opened),
+            .Partial(text) => output.send(.Partial(text.clone())),
+            .Final(text) => output.send(.Final(text.clone())),
+            .Committed => output.send(.Committed),
+            .Cleared => output.send(.Cleared),
+            .Overloaded => output.send(.Overloaded),
+            .Failed(error) => output.send(.Failed(error)),
+        }
+        if !sent.is_ok() { return false }
+    }
+    true
+}
+
+/// Un mot d'un texte partiel : tel qu'il s'écrit, et sous sa forme comparable.
+struct Spoken {
+    text: str
+    key: str
+}
+
+/// L'état des prises de parole d'une session : il traduit les commandes en audio pour ffmpeg et les lignes de CrispASR
+/// en événements.
+///
+/// Un mot d'un texte partiel n'est émis qu'une fois vu à la même place dans deux événements successifs de la même prise
+/// de parole, et jamais retiré ensuite. Les textes finals attendent la validation : `commit` écrit un silence et note
+/// le temps d'audio rangé, et le premier `silence` qui prouve que tout ce qui précède est fermé les émet. CrispASR ne
+/// sait pas annuler une prise de parole : `clear` écrit le même silence et ignore ensuite les prises de parole
+/// commencées entre la dernière validation et lui.
+struct Turns {
+    /// Octets par seconde de l'audio du client.
+    speed: u64
+    /// Octets rangés pour ffmpeg depuis le début, silences compris.
+    written: u64
+    /// Pour chaque validation en attente : son temps d'audio et celui du `silence` qui la clôt.
+    commits: Vec<(f64, f64)>
+    last_commit: f64
+    /// Intervalles de début des prises de parole vidées.
+    dropped: Vec<(f64, f64)>
+    /// Textes finals gardés jusqu'à la validation, avec leur début.
+    finals: Vec<(f64, str)>
+    /// La prise de parole dont `previous` et `emitted` suivent le texte, et son début.
+    utterance: str
+    utterance_start: f64
+    previous: Vec<Spoken>
+    emitted: u64
+    /// Un mot est sorti depuis la dernière validation.
+    spoken: bool
+}
+
+fn Turns.new(rate: u64) -> Turns {
+    Turns {
+        speed: 2 * rate, written: 0, commits: [], last_commit: 0.0, dropped: [], finals: [], utterance: "null",
+        utterance_start: 0.0, previous: [], emitted: 0, spoken: false,
+    }
+}
+
+fn Turns.seconds(t: Turns) -> f64 {
+    t.written.to_f64() / t.speed.to_f64()
+}
+
+fn Turns.queue(mut t: Turns, pcm: [u8], mut pending: std.bytes.Bytes) {
+    pending.push_bytes(pcm)
+    t.written += pcm.len
+}
+
+fn Turns.closing_silence(mut t: Turns, mut pending: std.bytes.Bytes) {
+    let samples = (CLOSING_SILENCE_S * (t.speed / 2).to_f64()).round_ties_even().to_u64()
+    let zeros: Vec<u8> = Vec.filled(2 * samples, 0u8)
+    t.queue(zeros, mut pending)
+}
+
+/// Traite un message de la route : l'audio part dans `pending`, les réponses immédiates dans `out`.
+fn Turns.take(mut t: Turns, message: LiveIn, mut pending: std.bytes.Bytes, mut out: Vec<LiveOut>) {
+    match message {
+        .Audio(pcm) => {
+            if pending.len() + pcm.len() > MAX_PENDING_S * t.speed {
+                out.push(.Overloaded)
+            } else {
+                t.queue(pcm, mut pending)
+            }
+        },
+        .Commit => {
+            let point = t.seconds()
+            t.commits.push((point, point + CLOSED_AFTER_S))
+            t.last_commit = point
+            t.closing_silence(mut pending)
+        },
+        .Clear => {
+            t.dropped.push((t.last_commit, t.seconds()))
+            let kept: Vec<(f64, str)> = []
+            for (start, text) in t.finals {
+                if start < t.last_commit { kept.push((start, text.clone())) }
+            }
+            t.finals = kept
+            // Le suivi des mots d'une prise de parole validée mais pas encore close reste : ses textes partiels encore
+            // en route ne doivent pas réémettre des mots déjà envoyés.
+            if t.utterance_start >= t.last_commit { t.forget() }
+            if t.commits.is_empty() { t.spoken = false }
+            out.push(.Cleared)
+            t.closing_silence(mut pending)
+        },
+    }
+}
+
+fn Turns.forget(mut t: Turns) {
+    t.utterance = "null"
+    t.previous = []
+    t.emitted = 0
+}
+
+/// Traite les lignes complètes de `lines`, et le reste aussi quand `ended`. Rend faux sur une ligne trop longue.
+fn Turns.read_lines(mut t: Turns, mut lines: std.bytes.Bytes, ended: bool, mut out: Vec<LiveOut>) -> bool {
+    loop {
+        let view = lines.view_of()
+        let end: u64 = 0
+        while end < view.len && view[end] != '\n' { end += 1 }
+        if end > LIVE_MAX_LINE { return false }
+        let complete = end < view.len
+        if !complete && (!ended || end == 0) { return true }
+        match move try std.text.from_utf8_slice(view[0..end]) {
+            .Ok(line) => t.line(line, mut out),
+            .Err(_) => {},
+        }
+        lines.consume(if complete { end + 1 } else { end })
+    }
+}
+
+/// Traite une ligne de CrispASR. Une ligne qui n'est pas un objet JSON attendu est ignorée.
+fn Turns.line(mut t: Turns, line: str, mut out: Vec<LiveOut>) {
+    let .Ok(event) = try std.json.decode<std.json.Value>(line) else { return }
+    let kind = text_field(event, "type") ?? ""
+    if kind == "silence" {
+        if number_field(event, "t") is .Some(at) { t.close_commits(at, mut out) }
+        return
+    }
+    let .Some(start) = number_field(event, "t0") else { return }
+    let .Some(text) = text_field(event, "text") else { return }
+    for (low, high) in t.dropped {
+        if low <= start && start < high { return }
+    }
+    if kind == "partial" {
+        let utterance = match event.get_view("utterance_id") {
+            .Some(id) => "$id",
+            .None => "null",
+        }
+        t.partial(utterance, text, start, mut out)
+    } else if kind == "final" {
+        t.finals.push((start, py_strip(text)))
+        t.forget()
+    }
+}
+
+priv fn text_field(event: std.json.Value, key: str) -> Option<str> {
+    match event.get_view(key) {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn number_field(event: std.json.Value, key: str) -> Option<f64> {
+    match event.get_view(key) {
+        .Some(.Number { value }) => match try std.num.parse_f64(value.text) {
+            .Ok(number) => .Some(number),
+            .Err(_) => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Clôt les validations que le silence daté `at` prouve fermées. Une validation n'emporte que les textes commencés
+/// avant son point : un même `silence` peut en clore plusieurs.
+fn Turns.close_commits(mut t: Turns, at: f64, mut out: Vec<LiveOut>) {
+    while !t.commits.is_empty() && at >= t.commits[0].1 {
+        let point = t.commits[0].0
+        let waiting: Vec<(f64, f64)> = []
+        for i in 1..t.commits.len() { waiting.push(t.commits[i]) }
+        t.commits = waiting
+        let kept: Vec<(f64, str)> = []
+        for (start, text) in t.finals {
+            if start < point { out.push(.Final(text.clone())) } else { kept.push((start, text.clone())) }
+        }
+        t.finals = kept
+        t.forget()
+        t.spoken = false
+        out.push(.Committed)
+    }
+}
+
+/// Émet les mots nouveaux de `text` que l'événement précédent de la même prise de parole confirme.
+fn Turns.partial(mut t: Turns, utterance: str, text: str, start: f64, mut out: Vec<LiveOut>) {
+    let words = comparable_words(text)
+    if utterance != t.utterance {
+        t.forget()
+        t.utterance = utterance.clone()
+        t.utterance_start = start
+    }
+    let (begin, cut, stable) = align(t.previous, words)
+    let known: Vec<Spoken> = []
+    for i in 0..begin { known.push(t.previous[i].clone()) }
+    for i in cut..words.len() { known.push(words[i].clone()) }
+    t.previous = known
+    if stable <= t.emitted { return }
+    let delta = ""
+    for i in t.emitted..stable {
+        if i > t.emitted || t.emitted > 0 || t.spoken { delta.push(" ") }
+        delta.push(t.previous[i].text)
+    }
+    t.emitted = stable
+    t.spoken = true
+    out.push(.Partial(delta))
+}
+
+/// Les mots d'un texte, chacun avec sa forme sans ponctuation et sans casse. Un signe seul n'est pas un mot.
+priv fn comparable_words(text: str) -> Vec<Spoken> {
+    let words: Vec<Spoken> = []
+    for word in py_split(text) {
+        let key = ""
+        for c: u32 in word.chars() {
+            if c == 'ß' || c == 'ẞ' {
+                key.push("ss")
+            } else if c == '_' || std.text.is_alphanumeric(std.text.Char(c)) {
+                key.push_scalar(std.text.fold_char(std.text.Char(c)))
+            }
+        }
+        if !key.is_empty() { words.push(Spoken { text: word.clone(), key }) }
+    }
+    words
+}
+
+/// Le nombre de mots identiques en tête de `known[from..]` et de `words[cut..]`.
+priv fn common_run(known: Vec<Spoken>, from: u64, words: Vec<Spoken>, cut: u64) -> u64 {
+    let n: u64 = 0
+    while from + n < known.len() && cut + n < words.len() && known[from + n].key == words[cut + n].key { n += 1 }
+    n
+}
+
+/// Où le texte partiel `words` reprend les mots connus de la prise de parole. CrispASR ne décode que les dernières
+/// secondes : au-delà, le début sort du texte, et la coupe peut abîmer les premiers mots qui restent. Rend `(début,
+/// coupés, stables)` : `words[coupés..]` commence au mot `début` de `known`, et les `stables` premiers mots de la prise
+/// de parole sont confirmés. Un glissement exige 3 mots communs et l'emporte seulement s'il en confirme plus.
+priv fn align(known: Vec<Spoken>, words: Vec<Spoken>) -> (u64, u64, u64) {
+    let begin: u64 = 0
+    let cut: u64 = 0
+    let stable = common_run(known, 0, words, 0)
+    for from in 1..known.len() {
+        for skipped in 0..=std.num.min(2u64, words.len()) {
+            let run = common_run(known, from, words, skipped)
+            if run >= 3 && run > stable - begin {
+                begin = from
+                cut = skipped
+                stable = from + run
+            }
+        }
+    }
+    (begin, cut, stable)
+}
