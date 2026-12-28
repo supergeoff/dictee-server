@@ -32,5 +32,5 @@ pub fn seed_db(path: str, extra: str) needs { std.sys.Fs } fails { bsqlite.Error
 pub fn run_sql(path: str, script: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_writer(path, "")?
     defer db.close()
-    let _ = db.exec(script)?
+    let _ = db.exec("pragma foreign_keys = on;$script")?
 }

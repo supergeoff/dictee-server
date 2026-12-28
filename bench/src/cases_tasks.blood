@@ -119,9 +119,10 @@ priv fn note_hangups(mut b: Bench) {
     }
 }
 
-priv fn select_lines(path: str, query: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn select_lines(path: str, query: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_writer(path, "")?
     defer db.close()
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
     let rows = db.query_params(query, [])?
     let out: Vec<str> = []
     for i in 0..rows.len() {
