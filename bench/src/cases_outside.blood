@@ -658,7 +658,9 @@ priv fn note_ran(mut b: Bench, ran: Ran) {
     for line in ran.err.lines() { lines.push(line.clone()) }
     if ran.err.contains("Traceback") && lines.len() > 0 {
         let last = lines[lines.len() - 1].clone()
-        b.note("erreur ${last.replace("RuntimeError: ", "")}")
+        // ECA-08 : la commande conseillée a changé de nom.
+        let shown = last.replace("RuntimeError: ", "").replace("`make integration`", "`blood run tools.main -- integration`")
+        b.note("erreur $shown")
         return
     }
     for line in lines {

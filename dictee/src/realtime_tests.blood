@@ -376,6 +376,8 @@ test "une session inactive ou trop longue se ferme en 1000" {
             peer.append(28801)
             assert peer.hear().contains("\"param\":\"audio\"")
             peer.append(28800)
+            // Le moteur a reçu ce morceau avant que le suivant ne ferme la session.
+            assert peer.until("delta").contains("Bonjour")
             peer.append(28800)
             let events = peer.until("close")
             assert events.contains("The session reached its limit of 1 seconds of audio.")
