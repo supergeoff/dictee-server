@@ -13,7 +13,7 @@ RUN set -eu; \
       *) echo "architecture non prise en charge" >&2; exit 1 ;; \
     esac; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates clang curl git libc6-dev lld; \
+    apt-get install -y --no-install-recommends ca-certificates clang curl git libc6-dev lld musl-dev; \
     rm -rf /var/lib/apt/lists/*; \
     curl -fsSL -o /tmp/blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-${ARCH}.tar.gz"; \
     echo "${EXPECTED}  /tmp/blood.tar.gz" | sha256sum -c -; \
@@ -39,12 +39,13 @@ COPY package.lock ./
 COPY package.blood gate/
 RUN blood pkg fetch
 COPY src gate/src
-RUN blood test gate && blood build gate.main --release -o /usr/local/bin/gate
+RUN blood test gate \
+    && blood build gate.main --release --target "$(uname -m)-linux-musl" -o /usr/local/bin/gate
 
 
-FROM debian:trixie-20261020-slim AS runtime
+FROM alpine:3.23.2 AS runtime
 
-RUN useradd --no-create-home --uid 10001 gate
+RUN adduser -D -H -u 10001 gate
 COPY --from=build /usr/local/bin/gate /usr/local/bin/gate
 
 USER gate
