@@ -4,7 +4,7 @@ namespace dictee
 /// Tout ce qu'une route peut appeler. Chaque service se partage entre les tâches.
 pub bundle World = {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio,
-    http.HostLookup, std.tasks.Tasks, Accounts, Tasks, FileTranscriber, LiveTranscriber,
+    http.HostLookup, std.tasks.Tasks, Accounts, Tasks, FileTranscriber, LiveTranscriber, Synthesizer, WebCache,
 }
 
 /// Ce que les requêtes se partagent le temps du service.
@@ -32,6 +32,7 @@ pub fn App.close(move app: App) {
 enum Route {
     Health,
     Models,
+    Web(Page),
 }
 
 /// La route d'un chemin et la méthode qu'elle accepte ; `GET` accepte aussi `HEAD`.
@@ -39,7 +40,10 @@ fn route_of(path: str) -> Option<(Route, str)> {
     match path {
         "/health" => .Some((.Health, "GET")),
         "/v1/models" => .Some((.Models, "GET")),
-        _ => .None,
+        _ => match page_of(path) {
+            .Some((page, method)) => .Some((.Web(page), method)),
+            .None => .None,
+        },
     }
 }
 
@@ -75,7 +79,7 @@ pub fn answer(mut c: Conn, r: Request, app: App) needs { World } fails { Gone } 
 fn dispatch(mut c: Conn, r: Request, app: App) -> Option<Reply> needs { World } fails { ApiError, StoreError, Gone } {
     let .Some(found) = route_of(r.path) else {
         if r.path.len() > 1 {
-            let other: str = if r.path.ends_with("/") { r.path[0..r.path.len() - 1].clone() } else { "${r.path}/" }
+            let other: str = if r.path.ends_with("/") { trim_slashes(r.path) } else { "${r.path}/" }
             if route_of(other) is .Some(_) { return .Some(slash_redirect(r, other)) }
         }
         fail http_error(404, "Not Found")
@@ -88,6 +92,7 @@ fn dispatch(mut c: Conn, r: Request, app: App) -> Option<Reply> needs { World } 
     match route {
         .Health => .Some(json_reply(200, .Obj([("status", .Str("ok"))]))),
         .Models => .Some(list_models(r, app)?),
+        .Web(page) => .Some(web_reply(mut c, r, page, app.settings)?),
     }
 }
 

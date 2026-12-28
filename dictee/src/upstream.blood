@@ -29,10 +29,11 @@ pub struct Answer {
 }
 
 /// Le service ne répond pas : adresse inconnue, connexion refusée ou coupée, délai dépassé, réponse illisible.
-/// `timed_out` dit qu'un délai de l'appel a été dépassé.
+/// `timed_out` dit qu'un délai de l'appel a été dépassé, `connecting` que la connexion n'a jamais été ouverte.
 @derive(Copy)
 pub struct Unreachable {
     pub timed_out: bool = false
+    pub connecting: bool = false
 }
 
 /// Le schéma, l'hôte, le port et le chemin d'une adresse `http://` ou `https://`.
@@ -76,7 +77,7 @@ fn after(seconds: Option<f64>) -> u64 needs { std.sys.Clock } {
 /// Ouvre une connexion vers le premier des hôtes `at` qui répond avant `connect_s` secondes.
 pub fn dial(at: Address, connect_s: f64) -> std.os.Fd
     needs { std.sys.Net, std.sys.Clock, http.HostLookup } fails { Unreachable } {
-    let .Ok(names) = try http.HostLookup.resolve(at.host) else { fail Unreachable {} }
+    let .Ok(names) = try http.HostLookup.resolve(at.host) else { fail Unreachable { connecting: true } }
     let deadline = after(.Some(connect_s))
     for name in names {
         let target: std.sys.SocketAddr = match http.parse_ip(name) {
@@ -93,7 +94,7 @@ pub fn dial(at: Address, connect_s: f64) -> std.os.Fd
             .Err(_) => {},
         }
     }
-    fail Unreachable { timed_out: std.sys.Clock.now() >= deadline }
+    fail Unreachable { timed_out: std.sys.Clock.now() >= deadline, connecting: true }
 }
 
 fn open_socket(at: Address, connect_s: f64) -> http.Socket
@@ -112,7 +113,7 @@ fn open_socket(at: Address, connect_s: f64) -> http.Socket
     let seed: [u8; 32] = tls.array32(std.sys.Random.bytes(32) ?? [])
     let shake = tls.io.Handshake.client_manual(move config, move fd, seed, std.sys.Clock.wall())
     let secure: Option<http.Socket> = try http.Socket.handshake(move shake, deadline)
-    move secure ?? fail Unreachable { timed_out: std.sys.Clock.now() >= deadline }
+    move secure ?? fail Unreachable { timed_out: std.sys.Clock.now() >= deadline, connecting: true }
 }
 
 /// Envoie l'appel et rend la réponse entière, quel que soit son statut.

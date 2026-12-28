@@ -1,0 +1,133 @@
+/// Les attaques contre la page et ses redirections, jouées contre le serveur.
+namespace dictee
+
+const SITE_SECRET: str = "secret-de-session"
+
+/// Les effets d'un serveur de test : la machine réelle, la base d'un dossier temporaire et un moteur de voix absent.
+bundle SiteHost = {
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Dns.Live, http.DnsLookup, std.tasks.PoolTasks,
+}
+
+/// Envoie une requête à un serveur qui ne répond qu'à elle, et rend la réponse.
+fn ask_site(method: str, target: str, headers: Vec<(str, str)>, body: str) -> Answer needs { World } fails { std.sys.IoError, std.NotFound } {
+    let any: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(2130706433), port: 0 }
+    let listener = std.sys.Net.listen(any, .{ backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener) ?? 0
+    let env = Map.new<str, str>()
+    for name in SETTING_NAMES { env.insert(name.clone(), "") }
+    env.insert("PUBLIC_URL", "https://dictee.exemple.test")
+    env.insert("OIDC_ISSUER", "http://127.0.0.1:1")
+    env.insert("OIDC_CLIENT_ID", "dictee")
+    env.insert("OIDC_CLIENT_SECRET", "secret-oidc")
+    env.insert("SESSION_SECRET", SITE_SECRET.clone())
+    env.insert("ADMIN_API_KEY", "cle-admin-de-test")
+    env.insert("LITELLM_URL", "http://127.0.0.1:1")
+    for name in ["LITELLM_API_KEY", "OPENWEBUI_SERVICE_KEY", "CRISPASR_API_KEY"] { env.insert(name.clone(), "cle-de-test") }
+    let read: Option<Settings> = try read_settings(env)
+    let settings = read.get()?
+    let app = App.new(settings)
+    defer app.close()
+    let answer: Option<Answer> = scope {
+        let serving = fork { serve_page(listener, app) }
+        let got: Option<Answer> = try exchange(Call {
+            method: method.clone(), url: "http://127.0.0.1:$port$target", headers: headers.clone(),
+            body: [.Bytes(std.bytes.of_str(body))], idle_s: .Some(10.0),
+        })
+        serving.join()
+        got
+    }
+    answer.get()?
+}
+
+fn serve_page(listener: std.os.Fd, app: App) needs { World } {
+    let .Ok(fd) = try std.sys.Net.accept(listener) else { return }
+    let .Some(c) = move Conn.open(move fd) else { return }
+    if c.next_request(true) is .Some(request) {
+        c.closing = true
+        let _ = try answer(mut c, request, app)
+    }
+    c.close()
+}
+
+fn form_headers(cookie: str) -> Vec<(str, str)> {
+    [("content-type", "application/x-www-form-urlencoded"), ("cookie", "session=$cookie")]
+}
+
+/// Une session du compte, avec le jeton anti-CSRF `token`.
+fn session_of(user: i64, sub: str, token: str) -> str needs { std.sys.Clock } {
+    let json = dump(.Obj([("user_id", .Int(user)), ("sub", .Str(sub.clone())), ("csrf", .Str(token.clone()))]), .SpacedAscii)
+    sign(json, SITE_SECRET, now_unix())
+}
+
+test "aucun POST n'agit sans le jeton de sa propre session" {
+    provide { SiteHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-web")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = "${dir.path()}/dictee.db"
+        prepare_store(db)?
+        provide {
+            Store.File(db), WebCache.Memory, OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
+            Crispasr("http://127.0.0.1:1", "cle", "vad-turns"), CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+        } {
+            let anna = Accounts.upsert_user("sub-anna", "anna@exemple.test", "Anna")?
+            let bob = Accounts.upsert_user("sub-bob", "bob@exemple.test", "Bob")?
+            let _ = Accounts.create_key(anna, "banc")?
+            let mine = session_of(anna, "sub-anna", "jeton-anna")
+            let targets = ["/keys", "/keys/1/revoke", "/settings", "/settings/reset-instructions", "/logout"]
+            for target in targets {
+                for body in ["label=x&glossary=x", "label=x&csrf=jeton-bob", "label=x&csrf=", "label=x&csrf=jeton-ann"] {
+                    let refused = ask_site("POST", target, form_headers(mine), body)?
+                    assert refused.status == 403 && refused.header("set-cookie") is .None
+                }
+                // Le jeton dans l'adresse ne compte pas, et sans session le corps ne sert à rien.
+                assert ask_site("POST", "$target?csrf=jeton-anna", form_headers(mine), "label=x")?.status == 403
+                assert ask_site("POST", target, form_headers("forge"), "csrf=jeton-anna&label=x")?.status == 403
+                // Un numéro de compte repris par un autre `sub`.
+                let stolen = session_of(bob, "sub-anna", "jeton-anna")
+                assert ask_site("POST", target, form_headers(stolen), "csrf=jeton-anna&label=x")?.status == 403
+                // Un GET ne change rien.
+                assert ask_site("GET", target, form_headers(mine), "")?.status == 405
+            }
+            let keys = Accounts.list_keys(anna)?
+            assert keys.len() == 1 && keys[0].revoked_at is .None
+            assert Accounts.list_keys(bob)?.is_empty()
+            assert Accounts.settings_of(anna)?.glossary == ""
+            // Avec son propre jeton, la clé d'un autre reste intouchable.
+            let other = session_of(bob, "sub-bob", "jeton-bob")
+            assert ask_site("POST", "/keys/1/revoke", form_headers(other), "csrf=jeton-bob")?.status == 404
+            let revoked = ask_site("POST", "/keys/1/revoke", form_headers(mine), "csrf=jeton-anna")?
+            assert revoked.status == 303 && (revoked.header("location") ?? "") == "/?saved=1"
+        }
+    }
+}
+
+test "les redirections ne quittent pas le site" {
+    provide { SiteHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-web")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = "${dir.path()}/dictee.db"
+        prepare_store(db)?
+        provide {
+            Store.File(db), WebCache.Memory, OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
+            Crispasr("http://127.0.0.1:1", "cle", "vad-turns"), CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+        } {
+            let home = ask_site("GET", "/?next=//autre.exemple.test", [], "")?
+            assert home.status == 302 && (home.header("location") ?? "") == "/login"
+            for target in ["//autre.exemple.test", "//autre.exemple.test/", "/\\autre.exemple.test"] {
+                let refused = ask_site("GET", target, [], "")?
+                assert refused.status >= 400 && refused.header("location") is .None
+            }
+            // Un fichier fixe ne consulte pas la session.
+            let icon = ask_site("GET", "/icon.svg", [("cookie", "session=x")], "")?
+            assert icon.status == 200 && icon.header("vary") is .None && icon.header("set-cookie") is .None
+            let slash = ask_site("GET", "/login/?a=1", [], "")?
+            assert slash.status == 307 && (slash.header("location") ?? "").ends_with("/login?a=1")
+            // Une erreur du fournisseur d'identité ne renvoie nulle part ailleurs.
+            let failed = ask_site("GET", "/auth/callback?error=x&error_uri=http://autre.exemple.test", [], "")?
+            assert failed.status == 400 && failed.header("location") is .None
+            assert !failed.text().contains("autre.exemple.test")
+        }
+    }
+}

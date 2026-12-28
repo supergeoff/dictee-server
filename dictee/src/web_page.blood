@@ -1,0 +1,278 @@
+/// Le HTML de la page de configuration et des pages à un seul message.
+///
+/// Les textes passent par les trous de `html"..."`, qui les échappe. htmx envoie les formulaires des clés et des
+/// réglages sans recharger la page (`hx-boost`) ; sans JavaScript, les mêmes formulaires partent comme d'ordinaire.
+namespace dictee
+
+/// htmx ne garde aucune page en historique, n'évalue aucun code, n'ajoute aucun style, et affiche aussi les pages de
+/// refus.
+const HTMX_CONFIG: str = r#"{"historyCacheSize":0,"allowEval":false,"includeIndicatorStyles":false,"responseHandling":[{"code":".*","swap":true}]}"#
+
+const HEAD_START: str = r#"<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>dictee</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+"#
+
+/// Ce que Stack UI ne couvre pas.
+const ADDITIONS: str = "/* Compléments propres à dictee : ce que Stack UI ne couvre pas. */\naudio { max-width: 100%; }\n"
+
+/// Ce que la page de configuration montre.
+pub struct Index {
+    pub csrf: str
+    pub api_url: str
+    pub keys: Vec<KeyInfo>
+    /// La clé qui vient d'être créée, montrée cette seule fois.
+    pub new_key: Option<str>
+    pub glossary: str
+    pub instructions: str
+    pub voices: Vec<str>
+    pub current_voice: str
+    pub saved: bool
+}
+
+/// Une page qui dit `message` et propose le lien `link_url`.
+pub fn message_page(message: str, link_url: str, link_text: str) -> str {
+    document(html"""
+<header class="page-header page-header-center">
+  <h1 class="brand brand-wordmark"><img src="/icon.svg" alt="" width="32" height="32">Dictée</h1>
+</header>
+<section class="card stack">
+  <p>$message</p>
+  <div class="actions"><a class="button button-primary" href="$link_url">$link_text</a></div>
+</section>
+""")
+}
+
+pub fn index_page(page: Index) -> str {
+    let csrf = page.csrf.clone()
+    let token = csrf_field(csrf)
+    let saved = if page.saved {
+        html"<p class=\"notice notice-success\" role=\"status\">Modifications enregistrées.</p>"
+    } else {
+        html.Html.empty()
+    }
+    let keys = keys_card(page)
+    let glossary = page.glossary.clone()
+    let instructions = page.instructions.clone()
+    let voices = voices_card(page)
+    document(html"""
+<header class="page-header page-header-center">
+  <h1 class="brand brand-wordmark"><img src="/icon.svg" alt="" width="32" height="32">Dictée</h1>
+  <form method="post" action="/logout">$token<button class="button button-ghost" type="submit">Se déconnecter</button></form>
+</header>
+<div class="stack" hx-boost="true" hx-push-url="false">
+$saved
+$keys
+
+<section class="card">
+  <div class="card-header"><div>
+    <h2 class="card-title" id="glossaire">Glossaire</h2>
+    <p class="card-description">Un terme par ligne. Pour aider la reconnaissance, ajoutez entre parenthèses les formes sous lesquelles il est parfois mal entendu : <code class="code">Sortformer (souvent entendu : sort former, sortie former)</code>. Les lignes qui commencent par # sont ignorées.</p>
+  </div></div>
+  <form class="form-grid" method="post" action="/settings">
+    $token
+    <textarea class="input input-mono" name="glossary" rows="10" maxlength="20000" aria-label="Glossaire">$glossary</textarea>
+    <div class="actions"><button class="button button-primary" type="submit">Enregistrer le glossaire</button></div>
+  </form>
+</section>
+
+<section class="card">
+  <div class="card-header"><div>
+    <h2 class="card-title" id="consignes">Consignes de reformulation</h2>
+    <p class="card-description">Ces consignes guident la reformulation d'une dictée. Tant que vous n'y touchez pas, ce sont les consignes par défaut, affichées ici.</p>
+  </div></div>
+  <div class="stack">
+    <form class="form-grid" method="post" action="/settings">
+      $token
+      <textarea class="input input-mono" name="instructions" rows="12" maxlength="20000" aria-label="Consignes de reformulation">$instructions</textarea>
+      <div class="actions"><button class="button button-primary" type="submit">Enregistrer les consignes</button></div>
+    </form>
+    <form method="post" action="/settings/reset-instructions">
+      $token
+      <div class="actions"><button class="button button-secondary" type="submit">Revenir aux consignes par défaut</button></div>
+    </form>
+  </div>
+</section>
+
+$voices
+</div>
+""")
+}
+
+fn csrf_field(csrf: str) -> html.Html {
+    html"<input type=\"hidden\" name=\"csrf\" value=\"$csrf\">"
+}
+
+fn keys_card(page: Index) -> html.Html {
+    let api_url = page.api_url.clone()
+    let token = csrf_field(page.csrf)
+    let shown = match page.new_key {
+        .Some(key) => {
+            let secret = key.clone()
+            html"""
+<div class="notice notice-warning" role="alert">
+      <div class="notice-text">
+        <p><strong>Nouvelle clé.</strong> Copiez-la maintenant : elle ne sera plus affichée ensuite.</p>
+        <p><code class="code">$secret</code></p>
+      </div>
+    </div>
+"""
+        },
+        .None => html.Html.empty(),
+    }
+    let list = if page.keys.is_empty() {
+        html"<p class=\"muted\">Aucune clé pour le moment.</p>"
+    } else {
+        let rows: Vec<html.Html> = []
+        for i in 0..page.keys.len() { rows.push(key_row(page.keys[i], page.csrf)) }
+        html"""
+<div class="table-scroll">
+    <table class="data-table data-table-compact">
+      <thead><tr><th>Libellé</th><th>Clé</th><th>Créée le</th><th>Dernier usage</th><th></th></tr></thead>
+      <tbody>
+      $rows
+      </tbody>
+    </table>
+    </div>
+"""
+    }
+    html"""
+<section class="card">
+  <div class="card-header"><div>
+    <h2 class="card-title" id="cles">Clés</h2>
+    <p class="card-description">Une clé permet à une application d'utiliser dictee en votre nom. Adresse à indiquer dans l'application : <code class="code">$api_url</code></p>
+  </div></div>
+  <div class="stack">
+    $shown
+    $list
+    <form class="form-grid" method="post" action="/keys">
+      $token
+      <div class="field">
+        <label for="label">Libellé de la nouvelle clé</label>
+        <input class="input" id="label" type="text" name="label" maxlength="100" required>
+      </div>
+      <div class="actions"><button class="button button-primary" type="submit">Créer une clé</button></div>
+    </form>
+  </div>
+</section>
+"""
+}
+
+fn key_row(key: KeyInfo, csrf: str) -> html.Html {
+    let label = key.label.clone()
+    let prefix = key.prefix.clone()
+    let created = day(key.created_at)
+    let used = match key.last_used_at {
+        .Some(at) => if at.is_empty() { "jamais" } else { day(at) },
+        .None => "jamais",
+    }
+    let action = match key.revoked_at {
+        .Some(at) => {
+            let revoked = day(at)
+            html"<span class=\"badge\">révoquée le $revoked</span>"
+        },
+        .None => {
+            let target = "/keys/${key.id}/revoke"
+            let token = csrf_field(csrf)
+            html"<form method=\"post\" action=\"$target\">$token<button class=\"button button-danger button-small\" type=\"submit\">Révoquer</button></form>"
+        },
+    }
+    html"""
+<tr>
+          <td>$label</td>
+          <td><code class="code">$prefix…</code></td>
+          <td>$created</td>
+          <td>$used</td>
+          <td>
+            $action
+          </td>
+        </tr>
+"""
+}
+
+/// Les dix premiers caractères d'une date ISO : le jour.
+fn day(date: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c: u32 in date.chars() {
+        if count == 10 { break }
+        out.push_scalar(c)
+        count += 1
+    }
+    out
+}
+
+fn voices_card(page: Index) -> html.Html {
+    let body = if page.voices.is_empty() {
+        html"<p class=\"notice notice-warning\">La liste des voix est indisponible pour le moment. Réessayez dans un instant.</p>"
+    } else {
+        let token = csrf_field(page.csrf)
+        let rows: Vec<html.Html> = []
+        for i in 0..page.voices.len() { rows.push(voice_row(page.voices[i], page.voices[i] == page.current_voice)) }
+        html"""
+<form class="form-grid" method="post" action="/settings">
+    $token
+    <div class="list">
+    $rows
+    </div>
+    <div class="actions"><button class="button button-primary" type="submit">Enregistrer la voix</button></div>
+  </form>
+"""
+    }
+    html"""
+<section class="card">
+  <div class="card-header"><div>
+    <h2 class="card-title" id="voix">Voix</h2>
+    <p class="card-description">Voix qui lit vos textes. Chaque lecteur donne un court aperçu de la voix.</p>
+  </div></div>
+  $body
+</section>
+"""
+}
+
+fn voice_row(voice: str, current: bool) -> html.Html {
+    let name = voice.clone()
+    let checked = html.flag("checked", current)
+    let source = "/voice/preview?voice=${url_quote(voice)}"
+    html"""
+<div class="list-row">
+        <label class="check"><input type="radio" name="voice" value="$name"$checked><span class="check-text"><b>$name</b></span></label>
+        <audio controls preload="none" src="$source"></audio>
+      </div>
+"""
+}
+
+/// Le filtre `urlencode` de l'original : lettres et chiffres ASCII, `_.-~` et `/` restent, le reste est écrit en `%XX`.
+pub fn url_quote(text: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-' || b == '~' || b == '/'
+        if plain {
+            out.push_scalar(b.to_u32())
+        } else {
+            out.push("%")
+            out.push_scalar(digits.byte((b >> 4).to_u64()).to_u32())
+            out.push_scalar(digits.byte((b & 15).to_u64()).to_u32())
+        }
+    }
+    out
+}
+
+/// La page entière autour de son contenu.
+///
+/// `html"..."` écrit un guillemet `&quot;`, l'original `&#34;` : la page garde la forme de l'original. Aucun gabarit ne
+/// contient `&quot;`, et un texte qui le contient arrive échappé en `&amp;quot;`.
+fn document(move content: html.Html) -> str {
+    let body = content.into_str().replace("&quot;", "&#34;")
+    let css = web_asset_text(STACK_UI_CSS)
+    let kept: str = if css.ends_with("\n") { css[0..css.len() - 1].clone() } else { css }
+    "$HEAD_START<meta name=\"htmx-config\" content='$HTMX_CONFIG'>\n<script src=\"/htmx.min.js\"></script>\n<style>\n$kept\n\n$ADDITIONS</style>\n</head>\n<body>\n<main class=\"column\">\n$body\n</main>\n</body>\n</html>"
+}

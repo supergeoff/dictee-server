@@ -1,0 +1,266 @@
+/// Ce que le banc ne montre pas de la page : le format du cookie, les cookies forgés, les attaques contre les
+/// formulaires, les redirections, les fichiers embarqués et l'habillage.
+namespace dictee
+
+const KEY: str = "secret-de-test"
+/// Un cookie écrit par `itsdangerous.TimestampSigner` de l'original, daté de 1700000000.
+const PYTHON_COOKIE: str = "eyJ1c2VyX2lkIjogNywgInN1YiI6ICJzdWItXHUwMGU5IiwgImNzcmYiOiAiamV0b24iLCAieCI6IHsiZXhwIjogMS41LCAibCI6IFtudWxsLCB0cnVlXX19.ZVPxAA.iJL-tswYaJ-c6M8UjquD4t5HwZI"
+const PYTHON_JSON: str = "{\"user_id\": 7, \"sub\": \"sub-\\u00e9\", \"csrf\": \"jeton\", \"x\": {\"exp\": 1.5, \"l\": [null, true]}}"
+const AT: i64 = 1700000000
+
+test "le cookie de l'original se lit et s'écrit au caractère près" {
+    let session = Session.read("autre=1; session=$PYTHON_COOKIE", KEY, AT + 10)
+    assert session.text("sub") is .Some(sub) && sub == "sub-é"
+    assert session.text("csrf") is .Some(token) && token == "jeton"
+    assert sign(PYTHON_JSON, KEY, AT) == PYTHON_COOKIE
+    session.set("sub", .Str("sub-é"))
+    let written = session.set_cookie(KEY, AT) ?? ""
+    assert written == "session=$PYTHON_COOKIE; path=/; Max-Age=1209600; httponly; samesite=lax; secure"
+}
+
+test "un cookie forgé, trop vieux ou daté du futur ne porte aucune session" {
+    let forged = sign("{\"user_id\": 1}", "un-autre-secret", AT)
+    let parts = std.text.split(PYTHON_COOKIE, ".")
+    let other = std.enc.base64_str("{\"user_id\": 1}", .Standard)
+    let swapped = "$other.${parts[1]}.${parts[2]}"
+    let redated = "${parts[0]}.${std.text.split(sign("{}", KEY, AT + 1), ".")[1]}.${parts[2]}"
+    for cookie in [forged, swapped, redated, "${parts[0]}.${parts[1]}", "${parts[0]}.${parts[1]}.", other, ""] {
+        let session = Session.read("session=$cookie", KEY, AT + 10)
+        assert session.fields.is_empty()
+        assert session.set_cookie(KEY, AT) is .None
+    }
+    assert Session.read("session=$PYTHON_COOKIE", KEY, AT + SESSION_SECONDS).fields.len() == 4
+    assert Session.read("session=$PYTHON_COOKIE", KEY, AT + SESSION_SECONDS + 1).fields.is_empty()
+    assert Session.read("session=$PYTHON_COOKIE", KEY, AT - 1).fields.is_empty()
+}
+
+test "une session vidée efface le cookie reçu" {
+    let session = Session.read("session=$PYTHON_COOKIE", KEY, AT)
+    session.clear()
+    let cookie = session.set_cookie(KEY, AT) ?? ""
+    assert cookie == "session=null; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; httponly; samesite=lax; secure"
+}
+
+test "une plage faite d'espaces se lit en temps linéaire, et sa forme est celle de l'original" {
+    assert byte_range("bytes=${" ".repeat(200_000)}x") is .None
+    assert byte_range("${" ".repeat(200_000)}bytes=1-2") is .Some((.Some(1), .Some(2)))
+    assert byte_range("bytes=1234567890123456-") is .None
+    assert byte_range("bytes=0-1,2-3") is .None
+    let empty = mp3_reply([1u8, 2u8], "bytes=2-")
+    assert empty.status == 416 && empty.body.is_empty()
+}
+
+test "le nom d'une voix s'écrit dans une adresse comme le filtre urlencode de l'original" {
+    assert url_quote("a b/c&d?é=+%#~_.-") == "a%20b/c%26d%3F%C3%A9%3D%2B%25%23~_.-"
+    assert form_encode([("a b", "x/y+z")]) == "a+b=x%2Fy%2Bz"
+}
+
+fn fields_of(content_type: str, body: str) -> str {
+    let .Some(fields) = form_fields(content_type, std.bytes.of_str(body)) else { return "illisible" }
+    let out = ""
+    for i in 0..fields.len() { out.push("${fields[i].0}=${fields[i].1};") }
+    out
+}
+
+test "un formulaire ne donne que ses champs textuels, le dernier de chaque nom" {
+    let encoded = "application/x-www-form-urlencoded; charset=utf-8"
+    assert fields_of(encoded, "a=1&b=%C3%A9+x&a=2&c") == "a=1;b=é x;a=2;c=;"
+    assert last_value(form_fields(encoded, std.bytes.of_str("csrf=a&csrf=b")) ?? [], "csrf") is .Some(v) && v == "b"
+    // Ni du JSON ni du texte : aucun champ, donc aucun jeton anti-CSRF.
+    assert fields_of("text/plain", "csrf=jeton") == ""
+    assert fields_of("application/json", "{\"csrf\":\"jeton\"}") == ""
+    let multipart = "multipart/form-data; boundary=b"
+    let text = "--b\r\ncontent-disposition: form-data; name=\"csrf\"\r\n\r\njeton\r\n"
+    let file = "--b\r\ncontent-disposition: form-data; name=\"csrf\"; filename=\"f\"\r\n\r\njeton\r\n"
+    assert fields_of(multipart, "$text--b--\r\n") == "csrf=jeton;"
+    assert fields_of(multipart, "$text$file--b--\r\n") == ""
+    assert fields_of(multipart, "$file--b--\r\n") == ""
+    assert fields_of("multipart/form-data", "$text--b--\r\n") == "illisible"
+}
+
+test "le nom du compte est remplacé par l'email quand il manque, et un compte sans sub ni email est refusé" {
+    let claims = J.Obj([("sub", .Str("s")), ("email", .Str("anna@exemple.test")), ("name", .Str("  "))])
+    let .Some(found) = identity_of(.Some(claims)) else {
+        assert false
+        return
+    }
+    assert found.0 == "s" && found.2 == "anna@exemple.test"
+    assert identity_of(.Some(.Obj([("sub", .Str("s")), ("email", .Str(" "))]))) is .None
+    assert identity_of(.Some(.Obj([("sub", .Int(1)), ("email", .Str("anna@exemple.test"))]))) is .None
+    assert identity_of(.None) is .None
+}
+
+test "un aperçu n'est fabriqué que par une requête à la fois, et un échec n'est pas gardé" {
+    provide { WebCache.Memory } {
+        assert WebCache.claim_preview("Lucien")
+        assert !WebCache.claim_preview("Lucien")
+        assert WebCache.claim_preview("Sofia")
+        WebCache.finish_preview("Lucien", .None)
+        assert WebCache.preview("Lucien") is .None
+        assert WebCache.claim_preview("Lucien")
+        WebCache.finish_preview("Lucien", .Some([1u8]))
+        assert WebCache.preview("Lucien") is .Some(mp3) && mp3.len() == 1
+        // Un aperçu gardé entre-temps ne se fabrique pas une seconde fois.
+        assert !WebCache.claim_preview("Lucien")
+    }
+}
+
+/// Un fichier de `dictee/assets`, que les tests lisent depuis le dépôt ou depuis le paquet.
+fn asset(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from_root: Option<Vec<u8>> = try std.sys.Fs.read("dictee/assets/$name")
+    match move from_root {
+        .Some(bytes) => bytes,
+        .None => std.sys.Fs.read("assets/$name")?,
+    }
+}
+
+test "les fichiers embarqués sont ceux de dictee/assets" {
+    provide { std.sys.SystemFs } {
+        assert web_asset_bytes(ICON_SVG) == asset("icon.svg")?
+        assert web_asset_bytes(TOUCH_ICON_PNG) == asset("apple-touch-icon.png")?
+        assert web_asset_bytes(FIGTREE_TTF) == asset("fonts/Figtree-Variable.ttf")?
+        assert web_asset_bytes(HTMX_JS) == asset("htmx/htmx.min.js")?
+        assert web_asset_bytes(STACK_UI_CSS) == asset("stack-ui/stack-ui.css")?
+        assert std.text.from_utf8_lossy(asset("fonts/OFL.txt")?).contains("SIL OPEN FONT LICENSE")
+        assert std.text.from_utf8_lossy(asset("htmx/LICENSE")?).contains("Zero-Clause BSD")
+        let version = std.text.trim(std.text.from_utf8_lossy(asset("stack-ui/VERSION")?))
+        let css = web_asset_text(STACK_UI_CSS)
+        assert std.text.split(css, "\n")[0].contains(version)
+        assert css.contains("url(\"/fonts/Figtree-Variable.ttf\")") && !css.contains("url(\"fonts/")
+    }
+    assert web_asset_text(HTMX_JS).contains("version:\"2.0.11\"")
+    assert web_asset_text(ICON_SVG).starts_with("<svg")
+    let png = web_asset_bytes(TOUCH_ICON_PNG)
+    // La largeur et la hauteur de l'en-tête IHDR : 180 pixels.
+    assert png[19] == 180 && png[23] == 180 && png[18] == 0 && png[22] == 0
+}
+
+/// Le texte entre `start` et la première `end` qui suit.
+fn between(text: str, start: str, end: str) -> str {
+    let parts = std.text.split(text, start)
+    assert parts.len() > 1
+    std.text.split(parts[1], end)[0].clone()
+}
+
+/// Ajoute à `tokens` les jetons `--nom: valeur;` d'un bloc de style.
+fn declare(mut tokens: Map<str, str>, block: str) {
+    for line in std.text.split(block, "\n") {
+        let text = std.text.trim(line)
+        if !text.starts_with("--") || !text.contains(":") { continue }
+        let parts = std.text.split(text, ":")
+        let value = std.text.split(parts[1], ";")[0]
+        tokens.insert(parts[0].clone(), std.text.trim(value))
+    }
+}
+
+/// La couleur d'un jeton, en suivant les `var(--autre)`.
+fn color_of(tokens: Map<str, str>, name: str) -> str {
+    let value = tokens.get_cloned(name) ?? ""
+    for _ in 0..8 {
+        if !value.starts_with("var(") { break }
+        value = tokens.get_cloned(value[4..value.len() - 1].clone()) ?? ""
+    }
+    value
+}
+
+/// La luminance relative (WCAG) d'une couleur `#rrggbb`.
+fn luminance(color: str) -> f64 {
+    assert color.len() == 7 && color.starts_with("#")
+    let digits = "0123456789abcdef"
+    let lower = color.lower()
+    let weights: [f64; 3] = [0.2126, 0.7152, 0.0722]
+    let total = 0.0
+    for i in 0..3u64 {
+        let channel: u64 = 0
+        for k in 0..2u64 {
+            let c = lower.byte(1 + 2 * i + k)
+            for d in 0..16u64 {
+                if digits.byte(d) == c { channel = channel * 16 + d }
+            }
+        }
+        let value = channel.to_f64() / 255.0
+        total += weights[i] * if value <= 0.04045 { value / 12.92 } else { std.f64.pow((value + 0.055) / 1.055, 2.4) }
+    }
+    total
+}
+
+test "l'habillage porte les deux thèmes de Stack UI, au contraste AA, et ne charge rien d'ailleurs" {
+    let page = message_page("x", "/", "y")
+    let css = between(page, "<style>", "</style>")
+    let light = between(css, ":root, [data-theme=\"light\"] {", "\n}")
+    let dark = between(between(css, "@media (prefers-color-scheme: dark) {", "\n  }"), ":root:not([data-theme]) {", "\n  }")
+    let tokens = [
+        "--background", "--foreground", "--card", "--card-foreground", "--muted", "--muted-foreground", "--border",
+        "--input", "--primary", "--primary-foreground", "--accent", "--accent-foreground", "--success",
+        "--success-surface", "--warning", "--warning-surface", "--destructive", "--destructive-surface", "--info",
+        "--info-surface", "--focus", "--field-bg", "--button-primary-bg", "--button-secondary-bg", "--button-danger-bg",
+    ]
+    for dark_theme in [false, true] {
+        let found = Map.new<str, str>()
+        declare(mut found, light)
+        if dark_theme { declare(mut found, dark) }
+        for token in tokens { assert found.contains(token) }
+        for surface in ["--background", "--card", "--muted"] {
+            let first = luminance(color_of(found, "--muted-foreground"))
+            let second = luminance(color_of(found, surface))
+            let high = if first > second { first } else { second }
+            let low = if first > second { second } else { first }
+            assert (high + 0.05) / (low + 0.05) >= 4.5
+        }
+    }
+    assert css.contains("color-scheme: light;") && css.contains("color-scheme: dark;")
+    assert !page.contains("@import")
+    assert std.text.split(css, "url(").len() == 2
+    // Le carré de l'icône se confond avec le fond sombre : Stack UI lui donne un liseré, que dictee ne redéfinit pas.
+    assert css.contains("[data-theme=\"dark\"] .brand-wordmark img") && css.contains("drop-shadow(")
+    let local = std.text.split(css, "/* Compléments propres à dictee")[1]
+    assert local.contains("audio { max-width: 100%; }")
+    for covered in ["drop-shadow", ".stack", ".page-header", "align-items"] { assert !local.contains(covered) }
+    assert page.contains("<script src=\"/htmx.min.js\"></script>")
+}
+
+test "un texte venu de l'utilisateur est échappé, y compris quand il ressemble à une entité" {
+    let page = message_page("<b>&quot;\"'", "/", "y")
+    assert page.contains("<p>&lt;b&gt;&amp;quot;&#34;&#39;</p>")
+}
+
+fn presented(fields: Vec<(str, J)>) -> str {
+    let checked: Result<(), Refused> = try { check_presentable(.Obj(fields.clone()), 1000.5)? }
+    match checked {
+        .Ok(_) => "présenté",
+        .Err(e) => e.class.clone(),
+    }
+}
+
+test "userinfo lit le type et l'expiration du jeton comme Authlib" {
+    assert presented([]) == "présenté"
+    assert presented([("expires_in", .Int(0))]) == "présenté"
+    assert presented([("expires_in", .Int(61))]) == "présenté"
+    assert presented([("expires_in", .Int(60))]) == "InvalidTokenError"
+    assert presented([("expires_in", .Str("0"))]) == "InvalidTokenError"
+    assert presented([("expires_in", .Str("x"))]) == "ValueError"
+    assert presented([("expires_at", .Int(5000)), ("expires_in", .Str("x"))]) == "présenté"
+    assert presented([("token_type", .Str("Bearer"))]) == "présenté"
+    assert presented([("token_type", .Str("mac"))]) == "UnsupportedTokenTypeError"
+}
+
+test "une plage d'un mp3 vide donne 416 sans rien soustraire" {
+    for range in ["bytes=0-", "bytes=0-1", "bytes=-4", "bytes=-0"] {
+        let reply = mp3_reply([], range)
+        assert reply.status == 416 && reply.body.is_empty()
+    }
+    assert mp3_reply([], "").status == 200
+}
+
+test "un hôte introuvable est un échec de connexion" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.sys.SystemFs, std.sys.Dns.Live, http.DnsLookup } {
+        let got: Result<Answer, Unreachable> = try {
+            exchange(Call { method: "GET", url: "http://introuvable.invalid/" })?
+        }
+        match got {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.connecting && !e.timed_out,
+        }
+    }
+}

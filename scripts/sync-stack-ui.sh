@@ -2,10 +2,10 @@
 # Refait la copie de Stack UI que dictee embarque, depuis un clone du dépôt stack-ui dont le chemin est l'argument :
 #   scripts/sync-stack-ui.sh <chemin du clone de stack-ui>
 # La copie tient dans trois endroits, tous réécrits ici et jamais modifiés à la main :
-#   - dictee/src/dictee/templates/stack-ui/stack-ui.css : tokens.css puis components/bundle.css, avec l'URL de la police
+#   - dictee/assets/stack-ui/stack-ui.css : tokens.css puis components/bundle.css, avec l'URL de la police
 #     pointée sur la route /fonts/ de l'application ;
-#   - dictee/src/dictee/templates/stack-ui/VERSION : le hash court du commit de stack-ui copié ;
-#   - dictee/src/dictee/static/fonts/ : la police Figtree et sa licence.
+#   - dictee/assets/stack-ui/VERSION : le hash court du commit de stack-ui copié ;
+#   - dictee/assets/fonts/ : la police Figtree et sa licence.
 set -eu
 
 if [ "$#" -ne 1 ] || [ ! -f "$1/tokens.css" ]; then
@@ -14,8 +14,8 @@ if [ "$#" -ne 1 ] || [ ! -f "$1/tokens.css" ]; then
 fi
 source_dir=$1
 repo=$(cd "$(dirname "$0")/.." && pwd)
-templates=$repo/dictee/src/dictee/templates/stack-ui
-fonts=$repo/dictee/src/dictee/static/fonts
+templates=$repo/dictee/assets/stack-ui
+fonts=$repo/dictee/assets/fonts
 
 # Un arbre modifié ferait mentir VERSION : la copie doit venir d'un commit.
 if [ -n "$(git -C "$source_dir" status --porcelain)" ]; then
@@ -37,4 +37,5 @@ if ! grep -q 'url("/fonts/Figtree-Variable.ttf")' "$templates/stack-ui.css"; the
 fi
 cp "$source_dir/fonts/Figtree-Variable.ttf" "$source_dir/fonts/OFL.txt" "$fonts/"
 echo "$version" > "$templates/VERSION"
+(cd "$repo" && blood run tools.main -- assets)
 echo "Stack UI $version copié."

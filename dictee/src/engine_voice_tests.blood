@@ -3,7 +3,7 @@ namespace dictee
 const PCM: str = "0123456789abcdef"
 
 /// Le son, ou la classe de l'échec entre crochets.
-fn said(voice: str) -> str needs { Synthesizer } {
+fn voice_said(voice: str) -> str needs { Synthesizer } {
     try { std.text.from_utf8_lossy(Synthesizer.speak("Bonjour.", voice, "fr-FR")?) } catch {
         EngineError.Unavailable => "[unavailable]",
         EngineError.Overloaded => "[overloaded]",
@@ -23,7 +23,7 @@ test "TTS-14 la requête, sans clé, et la liste des voix" {
             let server = fork { fake_serve(listener, fake) }
             provide { OpenaiSpeech("${fake.url()}/", 24000, 1, SpeechRetry {}) } {
                 assert Synthesizer.sample_rate() == 24000
-                assert said("Lucien") == PCM
+                assert voice_said("Lucien") == PCM
                 assert (try Synthesizer.voices()).is_ok() && (try Synthesizer.voices()).is_err()
                 assert (try Synthesizer.voices()).is_err()
                 assert Synthesizer.ready()
@@ -67,18 +67,18 @@ test "TTS-15 un 429 est réessayé, les autres refus ont leur classe" {
         scope {
             let server = fork { fake_serve(listener, fake) }
             provide { OpenaiSpeech(fake.url(), 24000, 1, SpeechRetry { interval_ms: 10, max_ms: 100 }) } {
-                assert said("Lucien") == PCM
+                assert voice_said("Lucien") == PCM
                 assert fake.served.load(.Acquire) == 3
-                assert said("Lucien") == "[failed]"
-                assert said("Inconnue") == "[failed]"
-                assert said("Lucien") == "[unavailable]"
-                assert said("Lucien") == "[overloaded]"
+                assert voice_said("Lucien") == "[failed]"
+                assert voice_said("Inconnue") == "[failed]"
+                assert voice_said("Lucien") == "[unavailable]"
+                assert voice_said("Lucien") == "[overloaded]"
                 assert fake.served.load(.Acquire) > 7
             }
             std.tasks.Task.cancel(move server)
         }
         provide { OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}) } {
-            assert said("Lucien") == "[unavailable]"
+            assert voice_said("Lucien") == "[unavailable]"
             assert !Synthesizer.ready()
         }
     }
@@ -93,9 +93,9 @@ test "TTS-15 au plus max_concurrent synthèses partent ensemble" {
                 let server = fork { fake_serve(listener, fake) }
                 provide { OpenaiSpeech(fake.url(), 24000, places, SpeechRetry {}) } {
                     scope {
-                        let first = fork { said("Lucien") }
-                        let second = fork { said("Lucien") }
-                        let third = fork { said("Lucien") }
+                        let first = fork { voice_said("Lucien") }
+                        let second = fork { voice_said("Lucien") }
+                        let third = fork { voice_said("Lucien") }
                         assert std.tasks.Task.join_ok(move first) == PCM
                         assert std.tasks.Task.join_ok(move second) == PCM
                         assert std.tasks.Task.join_ok(move third) == PCM
@@ -117,9 +117,9 @@ test "TTS-15 un appel annulé ferme sa connexion et rend sa place" {
             provide { OpenaiSpeech(fake.url(), 24000, 1, SpeechRetry {}) } {
                 // Un appel en cours tient la seule place, un second l'attend : les deux s'arrêtent à l'annulation.
                 let started = scope {
-                    let running = fork { said("Lucien") }
+                    let running = fork { voice_said("Lucien") }
                     let _ = fake.next()
-                    let waiting = fork { said("Lucien") }
+                    let waiting = fork { voice_said("Lucien") }
                     let now = std.sys.Clock.now()
                     std.tasks.Task.cancel(move running)
                     std.tasks.Task.cancel(move waiting)
@@ -128,7 +128,7 @@ test "TTS-15 un appel annulé ferme sa connexion et rend sa place" {
                 assert std.sys.Clock.now() - started < 1_000_000_000
                 assert fake.saw_abandon()
                 assert fake.served.load(.Acquire) == 1
-                assert said("Lucien") == PCM
+                assert voice_said("Lucien") == PCM
             }
             std.tasks.Task.cancel(move server)
         }

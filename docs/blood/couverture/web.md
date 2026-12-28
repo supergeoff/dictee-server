@@ -23,3 +23,5 @@ Tous les cas sont dans `bench/src/cases_web.blood`, et leurs enregistrements dan
 | WEB-17 | `WEB-17/*`. Le 429 attend les réessais de 10 s. Deux synthèses simultanées qui échouent ne sont pas jouées : test Blood (`test_preview_cache_synthesizes_once_when_requests_overlap`, `test_voice_preview_does_not_keep_a_failure`). |
 | WEB-18 | `WEB-18/plages`. |
 | WEB-19 | Test Blood (`test_a_range_header_made_of_spaces_is_read_in_linear_time`). `WEB-18/plages` fixe seulement la réponse à 8000 espaces. |
+
+Écart connu avec l'original : un jeton dont `exp` dépasse un entier de 64 bits est refusé.

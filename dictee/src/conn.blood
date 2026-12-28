@@ -1,6 +1,8 @@
 /// Une connexion d'un client : lecture des requêtes et de leur corps, écriture des réponses, entières ou au fil de l'eau.
 namespace dictee
 
+/// La plus longue tête de requête lue, la limite de h11 dans l'original.
+const MAX_HEAD_BYTES: u64 = 16_384
 /// Une connexion reste ouverte ce temps sans requête, comme avec uvicorn.
 const KEEP_ALIVE_NS: u64 = 5_000_000_000
 /// Un client a ce temps pour envoyer la suite d'une requête commencée, ou pour lire une réponse.
@@ -74,7 +76,7 @@ pub fn Conn.next_request(mut c: Conn, first: bool) -> Option<Request>
     let scan: u64 = 0
     let deadline = std.sys.Clock.now() + (if first { IO_NS } else { KEEP_ALIVE_NS })
     loop {
-        match http.next_head(c.rx, mut scan) {
+        match http.next_head(c.rx, mut scan, http.ConnLimits { max_head: MAX_HEAD_BYTES }) {
             .Whole { head, end } => {
                 let target = span_text(c.rx, head.target)
                 let at = target.find("?") ?? target.len()
@@ -153,6 +155,8 @@ pub fn Conn.whole_body(mut c: Conn, limit: u64) -> Option<Vec<u8>>
     while c.read_body(mut out)? {
         if out.len() > limit { return .None }
     }
+    // La fin du corps peut arriver avec ses derniers octets.
+    if out.len() > limit { return .None }
     .Some(std.bytes.Bytes.into_vec(move out))
 }
 

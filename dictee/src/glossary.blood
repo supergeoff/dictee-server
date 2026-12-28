@@ -129,6 +129,15 @@ fn variant_key(variant: str) -> str {
     std.text.join(py_split(folded), " ")
 }
 
+/// `str.casefold` d'un texte.
+pub fn casefold(text: str) -> str {
+    let out = ""
+    for c: u32 in text.chars() {
+        for f in casefold_char(c) { out.push_scalar(f) }
+    }
+    out
+}
+
 /// `str.casefold` d'un caractère.
 fn casefold_char(c: u32) -> Vec<u32> {
     // Les minuscules cherokees se plient vers les majuscules.

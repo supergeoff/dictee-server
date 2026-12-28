@@ -37,6 +37,10 @@ pub fn main() -> u8 needs {
             settings.live_command.clone(), settings.live_model_path.clone(), settings.live_vad_model_path.clone(),
             settings.live_max_sessions, settings.live_threads, settings.live_stream_args.clone(), "ffmpeg",
         ),
+        OpenaiSpeech(
+            settings.tts_url, settings.tts_sample_rate.to_u64(), settings.tts_max_concurrent, SpeechRetry {},
+        ),
+        WebCache.Memory,
     } {
         let app = App.new(settings)
         // La reprise passe avant la première requête.
