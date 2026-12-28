@@ -455,6 +455,20 @@ pub fn Bench.case_log(b: Bench) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
+/// Attend `count` lignes de journal contenant `needle`, 15 s au plus, sans rien noter : un cas ne laisse pas ses lignes
+/// au suivant.
+pub fn Bench.wait_log(b: Bench, needle: str, count: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 15_000_000_000
+    while std.sys.Clock.now() <= until {
+        let hits: u64 = 0
+        for line in b.case_log() {
+            if line.contains(needle) { hits += 1 }
+        }
+        if hits >= count { return }
+        pause(20)
+    }
+}
+
 /// Attend `count` lignes de journal qui contiennent `needle`, 15 s au plus, puis les note.
 pub fn Bench.note_log(mut b: Bench, needle: str, count: u64) needs { std.sys.Fs, std.sys.Clock } {
     let until = std.sys.Clock.now() + 15_000_000_000

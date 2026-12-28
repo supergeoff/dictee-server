@@ -27,7 +27,7 @@ fn ask_site(method: str, target: str, headers: Vec<(str, str)>, body: str) -> An
     for name in ["LITELLM_API_KEY", "OPENWEBUI_SERVICE_KEY", "CRISPASR_API_KEY"] { env.insert(name.clone(), "cle-de-test") }
     let read: Option<Settings> = try read_settings(env)
     let settings = read.get()?
-    let app = App.new(settings)
+    let app = App.new(settings, "/tmp")
     defer app.close()
     let answer: Option<Answer> = scope {
         let serving = fork { serve_page(listener, app) }

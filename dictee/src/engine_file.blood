@@ -175,6 +175,11 @@ fn read_word(word: std.json.Value, move speaker: Option<str>) -> Word fails { En
 
 fn seconds_of(word: std.json.Value, key: str) -> f64 fails { EngineError } {
     let .Ok(found) = try word.get(key) else { fail EngineError.Failed }
-    let .Number { value } = found else { fail EngineError.Failed }
-    std.num.parse_f64(value.text) ?? fail EngineError.Failed
+    // Un instant écrit en texte se lit comme un nombre.
+    let text: str = match found {
+        .Number { value } => value.text.clone(),
+        .Str { value } => py_strip(value),
+        _ => { fail EngineError.Failed },
+    }
+    std.num.parse_f64(text) ?? fail EngineError.Failed
 }

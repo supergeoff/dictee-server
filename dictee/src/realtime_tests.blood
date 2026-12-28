@@ -213,7 +213,7 @@ test "le moteur reçoit les réglages, les termes sans doublon et l'audio ; le j
             Accounts.save_settings(user, .Some("Nemotron\nTarvel (souvent entendu : tarvél)"), .None, .None)?
             let key = Accounts.create_key(user, "banc")?
             let settings = test_settings(db)?
-        let app = App.new(settings)
+        let app = App.new(settings, "/tmp")
         defer app.close()
             let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
@@ -268,7 +268,7 @@ fn session_with(
     let seen = ""
     provide { Store.File(db), ScriptedLive(log, vad, many, script), std.sys.Stdio.Capture } {
         let settings = test_settings(db)?
-        let app = App.new(settings)
+        let app = App.new(settings, "/tmp")
         defer app.close()
         app.stopping.store(stop_first, .Release)
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 4 })?

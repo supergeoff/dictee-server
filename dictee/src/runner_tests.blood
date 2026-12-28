@@ -6,6 +6,8 @@ shareable service RnControl {
     fn says(answers: Vec<str>);
     /// Tant qu'il est vrai, aucun appel ne répond.
     fn hold(on: bool);
+    /// Les `count` premiers appels répondent, les suivants attendent `hold(false)`.
+    fn hold_after(count: u64);
     /// La durée de chaque appel, avant sa réponse.
     fn delay(ms: u64);
     /// Les réponses suivantes de `ready` ; la dernière se répète.
@@ -22,16 +24,19 @@ struct RnScript {
     calls: u64 = 0
     delay_ms: u64 = 0
     held: bool = false
+    /// Les appels de ce rang et au-delà sont seuls retenus.
+    held_from: u64 = 0
 }
 
 fn rn_answer(script: std.sync.Mutex<RnScript>) -> Final needs { std.tasks.Tasks } fails { EngineError } {
-    let (answer, delay) = script.with { mut s =>
-        let at = std.num.min(s.calls, s.answers.len() - 1)
+    let (answer, delay, rank) = script.with { mut s =>
+        let rank = s.calls
+        let at = std.num.min(rank, s.answers.len() - 1)
         s.calls += 1
-        (s.answers[at].clone(), s.delay_ms)
+        (s.answers[at].clone(), s.delay_ms, rank)
     }
     if delay > 0 && (try std.tasks.sleep(std.time.millis(delay.to_i64()))).is_err() { fail EngineError.Unavailable }
-    while (script.with { mut s => s.held }) {
+    while (script.with { mut s => s.held && rank >= s.held_from }) {
         if (try std.tasks.sleep(std.time.millis(5))).is_err() { fail EngineError.Unavailable }
     }
     if answer == "!unavailable" { fail EngineError.Unavailable }
@@ -80,6 +85,13 @@ layer RnFake: FileTranscriber, RnControl needs { std.tasks.Tasks } {
 
     fn hold(on: bool) {
         script.with { mut s => s.held = on }
+    }
+
+    fn hold_after(count: u64) {
+        script.with { mut s =>
+            s.held = true
+            s.held_from = count
+        }
     }
 
     fn delay(ms: u64) {
@@ -391,10 +403,10 @@ test "EXE-11 : arrêt puis redémarrage" {
             scope {
                 let serving = fork { r.serve() }
                 let body: Option<()> = try {
+                    // Le premier morceau se fait, le second reste chez le moteur jusqu'à l'arrêt.
+                    RnControl.hold_after(1)
                     r.submit(rn_task(r, "l1", 65.0)?, .None)
                     r.submit(rn_task(r, "l2", 20.0, .Raw, 101)?, .None)
-                    rn_until_calls(1)
-                    RnControl.hold(true)
                     rn_until_calls(2)
                 }
                 assert body is .Some(_)

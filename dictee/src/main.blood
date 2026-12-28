@@ -44,7 +44,7 @@ pub fn main() -> u8 needs {
         ),
         WebCache.Memory,
     } {
-        let app = App.new(settings)
+        let app = App.new(settings, std.sys.temp_dir())
         // La reprise passe avant la première requête.
         let code: u8 = if (try app.runner.resume()).is_ok() {
             serve(app)

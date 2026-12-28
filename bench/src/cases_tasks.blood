@@ -866,6 +866,7 @@ priv fn exe_lane_cases(mut b: Bench)
         b.open_gate("l1")
         for id in [first.clone(), second.clone(), third.clone()] { wait_status(mut b, BOB_KEY, id, "completed") }
         b.note_seen("asr")
+        b.wait_log(" starts=", 5)
     }
     if b.case("EXE-08/annuler-lance-la-suivante") {
         b.queue("asr", Answer.held(heard("un"), "jamais"))

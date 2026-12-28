@@ -1,0 +1,129 @@
+/// L'objet tâche, sa lecture et son annulation.
+///
+/// Une tâche n'est visible que de son propriétaire : pour tout autre appelant, comme pour une tâche inconnue ou effacée,
+/// l'identifiant répond la même 404.
+namespace dictee
+
+/// L'erreur 404 d'un identifiant de tâche inconnu, effacé ou d'un autre compte.
+pub fn task_not_found(task_id: str) -> ApiError {
+    ApiError { status: 404, message: "No transcription task found with id '$task_id'.", code: .Some("not_found") }
+}
+
+/// L'erreur que rend une tâche finie sans résultat à qui l'attend en direct : 409 pour une annulation, et sinon le code
+/// et le message enregistrés avec le statut qu'avait l'échec du moteur.
+pub fn task_error(task: Task) -> ApiError {
+    if task.status == .Cancelled {
+        return ApiError {
+            status: 409, message: "The transcription task was cancelled.", code: .Some("task_cancelled"),
+        }
+    }
+    let code: str = (task.error_code ?? "server_error").clone()
+    let status: u16 = if code == "overloaded" { 429 } else if code == "upstream_error" { 502 } else { 500 }
+    let message: str = (task.error_message ?? "").clone()
+    ApiError {
+        status,
+        message,
+        kind: if status == 429 { "rate_limit_error" } else { "server_error" },
+        code: .Some(code.clone()),
+    }
+}
+
+/// L'objet tâche, rendu au format et avec les granularités demandés ou, par défaut, ceux de sa création.
+pub fn task_object(task: Task, format: Option<str> = .None, granularities: Option<Vec<str>> = .None) -> J
+    fails { ApiError } {
+    let output: J = .Null
+    if task.status == .Completed {
+        if task.result is .Some(result) {
+            let wanted: str = format ?? task.response_format.clone()
+            let asked: Vec<str> = granularities ?? task.granularities.clone()
+            output = match render_body(result.transcript(), wanted, asked.view_of())? {
+                .Object(body) => body,
+                .Text(body) => .Str(body),
+            }
+        }
+    }
+    let error: J = if task.status == .Failed {
+        .Obj([("code", opt_str(task.error_code)), ("message", opt_str(task.error_message))])
+    } else {
+        .Null
+    }
+    .Obj([
+        ("id", .Str(task.id.clone())),
+        ("object", .Str("audio.transcription.task")),
+        ("status", .Str(task.status.name())),
+        ("model", .Str(task.model.clone())),
+        ("created_at", .Int(task.created_at)),
+        ("completed_at", opt_int(task.completed_at)),
+        ("expires_at", opt_int(task.expires_at)),
+        ("duration", .Float(round_ms(task.duration))),
+        ("progress", .Float(round_ms(task.progress))),
+        ("error", error),
+        ("output", output),
+    ])
+}
+
+/// La tâche de l'adresse si l'appelant la voit. L'appelant est identifié d'abord.
+fn visible_task(r: Request, id: str, settings: Settings) -> Task
+    needs { Accounts, Tasks, std.sys.Clock } fails { ApiError, StoreError } {
+    let caller = require_caller(r, settings)?
+    let found = Tasks.visible(id, caller.user_id, now_unix())?
+    let .Some(task) = move found else { fail task_not_found(id) }
+    task
+}
+
+/// `GET /v1/audio/transcriptions/{id}` : l'objet de la tâche, au format demandé ou à son format initial.
+pub fn get_task(r: Request, id: str, settings: Settings) -> Reply
+    needs { Accounts, Tasks, std.sys.Clock } fails { ApiError, StoreError } {
+    let task = visible_task(r, id, settings)?
+    // Le dernier exemplaire de `response_format` l'emporte.
+    let format: Option<str> = .None
+    let values: Vec<str> = []
+    for pair in r.query_pairs() {
+        if pair.0 == "response_format" { format = .Some(pair.1.clone()) }
+        if pair.0 == "timestamp_granularities[]" || pair.0 == "timestamp_granularities" { values.push(pair.1.clone()) }
+    }
+    if format is .Some(wanted) { check_reading_format(task.params.mode, wanted)? }
+    let effective: str = format ?? task.response_format.clone()
+    let unknown = values.any { v => v != "word" && v != "segment" }
+    if !values.is_empty() && (effective != "verbose_json" || unknown) {
+        fail ApiError {
+            status: 400,
+            message: "Unsupported timestamp granularities.",
+            param: .Some("timestamp_granularities"),
+        }
+    }
+    let granularities: Option<Vec<str>> = if !values.is_empty() {
+        .Some(values.clone())
+    } else if format is .Some(_) {
+        .Some(["segment"])
+    } else {
+        .None
+    }
+    json_reply(200, task_object(task, format.clone(), granularities.clone())?)
+}
+
+/// Refuse à la lecture un format inconnu, ou que le traitement de la tâche ne sait pas rendre.
+fn check_reading_format(mode: Mode, format: str) fails { ApiError } {
+    // Le traitement brut accepte tous les formats connus : `resolve_mode` refuse les autres.
+    let _ = resolve_mode("", format)?
+    let refused = (mode == .Raw && format == "diarized_json")
+        || (mode == .Clean && format != "json" && format != "text")
+    if refused {
+        fail ApiError {
+            status: 400,
+            message: "The requested format is incompatible with the task's processing mode.",
+            param: .Some("response_format"),
+            code: .Some("incompatible_response_format"),
+        }
+    }
+}
+
+/// `POST /v1/audio/transcriptions/{id}/cancel` : arrête la tâche et rend son objet. L'appel est idempotent et sans effet
+/// sur une tâche finie.
+pub fn cancel_task(r: Request, id: str, app: App) -> Reply needs { World } fails { ApiError, StoreError } {
+    let task = visible_task(r, id, app.settings)?
+    let cancelled = app.runner.cancel(task.id)?
+    // Le ménage a pu l'effacer entre la lecture et l'annulation.
+    let .Some(ended) = move cancelled else { fail task_not_found(id) }
+    json_reply(200, task_object(ended)?)
+}

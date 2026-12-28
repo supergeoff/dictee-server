@@ -13,11 +13,14 @@ pub struct App {
     pub runner: Runner
     /// Vrai dès que le programme doit s'arrêter : les connexions longues se ferment alors.
     pub stopping: std.sync.Atomic<bool>
+    /// Le dossier temporaire du système, où un envoi attend son décodage.
+    pub temp: str
 }
 
-pub fn App.new(settings: Settings) -> App {
+pub fn App.new(settings: Settings, temp: str, tuning: Tuning = Tuning {}) -> App {
     App {
-        settings: settings.clone(), runner: Runner.new(settings), stopping: std.sync.Atomic.new(false),
+        settings: settings.clone(), runner: Runner.new(settings, tuning), stopping: std.sync.Atomic.new(false),
+        temp: temp.clone(),
     }
 }
 
@@ -28,11 +31,13 @@ pub fn App.close(move app: App) {
 }
 
 /// Une adresse connue, avec ce qu'elle porte.
-@derive(Copy)
 enum Route {
     Health,
     Models,
     Web(Page),
+    Transcriptions,
+    Task(str),
+    CancelTask(str),
 }
 
 /// La route d'un chemin et la méthode qu'elle accepte ; `GET` accepte aussi `HEAD`.
@@ -40,11 +45,25 @@ fn route_of(path: str) -> Option<(Route, str)> {
     match path {
         "/health" => .Some((.Health, "GET")),
         "/v1/models" => .Some((.Models, "GET")),
+        "/v1/audio/transcriptions" => .Some((.Transcriptions, "POST")),
         _ => match page_of(path) {
             .Some((page, method)) => .Some((.Web(page), method)),
-            .None => .None,
+            .None => task_route(path),
         },
     }
+}
+
+/// `/v1/audio/transcriptions/{id}` et son `/cancel`.
+fn task_route(path: str) -> Option<(Route, str)> {
+    let prefix = "/v1/audio/transcriptions/"
+    if !path.starts_with(prefix) { return .None }
+    let rest: str = path[prefix.len()..].clone()
+    let at = rest.find("/") ?? rest.len()
+    if at == 0 { return .None }
+    let id: str = rest[0..at].clone()
+    if at == rest.len() { return .Some((.Task(id), "GET")) }
+    let tail: str = rest[at..].clone()
+    if tail == "/cancel" { .Some((.CancelTask(id), "POST")) } else { .None }
 }
 
 /// Répond à une requête. La connexion se ferme ensuite si `c.closing` le dit.
@@ -93,6 +112,9 @@ fn dispatch(mut c: Conn, r: Request, app: App) -> Option<Reply> needs { World } 
         .Health => .Some(json_reply(200, .Obj([("status", .Str("ok"))]))),
         .Models => .Some(list_models(r, app)?),
         .Web(page) => .Some(web_reply(mut c, r, page, app.settings)?),
+        .Transcriptions => transcriptions(mut c, r, app)?,
+        .Task(id) => .Some(get_task(r, id, app.settings)?),
+        .CancelTask(id) => .Some(cancel_task(r, id, app)?),
     }
 }
 

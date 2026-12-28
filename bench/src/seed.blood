@@ -32,5 +32,7 @@ pub fn seed_db(path: str, extra: str) needs { std.sys.Fs } fails { bsqlite.Error
 pub fn run_sql(path: str, script: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_writer(path, "")?
     defer db.close()
+    // Le programme observé peut lire la base au même moment : l'écriture attend son tour.
+    db.set_busy_timeout(std.time.millis(5000))
     let _ = db.exec("pragma foreign_keys = on;$script")?
 }
