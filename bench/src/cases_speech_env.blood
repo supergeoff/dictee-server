@@ -67,6 +67,28 @@ priv fn env_forms(mut b: Bench)
         ("en-tete-de-partie-faux", multipart.clone(), "--$BOUNDARY\r\nsans deux points\r\n\r\nx\r\n--$BOUNDARY--\r\n"),
         ("partie-sans-nom", multipart.clone(), "--$BOUNDARY\r\nContent-Disposition: form-data\r\n\r\nx\r\n--$BOUNDARY--\r\n"),
     ]
+    // Des morceaux de toutes tailles, dont un qui porte la fin du corps avec ses derniers octets.
+    for size in [100u64, 5000, 1000000] {
+        if b.case("ENV-02/corps-en-morceaux-de-$size") {
+            let body = Form.new().field("model", "dictee").file("file", "a.wav", "audio/wav", tone_wav(2000))
+                .field("response_format", "verbose_json").finish()
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_str("POST $TRANSCRIPTIONS HTTP/1.1\r\nHost: banc.test\r\nAuthorization: Bearer $ANNA_KEY\r\nContent-Type: $multipart\r\nTransfer-Encoding: chunked\r\n\r\n")
+            let at: u64 = 0
+            while at < body.len() {
+                let end = std.num.min(at + size, body.len())
+                let length = ""
+                std.text.push_hex_u64(mut length, end - at, 1)
+                bytes.push_str("$length\r\n")
+                bytes.push_bytes(body[at..end])
+                bytes.push_str("\r\n")
+                at = end
+            }
+            bytes.push_str("0\r\n\r\n")
+            raw(mut b, "POST $TRANSCRIPTIONS en morceaux de $size octets, un champ après le fichier", bytes)
+            b.note_seen("asr")
+        }
+    }
     for c in wrong {
         if b.case("ENV-02/${c.0}") {
             b.http(multipart_req(std.bytes.of_str(c.2), c.1, "[type: ${c.1}] ${clip_label(c.2)}"))

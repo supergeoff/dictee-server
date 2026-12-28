@@ -271,6 +271,8 @@ fn answer_speech(mut c: Conn, r: Request, app: App, mut trace: SpeechTrace) -> S
     }
     let profile = effective_profile(stored, app.settings.default_voice)
 
+    if !app.lanes.wait(SPEECH_THREADS) { fail Gone {} }
+    defer app.lanes.give(SPEECH_THREADS)
     // La première phrase précède le statut : une panne du moteur est alors une réponse d'erreur ordinaire.
     let fd = c.fd.borrow()
     let called = std.sys.Clock.now()
@@ -296,22 +298,23 @@ fn answer_speech(mut c: Conn, r: Request, app: App, mut trace: SpeechTrace) -> S
     stream_speech(mut c, params, sentences, voice, move first, mut trace)
 }
 
-/// Ce que la synthèse des phrases suivantes a donné : la panne qui l'a arrêtée et le temps passé dans le moteur.
+/// Ce que la synthèse des phrases suivantes a donné : la panne qui l'a arrêtée.
 struct Fed {
     failure: Option<EngineError> = .None
-    engine_ms: i64 = 0
 }
 
 /// Pose dans `input`, qui a déjà le PCM de la première phrase, celui des suivantes à mesure de leur synthèse, puis le
-/// ferme.
-fn feed_sentences(input: std.sync.Channel<Vec<u8>>, sentences: Vec<str>, voice: str) -> Fed
+/// ferme. Le temps passé dans le moteur s'ajoute à `spent_ms`, même si l'appel est abandonné.
+fn feed_sentences(
+    input: std.sync.Channel<Vec<u8>>, sentences: Vec<str>, voice: str, spent_ms: std.sync.Atomic<i64>,
+) -> Fed
     needs { Synthesizer, std.sys.Clock } {
     let fed = Fed {}
     for i in 1..sentences.len() {
         if std.tasks.scope_cancelled() { break }
         let called = std.sys.Clock.now()
         let said = say_sentence(sentences[i], voice)
-        fed.engine_ms += elapsed_ms(called)
+        let _ = spent_ms.fetch_add(elapsed_ms(called), .AcqRel)
         match move said {
             .Done(pcm) => { let _ = input.try_send(move pcm) },
             .Refused(error) => {
@@ -391,27 +394,26 @@ fn stream_speech(
     let output = std.sync.Channel.unbounded<Vec<u8>>()
     let _ = input.try_send(move first)
     let rate = Synthesizer.sample_rate()
-    let called = std.sys.Clock.now()
+    let spent_ms = std.sync.Atomic.new(0i64)
     let outcome: SpeechOutcome = scope {
-        let feeding = fork { feed_sentences(input, sentences, voice) }
+        let feeding = fork { feed_sentences(input, sentences, voice, spent_ms) }
         let encoding = fork { encode_speech(input, output, params.format, params.speed, rate) }
         if !send_blocks(mut c, output) {
             std.tasks.Task.cancel(move feeding)
             std.tasks.Task.cancel(move encoding)
-            trace.engine_call(called)
             .Left
         } else if !std.tasks.Task.join_ok(move encoding) {
             std.tasks.Task.cancel(move feeding)
             .Streamed(cut("RuntimeError", 500))
         } else {
             let fed = std.tasks.Task.join_ok(move feeding)
-            trace.engine_ms = .Some((trace.engine_ms ?? 0) + fed.engine_ms)
             match fed.failure {
                 .Some(error) => .Streamed(cut(error.class_name(), engine_failure(error).status)),
                 .None => .Streamed(200),
             }
         }
     }
+    trace.engine_ms = .Some((trace.engine_ms ?? 0) + spent_ms.load(.Acquire))
     std.sync.Channel.release(move input)
     std.sync.Channel.release(move output)
     outcome

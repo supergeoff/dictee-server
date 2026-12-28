@@ -115,8 +115,8 @@ bundle TrHost = {
 /// Accepte une connexion et répond à sa requête.
 fn tr_serve_one(listener: std.os.Fd, app: App) needs { World } {
     let .Ok(fd) = move try std.sys.Net.accept(listener) else { return }
-    let .Some(c) = move Conn.open(move fd) else { return }
-    if c.next_request(true) is .Some(request) {
+    let .Some(c) = move Conn.open(move fd, std.bytes.Bytes.new()) else { return }
+    if first_request(mut c) is .Some(request) {
         let _ = try answer(mut c, request, app)
     }
     c.close()

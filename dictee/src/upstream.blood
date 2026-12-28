@@ -138,6 +138,17 @@ pub fn exchange(call: Call) -> Answer
     for h in call.headers { head.push("${h.0}: ${h.1}\r\n") }
     if size > 0 || call.method == "POST" { head.push("content-length: $size\r\n") }
     head.push("\r\n")
+    if (try push_call(mut sock, head, call)) is .Err(e) {
+        if e.timed_out { fail e }
+        // Un service qui refuse l'appel sans lire tout le corps a pu répondre avant de raccrocher.
+        let refused: Option<Answer> = try read_answer(mut sock, call)
+        return refused ?? fail e
+    }
+    read_answer(mut sock, call)?
+}
+
+fn push_call(mut sock: http.Socket, head: str, call: Call)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Unreachable } {
     push(mut sock, std.bytes.of_str(head), call.idle_s)?
     for part in call.body {
         match part {
@@ -145,7 +156,6 @@ pub fn exchange(call: Call) -> Answer
             .File(path) => push_file(mut sock, path, call.idle_s)?,
         }
     }
-    read_answer(mut sock, call)?
 }
 
 fn push(mut sock: http.Socket, bytes: [u8], idle_s: Option<f64>)

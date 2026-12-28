@@ -162,8 +162,8 @@ fn next_heard(heard: std.sync.Channel<Heard>) -> str {
 /// Sert une seule requête par la route de synthèse.
 fn serve_speech(listener: std.os.Fd, app: App, served: std.sync.Channel<bool>) needs { World } {
     let .Ok(fd) = move try std.sys.Net.accept(listener) else { return }
-    let .Some(c) = Conn.open(move fd) else { return }
-    if c.next_request(true) is .Some(request) {
+    let .Some(c) = Conn.open(move fd, std.bytes.Bytes.new()) else { return }
+    if first_request(mut c) is .Some(request) {
         match move try speech_route(mut c, request, app) {
             .Ok(reply) => if move reply is .Some(whole) { let _ = try c.send(whole) },
             .Err(_) => {},

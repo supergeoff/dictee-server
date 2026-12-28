@@ -33,19 +33,7 @@ fn trace_line(t: Trace) -> str {
         .Some(s) => py_fixed(s, 1),
         .None => "-",
     }
-    let engine: str = match t.engine_ms {
-        .Some(n) => "$n",
-        .None => "-",
-    }
-    let llm: str = match t.llm_ms {
-        .Some(n) => "$n",
-        .None => "-",
-    }
-    let mismatch: str = match t.mismatch {
-        .Some(n) => "$n",
-        .None => "-",
-    }
-    "user=${t.user} route=transcriptions model=${t.model} mode=${t.mode} audio_s=$audio engine_ms=$engine llm_ms=$llm decision=${t.decision} mismatch=$mismatch status=${t.status} task=${t.task}"
+    "user=${t.user} route=transcriptions model=${t.model} mode=${t.mode} audio_s=$audio engine_ms=${ms_text(t.engine_ms)} llm_ms=${ms_text(t.llm_ms)} decision=${t.decision} mismatch=${count_text(t.mismatch)} status=${t.status} task=${t.task}"
 }
 
 /// Les champs du formulaire qui pilotent la transcription, une fois validés. `model` est le nom envoyé, vide sans lui.
@@ -198,7 +186,7 @@ fn handle_upload(mut c: Conn, r: Request, app: App, mut trace: Trace) -> Option<
 
     let .Ok(seed) = try std.sys.Random.bytes(12) else { fail unexpected_error("OSError") }
     let scratch = std.path.join(app.temp, "dictee-${std.enc.base64_str(seed, .UrlNoPad)}")
-    std.sys.Fs.make_dir_all(scratch)?
+    std.sys.Fs.create_dir_mode(scratch, 0o700)?
     defer remove_folder(scratch)
     let source = std.path.join(scratch, "upload")
 
@@ -262,20 +250,15 @@ enum Waited {
 }
 
 /// Attend la fin de la tâche, tant que le client `fd` reste là.
-fn task_end(runner: Runner, id: str, fd: std.os.Fd) -> Waited
-    needs { Tasks, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
-    race {
-        match move try runner.wait(id) {
-            .Ok(found) => match move found {
-                .Some(task) => .Ended(task),
-                .None => .Left,
-            },
-            .Err(_) => .Broken,
+fn task_end(runner: Runner, id: str, fd: std.os.Fd) -> Waited needs { Tasks, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let .Ok(poll) = move try watch(fd) else { return .Left }
+    defer unwatch(mut poll)
+    match move try (runner.wait(id) { => has_left(mut poll) }) {
+        .Ok(found) => match move found {
+            .Some(task) => .Ended(task),
+            .None => .Left,
         },
-        {
-            wait_gone(fd)
-            .Left
-        },
+        .Err(_) => .Broken,
     }
 }
 
@@ -338,7 +321,8 @@ struct DeltaFeed {
     mismatches: u64 = 0
 }
 
-/// Le delta d'un texte partiel. Le premier morceau d'une phrase perd ses espaces de tête.
+/// Le delta d'un texte partiel. Le premier morceau d'une phrase perd ses espaces de tête. CrispASR n'en rend pas pour un
+/// fichier : seul un autre moteur passerait par ici, et les règles des comportements SSE-03 à SSE-05 sont prêtes pour lui.
 priv fn feed_partial(mut feed: DeltaFeed, text: str) -> Option<str> {
     if !feed.item.is_empty() { return next_delta(mut feed, text.clone()) }
     let kept = py_strip(text)
@@ -418,6 +402,8 @@ fn stream_transcription(
         instructions: profile.instructions.clone(),
         ticket,
     }
+    if !app.lanes.wait(STREAM_THREADS) { fail Gone {} }
+    defer app.lanes.give(STREAM_THREADS)
     let items = std.sync.Channel.unbounded<StreamItem>()
     let answered: Result<Option<Reply>, Gone> = scope {
         let running = fork { recognize(app, job, items) }

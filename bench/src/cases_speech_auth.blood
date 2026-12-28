@@ -97,6 +97,8 @@ priv fn auth_routes(mut b: Bench)
         ("post-inconnu", "POST", "/inconnu"), ("barre-en-trop", "GET", "/v1/models/"), ("barre-sur-health", "GET", "/health/"),
         ("tache-sans-identifiant", "GET", "/v1/audio/transcriptions/"), ("cle-non-entiere", "POST", "/keys/abc/revoke"),
         ("realtime-en-http", "GET", "/v1/realtime"),
+        ("barre-et-fin-de-ligne", "GET", "/v1/audio/transcriptions/a%0d%0aSet-Cookie:%20session=x%0d%0aX:%20/"),
+        ("barre-et-accents", "GET", "/v1/audio/transcriptions/%C3%A9%20b,c;d'(e)~%7B%22%7C%5C%5E%60%25/?q=%0d%C3%A9+%22"),
     ]
     for c in unknown {
         if b.case("AUTH-09/${c.0}") { b.http(Req { method: c.1.clone(), path: c.2.clone() }) }

@@ -38,12 +38,6 @@ fn sentence_end(line: Vec<u32>, at: u64) -> Option<u64> {
     found
 }
 
-fn text_between(chars: Vec<u32>, from: u64, to: u64) -> str {
-    let out = ""
-    for i in from..to { out.push_scalar(chars[i]) }
-    out
-}
-
 /// Les parties de `text` après chaque virgule (`level` 0) ou après chaque espace ou tabulation (`level` 1).
 fn parts_after(text: str, level: u64) -> Vec<str> {
     let parts: Vec<str> = []
@@ -74,7 +68,7 @@ fn fit(text: str, max_chars: u64, level: u64, mut out: Vec<str>) {
         let from: u64 = 0
         while from < chars.len() {
             let to = std.num.min(from + max_chars, chars.len())
-            let piece = py_strip(text_between(chars, from, to))
+            let piece = py_strip(text_of_range(chars, from, to))
             if !piece.is_empty() { out.push(piece.clone()) }
             from = to
         }
@@ -133,14 +127,14 @@ pub fn split_sentences(text: str, max_chars: u64) -> Vec<str> {
         let at: u64 = 0
         while at < line.len() {
             if sentence_end(line, at) is .Some(end) {
-                fit(text_between(line, start, end), max_chars, 0, mut sentences)
+                fit(text_of_range(line, start, end), max_chars, 0, mut sentences)
                 start = end
                 at = end
             } else {
                 at += 1
             }
         }
-        fit(text_between(line, start, line.len()), max_chars, 0, mut sentences)
+        fit(text_of_range(line, start, line.len()), max_chars, 0, mut sentences)
     }
     attach_silent(sentences)
 }

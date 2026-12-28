@@ -3,12 +3,8 @@ namespace dictee
 
 /// Le port d'écoute, sur toutes les adresses de la machine.
 const PORT: u16 = 8000
-/// Les connexions servies en même temps ; les suivantes attendent leur tour.
-const CONNECTIONS: u64 = 200
 /// Le délai laissé aux requêtes en cours à l'arrêt, plus court que celui de Docker.
 const GRACE_NS: u64 = 20_000_000_000
-/// Le jeton de l'écoute dans la surveillance ; aucun descripteur de connexion ne porte ce numéro.
-const LISTENING: u64 = 1
 
 pub fn main() -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random,
@@ -48,7 +44,7 @@ pub fn main() -> u8 needs {
         WebCache.Memory,
         OpenaiSpeech(settings.tts_url.clone(), rate, settings.tts_max_concurrent, SpeechRetry {}),
     } {
-        let app = App.new(settings, std.sys.temp_dir())
+        let app = App.new(settings, std.sys.temp_dir(), Tuning { short_workers: short_task_workers() })
         // La reprise passe avant la première requête.
         let code: u8 = if (try app.runner.resume()) is .Err(e) {
             std.sys.Stdio.eprintln("startup error: the database cannot be read (${e.cause})")
@@ -87,20 +83,21 @@ fn serve(app: App) -> u8 needs { World, std.sys.Signals } {
         std.sys.Net.close_quiet(move listener)
         return 1
     }
-    let queue = std.sync.Channel.unbounded<std.os.Fd>()
+    let ready = std.sync.Channel.unbounded<Guest>()
+    let back = std.sync.Channel.unbounded<Guest>()
     let busy = std.sync.Atomic.new(0u64)
     // `Task.cancel` annule toute la portée de sa tâche : les connexions, le lanceur et l'écoute ont chacun la leur.
     let code: u8 = scope {
-        // `run_workers` ne fait tourner que 64 travailleurs à la fois.
+        // `run_workers` ne fait tourner que 64 travailleurs à la fois : deux groupes en font davantage.
         let serving = fork {
-            std.tasks.run_workers(CONNECTIONS / 50) { _i =>
-                std.tasks.run_workers(50) { _j => work(queue, app, busy) }
+            std.tasks.run_workers(2) { _i =>
+                std.tasks.run_workers(request_workers() / 2) { _j => work(ready, back, app, busy) }
             }
         }
         let code: u8 = scope {
             let running = fork { app.runner.serve() }
             let caught: Option<Option<std.sys.Signal>> = scope {
-                let accepting = fork { accept_all(listener, queue) }
+                let accepting = fork { receive_guests(listener, ready, back) }
                 let caught: Option<Option<std.sys.Signal>> = try std.sys.Signals.wait(signals, .None)
                 app.stopping.store(true, .Release)
                 std.tasks.Task.cancel(move accepting)
@@ -117,12 +114,13 @@ fn serve(app: App) -> u8 needs { World, std.sys.Signals } {
             std.tasks.Task.cancel(move running)
             if caught is .Some(.Some(.Int)) { 130 } else { 143 }
         }
-        std.sync.Channel.close(queue)
+        std.sync.Channel.close(ready)
         std.tasks.Task.cancel(move serving)
         code
     }
     let _ = try std.sys.Signals.close(move signals)
-    std.sync.Channel.close_drain(move queue) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sync.Channel.close_drain(move ready) { move guest => guest.dismiss() }
+    std.sync.Channel.close_drain(move back) { move guest => guest.dismiss() }
     let _ = std.sync.Atomic.into_inner(move busy)
     // Comme uvicorn, le programme se renvoie le signal une fois arrêté. Un PID 1, qui l'ignore, sort avec `code`.
     let number: i32 = if code == 130 { 2 } else { 15 }
@@ -130,76 +128,22 @@ fn serve(app: App) -> u8 needs { World, std.sys.Signals } {
     code
 }
 
-/// Accepte les connexions et confie à la file celles qui ont commencé à envoyer. Une connexion muette attend ici sans
-/// prendre de travailleur, et se ferme au bout de `IO_NS`.
-fn accept_all(listener: std.os.Fd, queue: std.sync.Channel<std.os.Fd>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
-    let .Ok(poll) = move try watch(listener) else { return }
-    // Les connexions muettes, avec l'heure de leur fermeture.
-    let silent = Map.new<u64, u64>()
-    let events: Vec<std.sys.PollEvent> = []
+/// Sert une connexion après l'autre. Une connexion qui n'a pas fini d'envoyer sa prochaine requête retourne attendre.
+fn work(
+    ready: std.sync.Channel<Guest>, back: std.sync.Channel<Guest>, app: App, busy: std.sync.Atomic<u64>,
+) needs { World } {
     loop {
-        if std.tasks.scope_cancelled() { break }
-        let _ = try std.sys.Poll.wait(mut poll, mut events, .Some(1_000_000_000))
-        for e in events {
-            if e.token.raw == LISTENING {
-                accept_ready(listener, mut poll, mut silent)
-            } else if silent.remove(e.token.raw) is .Some(_) {
-                let _ = try std.sys.Poll.deregister(mut poll, e.token.raw.to_i32())
-                match move queue.send(std.os.from_raw(e.token.raw.to_i32())) {
-                    .Ok(_) => {},
-                    .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
-                    .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
-                }
-            }
-        }
-        let now = std.sys.Clock.now()
-        for raw in silent.keys() {
-            if (silent.lookup(raw) ?? now) <= now { drop_silent(mut silent, raw) }
-        }
-    }
-    for raw in silent.keys() { drop_silent(mut silent, raw) }
-    unwatch(mut poll)
-}
-
-fn drop_silent(mut silent: Map<u64, u64>, raw: u64) needs { std.sys.Net } {
-    let _ = silent.remove(raw)
-    // La fermeture retire aussi la connexion de la surveillance.
-    std.sys.Net.close_quiet(std.os.from_raw(raw.to_i32()))
-}
-
-/// Accepte tout ce qui attend, et surveille chaque connexion sous le numéro de son descripteur.
-fn accept_ready(listener: std.os.Fd, mut poll: std.sys.Poller, mut silent: Map<u64, u64>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
-    loop {
-        match move try std.sys.Net.accept(listener) {
-            .Ok(fd) => {
-                let raw = std.os.into_raw(move fd)
-                silent.insert(raw.to_u64(), std.sys.Clock.now() + IO_NS)
-                let watched = try std.sys.Poll.register(
-                    mut poll, raw, std.sys.Token { raw: raw.to_u64() }, std.sys.Interest.of(.Readable),
-                )
-                if watched.is_err() { drop_silent(mut silent, raw.to_u64()) }
-            },
-            .Err(e) => {
-                // Une connexion déjà partie, ou plus de descripteur libre : on réessaie sans boucler à vide.
-                if !(e.kind is .WouldBlock) { let _ = try std.tasks.sleep(std.time.millis(20)) }
-                return
-            },
-        }
-    }
-}
-
-/// Sert une connexion après l'autre.
-fn work(queue: std.sync.Channel<std.os.Fd>, app: App, busy: std.sync.Atomic<u64>)
-    needs { World } {
-    loop {
-        match move try queue.recv() {
-            .Ok(fd) => {
-                match move Conn.open(move fd) {
+        match move try ready.recv() {
+            .Ok(guest) => {
+                let Guest { raw, rx } = move guest
+                match move Conn.open(std.os.from_raw(raw), move rx) {
                     .Some(c) => {
                         converse(mut c, app, busy)
-                        c.close()
+                        if c.waiting && !app.stopping.load(.Acquire) {
+                            let _ = back.send(c.release())
+                        } else {
+                            c.close()
+                        }
                     },
                     .None => {},
                 }
@@ -211,10 +155,8 @@ fn work(queue: std.sync.Channel<std.os.Fd>, app: App, busy: std.sync.Atomic<u64>
 
 /// Répond aux requêtes d'une connexion, l'une après l'autre.
 fn converse(mut c: Conn, app: App, busy: std.sync.Atomic<u64>) needs { World } {
-    let first = true
     loop {
-        let .Some(request) = c.next_request(first) else { return }
-        first = false
+        let .Some(request) = c.next_request() else { return }
         let _ = busy.fetch_add(1, .AcqRel)
         if app.stopping.load(.Acquire) { c.closing = true }
         let sent = (try answer(mut c, request, app)).is_ok()

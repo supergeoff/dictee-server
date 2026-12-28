@@ -134,6 +134,12 @@ pub fn realtime(mut c: Conn, r: Request, app: App, limits: LiveLimits) needs { L
             return
         },
     }
+    if !app.lanes.take(LIVE_THREADS) {
+        live_line("-", 0.0, 0, "overloaded")
+        c.send(engine_failure(.Overloaded).reply())?
+        return
+    }
+    defer app.lanes.give(LIVE_THREADS)
     if !c.accept_ws(r, "") { return }
     let link = LiveLink { writer: WsWriter.new(), commands: std.sync.Channel.unbounded<LiveCommand>() }
     let state = LiveState {
@@ -146,7 +152,7 @@ pub fn realtime(mut c: Conn, r: Request, app: App, limits: LiveLimits) needs { L
     let refused: Option<LiveEnd> = match refusal {
         .Some(error) => {
             let status: str = (error.code ?? "invalid_api_key").clone()
-            .Some(LiveEnd { status, error: .Some(copy_error(error)), close_code: .Some(1008) })
+            .Some(LiveEnd { status, error: .Some(error.clone()), close_code: .Some(1008) })
         },
         .None => match caller {
             .Some(found) => {
@@ -167,16 +173,6 @@ pub fn realtime(mut c: Conn, r: Request, app: App, limits: LiveLimits) needs { L
     let LiveLink { writer, commands } = move link
     writer.release()
     std.sync.Channel.release(move commands)
-}
-
-fn copy_error(e: ApiError) -> ApiError {
-    ApiError {
-        status: e.status,
-        message: e.message.clone(),
-        kind: e.kind.clone(),
-        code: e.code.clone(),
-        param: e.param.clone(),
-    }
 }
 
 fn random_hex(bytes: u64) -> str needs { std.sys.Random } {
@@ -280,7 +276,7 @@ fn converse_live(
         let status = ""
         let closed_by_client = false
         scope {
-            let engine = fork { run_sessions(link.commands, events) }
+            let engine = fork { run_sessions(link.commands, events, app.lanes) }
             let (end, gone) = drive(fd, link, mut state, events, app, limits)
             closed_by_client = gone
             finish_live(fd, link, mut state, end)
@@ -336,12 +332,16 @@ fn read_client(
 
 /// Mène les sessions du moteur, une après l'autre, et confie leurs réponses à la route. Une session qui n'accepte qu'un
 /// commit se ferme après son `Committed`.
-fn run_sessions(commands: std.sync.Channel<LiveCommand>, events: std.sync.Channel<LiveEvent>)
+fn run_sessions(commands: std.sync.Channel<LiveCommand>, events: std.sync.Channel<LiveEvent>, lanes: Lanes)
     needs { LiveTranscriber, std.tasks.Tasks } {
     let many = LiveTranscriber.many_commits()
     loop {
         let .Ok(command) = move try commands.recv() else { return }
         let .Open(options) = move command else { continue }
+        if !lanes.take(LIVE_SESSION_THREADS) {
+            let _ = events.send(.Engine(.Failed(.Overloaded)))
+            continue
+        }
         let input = std.sync.Channel.unbounded<LiveIn>()
         let output = std.sync.Channel.unbounded<LiveOut>()
         scope {
@@ -355,6 +355,7 @@ fn run_sessions(commands: std.sync.Channel<LiveCommand>, events: std.sync.Channe
             std.tasks.Task.cancel(move pumping)
             std.tasks.Task.cancel(move session)
         }
+        lanes.give(LIVE_SESSION_THREADS)
         std.sync.Channel.close_drain(move input) { move _ => {} }
         std.sync.Channel.close_drain(move output) { move _ => {} }
     }

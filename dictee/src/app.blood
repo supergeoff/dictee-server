@@ -15,17 +15,20 @@ pub struct App {
     pub stopping: std.sync.Atomic<bool>
     /// Le dossier temporaire du système, où un envoi attend son décodage.
     pub temp: str
+    /// Les fils que les usages lourds se partagent.
+    pub lanes: Lanes
 }
 
-pub fn App.new(settings: Settings, temp: str, tuning: Tuning = Tuning {}) -> App {
+pub fn App.new(settings: Settings, temp: str, tuning: Tuning = Tuning {}) -> App needs { std.tasks.Tasks } {
     App {
         settings: settings.clone(), runner: Runner.new(settings, tuning), stopping: std.sync.Atomic.new(false),
-        temp: temp.clone(),
+        temp: temp.clone(), lanes: Lanes.new(),
     }
 }
 
 pub fn App.close(move app: App) {
-    let App { runner, stopping, .. } = move app
+    let App { runner, stopping, lanes, .. } = move app
+    lanes.close()
     runner.close()
     let _ = std.sync.Atomic.into_inner(move stopping)
 }
@@ -124,7 +127,22 @@ fn dispatch(mut c: Conn, r: Request, app: App) -> Option<Reply> needs { World } 
 /// Le renvoi vers la même adresse, avec ou sans barre finale.
 fn slash_redirect(r: Request, path: str) -> Reply {
     let query = if r.query.is_empty() { "" } else { "?${r.query}" }
-    Reply { status: 307, headers: [("location", "http://${r.header("host") ?? ""}$path$query")] }
+    Reply { status: 307, headers: [("location", quote_url("http://${r.header("host") ?? ""}$path$query"))] }
+}
+
+/// Une adresse dont tout caractère qu'une adresse ne porte pas tel quel est écrit `%XX`.
+fn quote_url(text: str) -> str {
+    let kept = std.bytes.of_str(":/%#?=@[]!$&'()*+,;_.-~")
+    let out = ""
+    for b in std.bytes.of_str(text) {
+        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || kept.contains(b) {
+            out.push_scalar(b.to_u32())
+        } else {
+            out.push("%")
+            out.push(std.text.upper(std.enc.hex_str([b])))
+        }
+    }
+    out
 }
 
 fn list_models(r: Request, app: App) -> Reply needs { Accounts } fails { ApiError, StoreError } {

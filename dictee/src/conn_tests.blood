@@ -1,0 +1,74 @@
+/// Les tests de la lecture des requêtes sur une vraie connexion locale.
+namespace dictee
+
+bundle WireHost = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live }
+
+/// La prochaine requête, une fois sa tête entière reçue : dans le programme, la salle d'attente s'en charge.
+fn first_request(mut c: Conn) -> Option<Request> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for _i in 0..200 {
+        let got = c.next_request()
+        if got is .Some(_) || !c.waiting { return got }
+        c.waiting = false
+    }
+    .None
+}
+
+/// Envoie `sent` à une connexion neuve, puis rend ce que `reading` en a lu. `sent` part en un seul envoi.
+fn over_wire<T>(sent: str, reading: |mut Conn| -> T) -> Option<T>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let any: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(2130706433), port: 0 }
+    let listener = std.sys.Net.listen(any, .{ backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let client = std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr.from_bits(2130706433), port }, .None)?
+    defer std.sys.Net.close_quiet(move client)
+    std.sys.Net.send(client, std.bytes.of_str(sent))?
+    let fd = std.sys.Net.accept(listener)?
+    let .Some(c) = move Conn.open(move fd, std.bytes.Bytes.new()) else { return .None }
+    defer c.close()
+    .Some(reading(mut c))
+}
+
+fn described(mut c: Conn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(r) = first_request(mut c) else { return "-" }
+    "${r.method} ${r.path} ${r.headers.len()}"
+}
+
+test "une méthode inconnue sans aucun en-tête se lit comme les autres" {
+    provide { WireHost } {
+        assert (try over_wire("FOO / HTTP/1.1\r\n\r\n", described)) == .Ok(.Some("FOO / 0"))
+        assert (try over_wire("FOO /a HTTP/1.1\r\nHost: x\r\n\r\n", described)) == .Ok(.Some("FOO /a 1"))
+        assert (try over_wire("FOO / HTTP/1.1A\nHost::%x\r\n\r\n", described)) is .Ok(_)
+    }
+}
+
+test "une tête abîmée à n'importe quel endroit ne fait jamais tomber la connexion" {
+    provide { WireHost } {
+        let whole = "PATCH /a?b=%zz HTTP/1.1\r\nHost: x\r\nA: b\r\n\r\n"
+        for at in 0..whole.len() {
+            for put in ["", "\r\n", ":", " ", "%", "\0"] {
+                let sent = "${whole[0..at]}$put${whole[at + 1..]}\r\n\r\n"
+                assert (try over_wire(sent, described)) is .Ok(_)
+            }
+        }
+    }
+}
+
+test "le corps en morceaux rend ses derniers octets avant de dire sa fin" {
+    let sent = "POST / HTTP/1.1\r\nHost: x\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"
+    provide { WireHost } {
+        let got = try over_wire(sent) { mut c =>
+            let _ = first_request(mut c)
+            let seen = std.bytes.Bytes.new()
+            let more: Option<bool> = try c.read_body(mut seen)
+            let after: Option<bool> = try c.read_body(mut seen)
+            "${more ?? false} ${std.text.from_utf8_lossy(seen)} ${after ?? true}"
+        }
+        assert got == .Ok(.Some("true abcde false"))
+    }
+}
+
+test "la valeur d'un en-tête ne peut pas en commencer un autre" {
+    assert one_line("a\r\nSet-Cookie: b\0") == "aSet-Cookie: b"
+    assert quote_url("http://h/a\r\nX: é b?c=%0d") == "http://h/a%0D%0AX:%20%C3%A9%20b?c=%0d"
+}

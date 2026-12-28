@@ -54,11 +54,6 @@ pub fn Settings.tasks_dir(s: Settings) -> str {
     std.path.join(std.path.parent(s.db_path) ?? ".", "tasks")
 }
 
-/// La taille maximale d'un envoi, en octets.
-pub fn Settings.max_upload(s: Settings) -> i64 {
-    s.max_upload_mb * 1_048_576
-}
-
 /// La durée de conservation, en secondes.
 pub fn Settings.retention_s(s: Settings) -> f64 {
     s.task_retention_hours * 3600.0

@@ -64,6 +64,13 @@ pub fn write_fd(fd: std.os.Fd, mut poll: std.sys.Poller, bytes: std.bytes.Bytes,
     }
 }
 
+/// Dit si l'autre côté a raccroché, sans attendre et sans rien lire.
+pub fn has_left(mut poll: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = []
+    if (try std.sys.Poll.wait(mut poll, mut events, .Some(0))).is_err() { return true }
+    events.any { e => e.hangup || e.error }
+}
+
 /// Rend la main quand l'autre côté raccroche, ou quand la tâche est annulée. Rien n'est lu : ce que le client envoie
 /// d'avance reste pour la connexion.
 pub fn wait_gone(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {

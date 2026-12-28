@@ -146,14 +146,12 @@ pub fn Runner.settle(r: Runner, task: Task) needs { std.tasks.Tasks } {
 pub fn Runner.submit(r: Runner, task: Task, ticket: Option<u64>) {
     let long = r.is_long(task.duration)
     let id: str = task.id.clone()
-    let accepted = r.board.with { mut b =>
+    r.board.with { mut b =>
         let refused = b.stopping || b.jobs.contains(id)
         if refused || !long {
             if ticket is .Some(spare) { drop_place(mut b, spare) }
         }
-        if refused {
-            false
-        } else {
+        if !refused {
             let place: Option<u64> = if !long {
                 .None
             } else if ticket is .Some(kept) {
@@ -163,23 +161,22 @@ pub fn Runner.submit(r: Runner, task: Task, ticket: Option<u64>) {
             }
             if place is .Some(p) { b.line.push(p) }
             b.jobs.insert(id.clone(), Job { ticket: place })
-            true
-        }
-    }
-    if accepted {
-        // Une file fermée garde la tâche pour le prochain démarrage.
-        if long {
-            let _ = r.long.send(move id)
-        } else {
-            let _ = r.short.send(move id)
+            // La tâche entre dans la file dans l'ordre où sa place y est entrée : l'unique travailleur des audios longs
+            // attendrait sinon le tour d'une tâche qui est derrière lui. Une file fermée la garde pour le prochain
+            // démarrage.
+            let _ = if long { r.long.send(id.clone()) } else { r.short.send(id.clone()) }
         }
     }
 }
 
 /// Attend la fin d'une tâche et la rend telle que la base la garde, une fois son audio effacé. Rend `None` pour une
 /// tâche inconnue ou effacée, et quand l'appelant est annulé : une tâche laissée par l'arrêt ne finit jamais.
-pub fn Runner.wait(r: Runner, id: str) -> Option<Task> needs { Tasks, std.tasks.Tasks } fails { StoreError } {
+///
+/// L'attente s'arrête aussi quand `left` rend vrai.
+pub fn Runner.wait(r: Runner, id: str, left: || -> bool) -> Option<Task>
+    needs { Tasks, std.tasks.Tasks } fails { StoreError } {
     loop {
+        if left() { return .None }
         if !has_job(r, id) {
             let found = Tasks.find(id)?
             let .Some(task) = move found else { return .None }
@@ -208,11 +205,18 @@ enum Holder {
 /// Annule la tâche et rend son état, ou `None` pour une tâche inconnue. Une tâche finie reste telle quelle. Au retour,
 /// le travail est arrêté, l'audio effacé et la place rendue.
 pub fn Runner.cancel(r: Runner, id: str) -> Option<Task> needs { TaskWorld } fails { StoreError } {
-    let found = Tasks.find(id)?
-    let .Some(before) = move found else { return .None }
     let now = now_unix()
+    if claim(r, id) {
+        // Aucun travailleur ne tient la tâche : elle est finie, inconnue, ou reste d'un arrêt.
+        defer forget(r, id)
+        let found = Tasks.find(id)?
+        let .Some(before) = move found else { return .None }
+        if before.status.is_final() { return .Some(before) }
+        let record = Tasks.cancel(id, now, expiry(r, now))?
+        conclude(r, id, record, RunStats {})
+        return record
+    }
     let record = Tasks.cancel(id, now, expiry(r, now))?
-    if before.status.is_final() { return record }
     let holder: Holder = r.board.with { mut b =>
         match b.jobs.lookup(id) {
             .Some(job) => {
@@ -226,7 +230,8 @@ pub fn Runner.cancel(r: Runner, id: str) -> Option<Task> needs { TaskWorld } fai
                     .Canceller
                 }
             },
-            .None => .Canceller,
+            // Le travailleur vient de la terminer, et a écrit sa ligne.
+            .None => .Worker,
         }
     }
     match holder {
@@ -238,6 +243,15 @@ pub fn Runner.cancel(r: Runner, id: str) -> Option<Task> needs { TaskWorld } fai
         },
     }
     record
+}
+
+/// Prend une tâche que personne ne tient. Rend faux si elle est déjà en file ou en cours.
+fn claim(r: Runner, id: str) -> bool {
+    r.board.with { mut b =>
+        if b.jobs.contains(id) { return false }
+        b.jobs.insert(id.clone(), Job { ticket: .None, running: true, cancelled: true })
+        true
+    }
 }
 
 /// Ce que la fin d'une tâche laisse à faire : effacer son audio, écrire sa ligne, puis la rendre à ceux qui l'attendent.

@@ -1,0 +1,119 @@
+/// La salle d'attente des connexions : celles qui n'ont pas encore envoyé une tête de requête entière attendent ici, sans
+/// prendre de travailleur. Un client muet ou lent ne retarde donc personne.
+namespace dictee
+
+/// Le jeton de l'écoute dans la surveillance ; aucun descripteur de connexion ne porte ce numéro.
+const LISTENING: u64 = 1
+/// Une connexion reste ouverte ce temps entre deux requêtes, comme avec uvicorn.
+const KEEP_ALIVE_NS: u64 = 5_000_000_000
+/// Un client a ce temps pour envoyer toute la tête d'une requête.
+const HEAD_NS: u64 = 120_000_000_000
+/// Le rythme auquel les connexions rendues par les travailleurs reviennent ici.
+const LOBBY_TICK_NS: u64 = 50_000_000
+
+/// Une connexion sans travailleur : son descripteur et ce qu'elle a déjà envoyé.
+pub struct Guest {
+    pub raw: i32
+    pub rx: std.bytes.Bytes
+}
+
+/// Une connexion qui attend, l'avancement de la lecture de sa tête et l'heure de sa fermeture.
+struct Seat {
+    rx: std.bytes.Bytes
+    scan: u64 = 0
+    until: u64
+}
+
+pub fn Guest.dismiss(g: Guest) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(g.raw))
+}
+
+/// Accepte les connexions, attend la tête de leur requête et les confie à `ready`. Celles que les travailleurs rendent par
+/// `back` attendent ici la requête suivante.
+pub fn receive_guests(listener: std.os.Fd, ready: std.sync.Channel<Guest>, back: std.sync.Channel<Guest>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let .Ok(poll) = move try watch(listener) else { return }
+    let seats = Map.new<u64, Seat>()
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        if std.tasks.scope_cancelled() { break }
+        let _ = try std.sys.Poll.wait(mut poll, mut events, .Some(LOBBY_TICK_NS))
+        for e in events {
+            if e.token.raw == LISTENING {
+                accept_guests(listener, mut poll, mut seats)
+            } else {
+                hear_guest(e.token.raw, mut poll, mut seats, ready)
+            }
+        }
+        while back.try_recv().ok() is .Some(guest) {
+            let wait = if guest.rx.is_empty() { KEEP_ALIVE_NS } else { HEAD_NS }
+            seat_guest(guest.raw, guest.rx.clone(), wait, mut poll, mut seats)
+        }
+        let now = std.sys.Clock.now()
+        for raw in seats.keys() {
+            if seats.lookup(raw) is .Some(seat) {
+                if seat.until <= now { drop_guest(mut seats, raw) }
+            }
+        }
+    }
+    for raw in seats.keys() { drop_guest(mut seats, raw) }
+    unwatch(mut poll)
+}
+
+fn drop_guest(mut seats: Map<u64, Seat>, raw: u64) needs { std.sys.Net } {
+    let _ = seats.remove(raw)
+    // La fermeture retire aussi la connexion de la surveillance.
+    std.sys.Net.close_quiet(std.os.from_raw(raw.to_i32()))
+}
+
+/// Surveille une connexion sous le numéro de son descripteur.
+fn seat_guest(
+    raw: i32, move rx: std.bytes.Bytes, wait: u64, mut poll: std.sys.Poller, mut seats: Map<u64, Seat>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    seats.insert(raw.to_u64(), Seat { rx: move rx, until: std.sys.Clock.now() + wait })
+    let watched = try std.sys.Poll.register(
+        mut poll, raw, std.sys.Token { raw: raw.to_u64() }, std.sys.Interest.of(.Readable),
+    )
+    if watched.is_err() { drop_guest(mut seats, raw.to_u64()) }
+}
+
+/// Lit ce qu'une connexion envoie. Une tête entière, ou refusée, part chez un travailleur, qui y répond.
+fn hear_guest(raw: u64, mut poll: std.sys.Poller, mut seats: Map<u64, Seat>, ready: std.sync.Channel<Guest>)
+    needs { std.sys.Net, std.sys.Poll } {
+    let .Some(seat) = move seats.remove(raw) else { return }
+    let fd = std.os.from_raw(raw.to_i32())
+    let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut seat.rx, 65536)
+    let kept = std.os.into_raw(move fd)
+    let gone = match got {
+        .Ok(count) => count == 0,
+        .Err(e) => !(e.kind is .WouldBlock),
+    }
+    if gone {
+        std.sys.Net.close_quiet(std.os.from_raw(kept))
+        return
+    }
+    if http.next_head(seat.rx, mut seat.scan, HEAD_LIMITS) is .More {
+        seats.insert(raw, move seat)
+        return
+    }
+    let _ = try std.sys.Poll.deregister(mut poll, kept)
+    let Seat { rx, .. } = move seat
+    if ready.send(Guest { raw: kept, rx: move rx }).is_err() { std.sys.Net.close_quiet(std.os.from_raw(kept)) }
+}
+
+fn accept_guests(listener: std.os.Fd, mut poll: std.sys.Poller, mut seats: Map<u64, Seat>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        match move try std.sys.Net.accept(listener) {
+            .Ok(fd) => {
+                let _ = try std.sys.Net.set_nonblocking(fd, true)
+                seat_guest(std.os.into_raw(move fd), std.bytes.Bytes.new(), HEAD_NS, mut poll, mut seats)
+            },
+            .Err(e) => {
+                // Une connexion déjà partie, ou plus de descripteur libre : on réessaie sans boucler à vide.
+                if !(e.kind is .WouldBlock) { let _ = try std.tasks.sleep(std.time.millis(20)) }
+                return
+            },
+        }
+    }
+}

@@ -177,7 +177,7 @@ fn rn_until_calls(count: u64) needs { RnControl, std.tasks.Tasks } {
 }
 
 fn rn_waited(r: Runner, id: str) -> str needs { Tasks, std.tasks.Tasks } {
-    let found: Option<Option<Task>> = try r.wait(id)
+    let found: Option<Option<Task>> = try (r.wait(id) { => false })
     match found {
         .Some(.Some(t)) => "${t.status.name()}:${t.error_code ?? "-"}",
         _ => "?",

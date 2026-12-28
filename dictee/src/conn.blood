@@ -2,13 +2,16 @@
 namespace dictee
 
 /// La plus longue tête de requête lue et son nombre d'en-têtes.
-const HEAD_LIMITS: http.ConnLimits = http.ConnLimits { max_head: 65_536, max_headers: 1000 }
+pub const HEAD_LIMITS: http.ConnLimits = http.ConnLimits { max_head: 65_536, max_headers: 1000 }
 /// Un client qui envoie encore après une réponse définitive a ce temps pour finir et la lire.
 const DRAIN_NS: u64 = 10_000_000_000
-/// Une connexion reste ouverte ce temps sans requête, comme avec uvicorn.
-const KEEP_ALIVE_NS: u64 = 5_000_000_000
-/// Un client a ce temps pour envoyer la suite d'une requête commencée, ou pour lire une réponse.
+/// Un travailleur attend ce temps la requête suivante, avant de rendre la connexion à la salle d'attente.
+const LINGER_NS: u64 = 50_000_000
+/// Un client a ce temps pour lire une réponse entière.
 pub const IO_NS: u64 = 120_000_000_000
+/// Un client qui marque une pause pendant un envoi ou une réponse au fil de l'eau a ce temps pour reprendre. Son départ se
+/// voit bien avant.
+const PAUSE_NS: u64 = 3_600_000_000_000
 const READ_BYTES: u64 = 65536
 
 pub linear struct Conn {
@@ -27,20 +30,24 @@ pub linear struct Conn {
     silent: bool
     /// Vrai si la connexion doit se fermer après la réponse.
     pub closing: bool
+    /// Vrai si le client n'a pas encore envoyé toute la tête de sa prochaine requête.
+    pub waiting: bool
 }
 
-pub fn Conn.open(move fd: std.os.Fd) -> Option<Conn> needs { std.sys.Net, std.sys.Poll } {
+/// Ouvre la connexion `fd`, dont `rx` porte ce qui est déjà lu.
+pub fn Conn.open(move fd: std.os.Fd, move rx: std.bytes.Bytes) -> Option<Conn> needs { std.sys.Net, std.sys.Poll } {
     match move try watch(fd) {
         .Ok(poll) => .Some(Conn {
             fd: move fd,
             poll: move poll,
-            rx: std.bytes.Bytes.new(),
+            rx: move rx,
             left: 0,
             chunks: .None,
             expects_continue: false,
             answered: false,
             silent: false,
             closing: false,
+            waiting: false,
         }),
         .Err(_) => {
             std.sys.Net.close_quiet(move fd)
@@ -63,6 +70,13 @@ pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock
     let Conn { fd, poll, .. } = move c
     unwatch(mut poll)
     std.sys.Net.close_quiet(move fd)
+}
+
+/// Rend la connexion sans la fermer, avec ce qu'elle a déjà envoyé.
+pub fn Conn.release(move c: Conn) -> Guest needs { std.sys.Poll } {
+    let Conn { fd, poll, rx, .. } = move c
+    unwatch(mut poll)
+    Guest { raw: std.os.into_raw(move fd), rx: move rx }
 }
 
 fn span_text(rx: std.bytes.Bytes, s: std.bytes.Span) -> str {
@@ -98,17 +112,17 @@ fn unknown_method(rx: std.bytes.Bytes) -> Option<Request> {
     let at = words[1].find("?") ?? words[1].len()
     .Some(Request {
         method: words[0].clone(), target: words[1].clone(), path: decode_percent(words[1][0..at], false), query: "",
-        headers: header_lines(text[line + 2..end]), content_length: 0, chunked: false, keep_alive: false,
+        headers: if line < end { header_lines(text[line + 2..end]) } else { [] }, content_length: 0, chunked: false, keep_alive: false,
         upgrade: false,
     })
 }
 
-/// Attend la prochaine requête et lit sa tête. Rend `None` quand la connexion doit se fermer : client parti, attente trop
-/// longue ou requête mal formée, qui a alors déjà reçu sa réponse.
-pub fn Conn.next_request(mut c: Conn, first: bool) -> Option<Request>
+/// Lit la tête de la prochaine requête. Rend `None` si elle n'est pas encore entière, avec `waiting`, ou si la connexion
+/// doit se fermer : client parti ou requête mal formée, qui a alors déjà reçu sa réponse.
+pub fn Conn.next_request(mut c: Conn) -> Option<Request>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let scan: u64 = 0
-    let deadline = std.sys.Clock.now() + (if first { IO_NS } else { KEEP_ALIVE_NS })
+    let deadline = std.sys.Clock.now() + LINGER_NS
     loop {
         match http.next_head(c.rx, mut scan, HEAD_LIMITS) {
             .Whole { head, end } => {
@@ -146,8 +160,11 @@ pub fn Conn.next_request(mut c: Conn, first: bool) -> Option<Request>
             },
             .More => {},
         }
-        let until = if c.rx.len() > 0 { std.sys.Clock.now() + IO_NS } else { deadline }
-        if (c.fill(until) ?? 0) == 0 { return .None }
+        if !wait_fd(c.fd, mut c.poll, false, deadline) {
+            c.waiting = true
+            return .None
+        }
+        if (c.fill(deadline) ?? 0) == 0 { return .None }
     }
 }
 
@@ -163,15 +180,19 @@ pub fn Conn.read_body(mut c: Conn, mut into: std.bytes.Bytes) -> bool
         c.expects_continue = false
         c.write(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))?
     }
+    let held = into.len()
     loop {
+        let used: u64 = 0
         if c.chunks is .Some(dec) {
             let state = dec
-            let .Ok(used) = try state.feed(c.rx, mut into) else { fail Gone {} }
+            let .Ok(fed) = try state.feed(c.rx, mut into) else { fail Gone {} }
+            used = fed
             c.rx.consume(used)
             let done = state.is_done()
             c.chunks = if done { .None } else { .Some(state) }
+            // La fin du corps peut arriver avec ses derniers octets : l'appel suivant la dira.
+            if into.len() > held { return true }
             if done { return false }
-            if used > 0 { return true }
         } else {
             if c.left == 0 { return false }
             let take = std.num.min(c.left, c.rx.len())
@@ -182,7 +203,7 @@ pub fn Conn.read_body(mut c: Conn, mut into: std.bytes.Bytes) -> bool
                 return true
             }
         }
-        if c.fill(std.sys.Clock.now() + IO_NS)? == 0 { fail Gone {} }
+        if used == 0 && c.fill(std.sys.Clock.now() + PAUSE_NS)? == 0 { fail Gone {} }
     }
 }
 
@@ -194,8 +215,6 @@ pub fn Conn.whole_body(mut c: Conn, limit: u64) -> Option<Vec<u8>>
     while c.read_body(mut out)? {
         if out.len() > limit { return .None }
     }
-    // La fin du corps peut arriver avec ses derniers octets.
-    if out.len() > limit { return .None }
     .Some(std.bytes.Bytes.into_vec(move out))
 }
 
@@ -205,12 +224,17 @@ fn Conn.write(mut c: Conn, bytes: [u8]) needs { std.sys.Net, std.sys.Poll, std.s
     write_fd(c.fd, mut c.poll, tx, std.sys.Clock.now() + IO_NS)?
 }
 
+/// La valeur d'un en-tête, sans les caractères qui en commenceraient un autre.
+fn one_line(value: str) -> str {
+    value.replace("\r", "").replace("\n", "").replace("\0", "")
+}
+
 /// La ligne de statut et les en-têtes, sans la ligne vide de la fin.
 fn Conn.head(mut c: Conn, status: u16, headers: Vec<(str, str)>) -> std.bytes.Bytes needs { std.sys.Clock } {
     let tx = std.bytes.Bytes.new()
     tx.push_str("HTTP/1.1 $status ${http.reason(status)}\r\n")
     tx.push_bytes(http.date_header(std.sys.Clock.wall()))
-    for h in headers { tx.push_str("${h.0}: ${h.1}\r\n") }
+    for h in headers { tx.push_str("${h.0}: ${one_line(h.1)}\r\n") }
     // Un corps que la route n'a pas lu laisserait la connexion inutilisable.
     if c.left > 0 || c.chunks is .Some(_) { c.closing = true }
     if c.closing { tx.push_str("connection: close\r\n") }
@@ -244,7 +268,7 @@ pub fn Conn.stream(mut c: Conn, bytes: [u8]) needs { std.sys.Net, std.sys.Poll, 
     tx.push_str("$size\r\n")
     tx.push_bytes(bytes)
     tx.push_str("\r\n")
-    write_fd(c.fd, mut c.poll, tx, std.sys.Clock.now() + IO_NS)?
+    write_fd(c.fd, mut c.poll, tx, std.sys.Clock.now() + PAUSE_NS)?
 }
 
 /// Termine la réponse commencée. Sans cet appel, la connexion se ferme et le client voit un flux coupé.

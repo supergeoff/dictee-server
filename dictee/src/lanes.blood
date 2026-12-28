@@ -1,0 +1,71 @@
+/// Le partage des fils d'exécution. Blood les plafonne à environ 250 pour tout le programme, et une tâche qui n'en trouve
+/// pas attend sans prévenir. Chaque usage a donc sa part, et ce qui demande plusieurs fils à la fois les prend ici.
+namespace dictee
+
+/// Les parts, en 254èmes du plafond : les requêtes servies en même temps, puis les tâches courtes, qui prennent chacune
+/// jusqu'à trois fils. Le programme lui-même en garde 12, et le reste va aux usages lourds.
+const REQUEST_SHARE: u64 = 112
+const SHORT_TASK_SHARE: u64 = 24
+const THREADS_PER_TASK: u64 = 3
+const OWN_THREADS: u64 = 12
+const WHOLE: u64 = 254
+
+/// Ce que prend une connexion de dictée en direct, puis chaque session du moteur qu'elle ouvre.
+pub const LIVE_THREADS: u64 = 2
+pub const LIVE_SESSION_THREADS: u64 = 2
+/// Ce que prend une transcription rendue au fil de l'eau.
+pub const STREAM_THREADS: u64 = 3
+/// Ce que prend une synthèse vocale.
+pub const SPEECH_THREADS: u64 = 4
+
+/// Le nombre de requêtes servies en même temps ; les suivantes attendent leur tour.
+pub fn request_workers() -> u64 needs { std.tasks.Tasks } {
+    std.num.max(share(REQUEST_SHARE), 2)
+}
+
+/// Le nombre de tâches courtes qui tournent en même temps.
+pub fn short_task_workers() -> u64 needs { std.tasks.Tasks } {
+    std.num.max(share(SHORT_TASK_SHARE), 1)
+}
+
+fn share(part: u64) -> u64 needs { std.tasks.Tasks } {
+    std.num.min(std.tasks.Tasks.carrier_limit(), WHOLE) * part / WHOLE
+}
+
+/// Les fils libres pour les usages lourds.
+pub struct Lanes {
+    free: std.sync.Mutex<u64>
+}
+
+pub fn Lanes.new() -> Lanes needs { std.tasks.Tasks } {
+    let limit = std.tasks.Tasks.carrier_limit()
+    let kept = request_workers() + short_task_workers() * THREADS_PER_TASK + OWN_THREADS
+    let left = if limit > kept { limit - kept } else { 0 }
+    Lanes { free: std.sync.Mutex.new(std.num.max(left, LIVE_THREADS + LIVE_SESSION_THREADS)) }
+}
+
+pub fn Lanes.close(move lanes: Lanes) {
+    let Lanes { free } = move lanes
+    let _ = std.sync.Mutex.into_inner(move free)
+}
+
+/// Prend `count` fils s'ils sont libres ; ils se rendent par `give`.
+pub fn Lanes.take(lanes: Lanes, count: u64) -> bool {
+    lanes.free.with { mut free =>
+        if free < count { return false }
+        free -= count
+        true
+    }
+}
+
+pub fn Lanes.give(lanes: Lanes, count: u64) {
+    lanes.free.with { mut free => free += count }
+}
+
+/// Prend `count` fils, en attendant qu'ils se libèrent. Rend faux si l'appelant est annulé avant.
+pub fn Lanes.wait(lanes: Lanes, count: u64) -> bool needs { std.tasks.Tasks } {
+    while !lanes.take(count) {
+        if (try std.tasks.sleep(std.time.millis(20))).is_err() { return false }
+    }
+    true
+}

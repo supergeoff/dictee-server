@@ -83,8 +83,8 @@ fn test_settings(db: str) -> Settings fails { BadSettings } {
 /// Sert une seule connexion par la route.
 fn serve_one(listener: std.os.Fd, app: App, limits: LiveLimits) needs { LiveWorld } {
     let .Ok(fd) = move try std.sys.Net.accept(listener) else { return }
-    let .Some(c) = move Conn.open(move fd) else { return }
-    if c.next_request(true) is .Some(request) { let _ = try realtime(mut c, request, app, limits) }
+    let .Some(c) = move Conn.open(move fd, std.bytes.Bytes.new()) else { return }
+    if first_request(mut c) is .Some(request) { let _ = try realtime(mut c, request, app, limits) }
     c.close()
 }
 

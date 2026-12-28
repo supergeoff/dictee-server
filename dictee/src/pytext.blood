@@ -37,13 +37,6 @@ pub fn opt_int(v: Option<i64>) -> J {
     }
 }
 
-pub fn opt_float(v: Option<f64>) -> J {
-    match v {
-        .Some(x) => .Float(x),
-        .None => .Null,
-    }
-}
-
 /// `value` écrite dans la forme `style`.
 pub fn dump(value: J, style: JsonStyle) -> str {
     let out = ""
