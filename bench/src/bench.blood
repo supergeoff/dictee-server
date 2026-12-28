@@ -488,6 +488,16 @@ pub fn prepare_dir(dir: str, seed: str) needs { std.sys.Fs, std.sys.Clock, std.s
 pub fn Bench.start(mut b: Bench)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     let cmd = command_of(b.target, b.env, b.dir)
+    if b.target is .Image(_) {
+        docker_remove("banc-dictee")
+        // Le faux CrispASR est le programme du banc : le conteneur doit le voir au même chemin.
+        if (try std.sys.Process.self_path()).ok() is .Some(banc) {
+            let tag = cmd.args.pop() ?? ""
+            cmd.args.push("-v")
+            cmd.args.push("$banc:$banc:ro")
+            cmd.args.push(move tag)
+        }
+    }
     let options = std.sys.SpawnOptions {
         stdin: .Null,
         stdout: .File { path: "${b.dir}/journal", append: true },
@@ -524,6 +534,24 @@ priv fn Bench.put_child(mut b: Bench, move c: std.sys.IoChild) needs { std.sys.P
             old.abort()
         },
         .None => {},
+    }
+}
+
+/// Le numéro du programme lancé ; pour une image, celui du processus dans son conteneur.
+pub fn Bench.pid(mut b: Bench) -> Option<u64> needs { std.sys.Process } {
+    if b.target is .Image(_) {
+        let cmd = std.sys.command("docker")
+        cmd.args = ["inspect", "-f", "{{.State.Pid}}", "banc-dictee"]
+        let .Ok(found) = try std.sys.Process.run_status(cmd) else { return .None }
+        return (try std.num.parse_u64(found.stdout.trim())).ok()
+    }
+    match move std.mem.take(mut b.child) {
+        .Some(c) => {
+            let id = c.pid().to_u64()
+            b.put_child(move c)
+            .Some(id)
+        },
+        .None => .None,
     }
 }
 
@@ -578,6 +606,13 @@ pub fn command_of(target: Target, env: Vec<str>, dir: str) -> std.sys.Command {
     }
 }
 
+/// Retire un conteneur laissé par un passage interrompu : tuer `docker run` ne l'arrête pas.
+pub fn docker_remove(name: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("docker")
+    cmd.args = ["rm", "-f", name.clone()]
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
 /// Arrête le programme par SIGTERM et rend sa fin sous forme de texte.
 pub fn Bench.stop(mut b: Bench) -> str needs { std.sys.Process } {
     let .Some(child) = std.mem.take(mut b.child) else { return "" }
@@ -590,6 +625,7 @@ pub fn Bench.stop(mut b: Bench) -> str needs { std.sys.Process } {
         _ => "toujours en marche",
     }
     c.abort()
+    if b.target is .Image(_) && shown == "toujours en marche" { docker_remove("banc-dictee") }
     shown
 }
 

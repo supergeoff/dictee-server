@@ -299,6 +299,7 @@ pub fn Bench.start_gate(mut b: Bench)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
     let _ = try std.sys.Fs.make_dir_all(b.dir)
     let _ = try std.sys.Fs.remove("${b.dir}/journal")
+    if b.target is .Image(_) { docker_remove("banc-gate") }
     let options = std.sys.SpawnOptions {
         stdin: .Null,
         stdout: .File { path: "${b.dir}/journal", append: true },

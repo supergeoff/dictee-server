@@ -50,10 +50,12 @@ pub struct FakeState {
     pub open: Vec<str>
     pub active: Map<str, u64>
     pub peak: Map<str, u64>
+    /// Pour les mesures : ne pas décrire les requêtes reçues, pour que le faux service coûte peu.
+    pub quiet: bool
 }
 
 pub fn FakeState.new() -> FakeState {
-    FakeState { queues: Map.new(), fixed: Map.new(), seen: [], open: [], active: Map.new(), peak: Map.new() }
+    FakeState { queues: Map.new(), fixed: Map.new(), seen: [], open: [], active: Map.new(), peak: Map.new(), quiet: false }
 }
 
 /// Le texte des réponses par défaut du faux CrispASR.
@@ -187,8 +189,9 @@ priv fn serve_one(service: str, move fd: std.os.Fd, state: Shared<Mutex<FakeStat
         let read = w.read_request(std.sys.Clock.now() + 60_000_000_000)
         let .Some(got) = read else { break }
         let path = got.target.split("?")[0].clone()
-        let text = std.text.from_utf8_lossy(got.body)
-        let line = describe(service, got)
+        let quiet = Shared.with_mutex(state) { mut s => s.quiet }
+        let text = if quiet && service == "asr" { "" } else { std.text.from_utf8_lossy(got.body) }
+        let line = if quiet { "$service" } else { describe(service, got) }
         let key = queue_key(service, path)
         let a = Shared.with_mutex(state) { mut s =>
             s.seen.push(line.clone())

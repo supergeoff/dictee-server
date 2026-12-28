@@ -1,4 +1,4 @@
-> GET / [Authorization: « Bearer <jeton 1> »]
+> GET / [Authorization: « Bearer cle-de-test-0123456789x »]
 < 401
 < content-length: 0
 > GET / [Authorization: « Bearer cle-de-test-012345678 »]
@@ -7,28 +7,28 @@
 > GET / [Authorization: « Bearer autre »]
 < 401
 < content-length: 0
-> GET / [Authorization: « bearer <jeton 2> »]
+> GET / [Authorization: « bearer cle-de-test-0123456789 »]
 < 401
 < content-length: 0
-> GET / [Authorization: « BEARER <jeton 2> »]
+> GET / [Authorization: « BEARER cle-de-test-0123456789 »]
 < 401
 < content-length: 0
-> GET / [Authorization: « <jeton 2> »]
+> GET / [Authorization: « cle-de-test-0123456789 »]
 < 401
 < content-length: 0
 > GET / [Authorization: « Bearer  »]
 < 401
 < content-length: 0
-> GET / [Authorization: « Basic <jeton 2> »]
+> GET / [Authorization: « Basic cle-de-test-0123456789 »]
 < 401
 < content-length: 0
-> GET / [Authorization: « Bearer  <jeton 2> »]
+> GET / [Authorization: « Bearer  cle-de-test-0123456789 »]
 < 401
 < content-length: 0
-> GET / [Authorization: « Bearer <jeton 2>  »]
+> GET / [Authorization: « Bearer cle-de-test-0123456789  »]
 < 404
 < content-length: 0
-> GET / [Authorization: «   Bearer <jeton 2> »]
+> GET / [Authorization: «   Bearer cle-de-test-0123456789 »]
 < 404
 < content-length: 0
 > WS /v1/realtime [mauvaise clé]

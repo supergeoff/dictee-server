@@ -13,6 +13,7 @@ banc de dictee
 
   blood run bench.main -- record [--only FAM,…] [--case TEXTE]
   blood run bench.main -- replay --target python|blood|image [--only FAM,…] [--case TEXTE]
+  blood run bench.main -- perf [--target python|blood|image]
 
 DICTEE_REFERENCE : dossier dictee/ de l'original, avec son environnement .venv.
 DICTEE_BLOOD : programme Blood à tester (bin/dictee par défaut). DICTEE_IMAGE : image à tester.
@@ -77,6 +78,24 @@ priv fn serve_all(state: Shared<Mutex<FakeState>>)
     }
 }
 
+/// Mesure l'original et, sauf `--target python`, la cible, devant les faux services.
+priv fn perf_main(name: str, original: Target, target: Target) -> u8
+    needs {
+        std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks
+    } {
+    let dir = std.sys.Env.var("BENCH_DIR") ?? "/tmp/banc-dictee"
+    let state = Shared.new_mutex(FakeState.new())
+    let status: u8 = 1
+    scope {
+        let fakes = fork { serve_all(state) }
+        let compared: Option<Target> = if name == "python" { .None } else { .Some(target.clone()) }
+        status = perf(state.share(), original, compared, dir)
+        std.tasks.Task.cancel(move fakes)
+    }
+    Shared.release_mutex(move state)
+    status
+}
+
 /// Joue toutes les familles demandées et rend le nombre de cas et la liste des échecs.
 priv fn play(move fakes: Shared<Mutex<FakeState>>, mode: Mode, target: Target, only: Vec<str>, case_filter: str) -> (u64, Vec<str>, Vec<str>)
     needs {
@@ -94,6 +113,13 @@ pub fn main() -> u8
     let args = std.os.args()
     if args.contains("--stream") { return live_main(args) }
     let o = parse(args)
+    if o.command == "perf" {
+        let status: u8 = 1
+        provide { std.tasks.PoolTasks } {
+            status = perf_main(o.target, pick_target("python"), pick_target(o.target))
+        }
+        return status
+    }
     let mode: Mode = match o.command {
         "record" => .Record,
         "replay" => .Replay,
