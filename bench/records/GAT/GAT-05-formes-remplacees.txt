@@ -1,0 +1,26 @@
+> WS /v1/realtime [avec la clé]
+< 101
+» texte { "type" :  "input_audio_buffer.clear" , "event_id": "x" }
+» texte  
+{"a": NaN, "type": "input_audio_buffer.clear"} 
+
+» texte {"type": "autre", "type": "input_audio_buffer.clear"}
+» texte fin
+« texte de 64050 octets crc=2875235656 début={"type": "input_audio_buffer.append", "audio": "AAAAAAAAAAAA
+« texte de 64050 octets crc=2875235656 début={"type": "input_audio_buffer.append", "audio": "AAAAAAAAAAAA
+« texte de 64050 octets crc=2875235656 début={"type": "input_audio_buffer.append", "audio": "AAAAAAAAAAAA
+« texte de 64050 octets crc=2875235656 début={"type": "input_audio_buffer.append", "audio": "AAAAAAAAAAAA
+« texte de 64050 octets crc=2875235656 début={"type": "input_audio_buffer.append", "audio": "AAAAAAAAAAAA
+« texte de 64050 octets crc=2875235656 début={"type": "input_audio_buffer.append", "audio": "AAAAAAAAAAAA
+« texte fin
+» fermeture 1000 
+« fermeture 1000 
+reçu amont GET /v1/realtime host=conversation:8765
+reçu amont texte de 64050 octets crc=2875235656 début={"type": "input_audio_buffer.append", "audio": "AAAAAAAAAAAA
+reçu amont texte de 64050 octets crc=2875235656 début={"type": "input_audio_buffer.append", "audio": "AAAAAAAAAAAA
+reçu amont texte de 64050 octets crc=2875235656 début={"type": "input_audio_buffer.append", "audio": "AAAAAAAAAAAA
+reçu amont texte de 64050 octets crc=2875235656 début={"type": "input_audio_buffer.append", "audio": "AAAAAAAAAAAA
+reçu amont texte de 64050 octets crc=2875235656 début={"type": "input_audio_buffer.append", "audio": "AAAAAAAAAAAA
+reçu amont texte de 64050 octets crc=2875235656 début={"type": "input_audio_buffer.append", "audio": "AAAAAAAAAAAA
+reçu amont texte fin
+reçu amont fermeture 1000 

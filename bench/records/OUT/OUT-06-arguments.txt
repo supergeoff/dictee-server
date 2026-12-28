@@ -1,0 +1,6 @@
+> tools run --only health,inconnu,autre
+code 2
+erreur d'usage : contrôle inconnu : autre, inconnu
+> tools run --only health
+code 1
+erreur OPENWEBUI_SERVICE_KEY absente de l'environnement et de .env (lancer `make integration`)

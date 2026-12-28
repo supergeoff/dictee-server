@@ -1,0 +1,12 @@
+> GET http://exemple.invalid/v1/realtime [avec la clé]
+< 400
+< content-length: 0
+> GET http://exemple.invalid/v1/realtime [ouverture, avec la clé]
+< 400
+< content-length: 0
+> OPTIONS * [avec la clé]
+< 404
+< content-length: 14
+< content-type: text/plain; charset=utf-8
+404: Not Found
+demandes reçues par le service : 0

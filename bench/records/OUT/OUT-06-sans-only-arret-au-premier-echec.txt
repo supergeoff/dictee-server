@@ -1,0 +1,6 @@
+> tools run
+code 1
+sortie OK GET /health (<durée> s) : 200
+sortie ÉCHEC Voix : WAV à 24000 Hz de plus d'une seconde (<durée> s) : 0.5 s d'audio seulement, il en faut plus d'une seconde
+sortie INFO pic de mémoire sur tout le script : 
+sortie 1 contrôle(s) OK sur 2, arrêt au premier échec

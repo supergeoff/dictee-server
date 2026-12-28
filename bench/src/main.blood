@@ -60,15 +60,19 @@ priv fn pick_target(name: str) -> Target needs { std.sys.Env } {
     }
 }
 
-/// Sert les quatre faux services jusqu'à l'annulation.
+/// Sert les faux services jusqu'à l'annulation.
 priv fn serve_all(state: Shared<Mutex<FakeState>>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    let _ = std.tasks.run_workers(4) { i =>
+    let _ = std.tasks.run_workers(8) { i =>
         match i {
             0 => serve_fake("asr", ASR_PORT, state),
             1 => serve_fake("tts", TTS_PORT, state),
             2 => serve_fake("llm", LLM_PORT, state),
-            _ => serve_fake("oidc", OIDC_PORT, state),
+            3 => serve_fake("oidc", OIDC_PORT, state),
+            4 => serve_upstream(state),
+            5 => serve_fake("dictee", OUT_DICTEE_PORT, state),
+            6 => serve_fake("crispasr", OUT_ASR_PORT, state),
+            _ => serve_fake("phonon", OUT_VOICE_PORT, state),
         }
     }
 }

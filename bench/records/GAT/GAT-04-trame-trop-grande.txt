@@ -1,0 +1,6 @@
+> WS /v1/realtime [avec la clé]
+< 101
+» binaire de 17825792 octets crc=2205771031
+« fermeture 1009 
+reçu amont GET /v1/realtime host=conversation:8765
+reçu amont fermeture 1011 

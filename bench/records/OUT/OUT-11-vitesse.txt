@@ -1,0 +1,20 @@
+> tools run --only formats
+code 0
+sortie OK Synthèse en mp3, opus, aac, flac et pcm (<durée> s) : signatures mp3, opus, aac et flac conformes, pcm de 96000 octets ; à vitesse 2 le pcm fait 48000 octets pour 48000 attendus (0.0% d'écart, tolérance 10%)
+sortie 2 contrôle(s) OK sur 2
+> tools run --only formats
+code 0
+sortie OK Synthèse en mp3, opus, aac, flac et pcm (<durée> s) : signatures mp3, opus, aac et flac conformes, pcm de 96000 octets ; à vitesse 2 le pcm fait 52800 octets pour 48000 attendus (10.0% d'écart, tolérance 10%)
+sortie 2 contrôle(s) OK sur 2
+> tools run --only formats
+code 1
+sortie ÉCHEC Synthèse en mp3, opus, aac, flac et pcm (<durée> s) : à vitesse 2 le pcm fait 52848 octets pour 48000 attendus (10.1% d'écart, tolérance 10%)
+sortie 1 contrôle(s) OK sur 2, arrêt au premier échec
+> tools run --only formats
+code 0
+sortie OK Synthèse en mp3, opus, aac, flac et pcm (<durée> s) : signatures mp3, opus, aac et flac conformes, pcm de 96000 octets ; à vitesse 2 le pcm fait 43200 octets pour 48000 attendus (10.0% d'écart, tolérance 10%)
+sortie 2 contrôle(s) OK sur 2
+> tools run --only formats
+code 1
+sortie ÉCHEC Synthèse en mp3, opus, aac, flac et pcm (<durée> s) : à vitesse 2 le pcm fait 43152 octets pour 48000 attendus (10.1% d'écart, tolérance 10%)
+sortie 1 contrôle(s) OK sur 2, arrêt au premier échec

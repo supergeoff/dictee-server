@@ -1,0 +1,7 @@
+> WS /v1/realtime [avec la clé]
+< 101
+» texte ferme:1008
+« fermeture 1008 
+reçu amont GET /v1/realtime host=conversation:8765
+reçu amont texte ferme:1008
+reçu amont fermeture 1000 

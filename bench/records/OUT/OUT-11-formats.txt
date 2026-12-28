@@ -1,0 +1,12 @@
+> tools run --only formats
+code 1
+sortie ÉCHEC Synthèse en mp3, opus, aac, flac et pcm (<durée> s) : aac : commence par b'xx', attendu l'un de (b'\xff\xf1', b'\xff\xf9')
+sortie 1 contrôle(s) OK sur 2, arrêt au premier échec
+> tools run --only formats
+code 1
+sortie ÉCHEC Synthèse en mp3, opus, aac, flac et pcm (<durée> s) : aac : commence par b'ID3', attendu l'un de (b'\xff\xf1', b'\xff\xf9')
+sortie 1 contrôle(s) OK sur 2, arrêt au premier échec
+> tools run --only formats
+code 1
+sortie ÉCHEC Synthèse en mp3, opus, aac, flac et pcm (<durée> s) : opus : commence par b'xxxx', attendu l'un de (b'OggS',)
+sortie 1 contrôle(s) OK sur 2, arrêt au premier échec

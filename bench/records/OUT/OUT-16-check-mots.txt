@@ -1,0 +1,15 @@
+> tools check-crispasr --only words
+code 1
+sortie ÉCHEC Transcription avec mots horodatés (<durée> s) : aucun segment dans la réponse
+> tools check-crispasr --only words
+code 1
+sortie ÉCHEC Transcription avec mots horodatés (<durée> s) : aucun mot horodaté
+> tools check-crispasr --only words
+code 1
+sortie ÉCHEC Transcription avec mots horodatés (<durée> s) : un mot sans start ou end
+> tools check-crispasr --only words
+code 1
+sortie ÉCHEC Transcription avec mots horodatés (<durée> s) : les mots ne sont pas dans l'ordre du temps
+> tools check-crispasr --only words
+code 1
+sortie ÉCHEC Transcription avec mots horodatés (<durée> s) : fin du dernier mot (9.0 s) après l'audio

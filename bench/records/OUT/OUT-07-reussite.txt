@@ -1,0 +1,8 @@
+> tools run --only language
+code 0
+sortie OK GET /health (<durée> s) : 200
+sortie INFO première phrase : premier octet après <durée> s, réponse entière en <durée> s (critère de la spec : moins de 2 s sur le VPS, ici une indication)
+sortie OK Synthèse des deux phrases en wav (<durée> s) : Lucien 2.0 s d'audio, RIFF à 24000 Hz, Hélène 1.5 s d'audio, RIFF à 24000 Hz, dialogue de 4.5 s
+sortie OK Langue rendue : und sans langue, fr avec language=fr (<durée> s) : sans langue : und, 22 mots sur 22, language=fr : fr, 14 mots sur 22
+sortie INFO pic de mémoire sur tout le script : 
+sortie 3 contrôle(s) OK sur 3

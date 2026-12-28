@@ -36,6 +36,8 @@ pub linear struct Bench {
     /// Du SQL joué après la base préparée, avant le premier lancement du groupe.
     pub seed: str
     priv wants_group: bool
+    /// Vrai pour un groupe qui lance lui-même ses programmes : `case` ne prépare rien et ne lance pas dictee.
+    pub manual: bool
     priv group: str
     priv case_id: str
     priv out: std.bytes.Bytes
@@ -118,6 +120,7 @@ pub fn Bench.new(
         families: [],
         seed: "",
         wants_group: false,
+        manual: false,
         group: "",
         case_id: "",
         out: std.bytes.Bytes.new(),
@@ -166,6 +169,7 @@ pub fn Bench.group(mut b: Bench, family: str, extra: Vec<(str, str)>) -> bool
     b.end_group()
     b.group = family.clone()
     b.seed = ""
+    b.manual = false
     if !b.families.contains(family) { b.families.push(family.clone()) }
     b.wants_group = b.only.is_empty() || b.only.contains(family)
     if !b.wants_group { return false }
@@ -183,7 +187,7 @@ pub fn Bench.case(mut b: Bench, id: str) -> bool
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     b.end_case()
     if b.case_filter != "" && !id.contains(b.case_filter) { return false }
-    if b.child is .None {
+    if b.child is .None && !b.manual {
         prepare_dir(b.dir, b.seed)
         b.start()
     }
@@ -507,6 +511,11 @@ pub fn Bench.start(mut b: Bench)
         }
         pause(20)
     }
+}
+
+/// Confie au banc un programme lancé par un groupe `manual` : `stop` l'arrêtera.
+pub fn Bench.adopt(mut b: Bench, move c: std.sys.IoChild) needs { std.sys.Process } {
+    b.put_child(move c)
 }
 
 priv fn Bench.put_child(mut b: Bench, move c: std.sys.IoChild) needs { std.sys.Process } {

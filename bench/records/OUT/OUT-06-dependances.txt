@@ -1,0 +1,8 @@
+> tools run --only voice
+code 0
+sortie OK GET /health (<durée> s) : 200
+sortie OK Voix : WAV à 24000 Hz de plus d'une seconde (<durée> s) : WAV à 24000 Hz, 1.5 s d'audio, réponse entière en <durée> s
+sortie INFO pic de mémoire sur tout le script : 
+sortie 2 contrôle(s) OK sur 2
+reçu dictee GET /health auth=[Bearer cle-du-env] type=[] 
+reçu dictee POST /v1/audio/speech auth=[Bearer cle-du-env] type=[application/json] {"input":"Bonjour, je teste la transcription de Nemotron et de Sortformer ce matin.","response_format":"wav","voice":"Lucien"}

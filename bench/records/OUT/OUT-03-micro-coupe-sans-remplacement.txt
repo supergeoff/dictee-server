@@ -1,0 +1,5 @@
+> tools compat --points 10 --skip-gate
+code 1
+sortie audio d'entrée : 'Bonjour, peux-tu me dire quelle heure il est à Tokyo ?', 1.00 s à 24000 Hz, puis 1.5 s de silence, morceaux de 50 ms
+sortie FAIL 10 : micro coupé : la question est transcrite et reçoit une réponse : événement error reçu : {"type": "error", "error": {"type": "invalid_request_error"}}
+sortie RESULTAT : échec des points 10

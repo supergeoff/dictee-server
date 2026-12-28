@@ -1,0 +1,36 @@
+> WS /v1/realtime?model=medium [avec la clé]
+< 101
+» texte {"type": "input_audio_buffer.clear"}
+» texte {"type": "input_audio_buffer.clear"}
+» texte contenu-de-trame-secret
+» texte fin
+« texte de 64050 octets crc=2875235656 début={"type": "input_audio_buffer.append", "audio": "AAAAAAAAAAAA
+« texte de 64050 octets crc=2875235656 début={"type": "input_audio_buffer.append", "audio": "AAAAAAAAAAAA
+« texte de 64050 octets crc=2875235656 début={"type": "input_audio_buffer.append", "audio": "AAAAAAAAAAAA
+« texte de 64050 octets crc=2875235656 début={"type": "input_audio_buffer.append", "audio": "AAAAAAAAAAAA
+« texte contenu-de-trame-secret
+« texte fin
+» fermeture 1000 
+« fermeture 1000 
+journal <date et heure> gate close id=1 code=1000 replaced_clear=2
+> GET /secret
+< 401
+< content-length: 0
+> GET /secret [avec la clé]
+< 404
+< content-length: 0
+> WS /v1/realtime [avec la clé]
+< 101
+» texte ferme:4001
+« fermeture 4001 
+journal <date et heure> gate close id=1 code=1000 replaced_clear=2
+journal <date et heure> gate close id=2 code=4001 replaced_clear=0
+> WS /v1/realtime [avec la clé]
+< 101
+« fermeture 1011 
+journal <date et heure> gate open id=1
+journal <date et heure> gate close id=1 code=1000 replaced_clear=2
+journal <date et heure> gate open id=2
+journal <date et heure> gate close id=2 code=4001 replaced_clear=0
+journal <date et heure> gate open id=3
+journal <date et heure> gate close id=3 code=1011 replaced_clear=0
