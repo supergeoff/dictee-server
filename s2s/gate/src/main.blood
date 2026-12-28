@@ -16,6 +16,8 @@ const CONNECT_NS: u64 = 10_000_000_000
 const SILENT_NS: u64 = 75_000_000_000
 /// Une requête commencée doit arriver en entier dans ce temps.
 const HEAD_NS: u64 = 10_000_000_000
+/// Un client refusé qui envoie encore son corps a ce temps pour lire le refus.
+const REFUSED_NS: u64 = 2_000_000_000
 const HEALTH_NS: u64 = 5_000_000_000
 /// Le jeton de l'écoute dans la surveillance ; aucun descripteur de connexion ne porte ce numéro.
 const LISTENING: u64 = 1
@@ -197,6 +199,15 @@ fn converse(fd: std.os.Fd, key: str, ids: std.sync.Atomic<u64>) needs { Network 
         headers = "content-length: 14\r\ncontent-type: text/plain; charset=utf-8\r\n"
     }
     let _ = send(fd, "HTTP/1.1 $status ${http.reason(status)}\r\n${headers}connection: close\r\n\r\n$body")
+    if head.content_length > 0 || head.chunked { let_go(fd) }
+}
+
+/// Finit une réponse rendue avant la fin du corps reçu. Fermer tout de suite couperait le client avant qu'il ne la lise.
+fn let_go(fd: std.os.Fd) needs { Network } {
+    let _ = try std.sys.Net.shutdown_write(fd)
+    let rest = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + REFUSED_NS
+    while receive(fd, mut rest, deadline) { rest.clear() }
 }
 
 /// Répond à l'offre WebRTC d'un appel, dont le corps suit la tête déjà lue.
@@ -224,15 +235,11 @@ fn negotiate(
     if size > MAX_OFFER || body.len() > MAX_OFFER {
         let text = "Maximum request body size $MAX_OFFER exceeded."
         reply(fd, 413, "text/plain", text)
-        // Le client peut lire ce refus même s'il envoie encore la fin de son corps.
-        let _ = try std.sys.Net.shutdown_write(fd)
-        rx.clear()
-        while receive(fd, mut rx, deadline) { rx.clear() }
-        return
+        return let_go(fd)
     }
-    let answer: Option<str> = match offer_of(kind, body) {
-        .Some(offer) => sdp_answer(offer),
-        .None => .None,
+    let answer: Option<str> = .None
+    if whole {
+        if offer_of(kind, body) is .Some(offer) { answer = sdp_answer(offer) }
     }
     match answer {
         .Some(sdp) => {
@@ -241,6 +248,7 @@ fn negotiate(
         },
         .None => {
             let _ = send(fd, "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+            if !whole { let_go(fd) }
         },
     }
 }

@@ -323,13 +323,14 @@ priv fn gate_calls(mut b: Bench)
     if b.case("GAT-11/formulaire-encode") {
         for body in [
             "sdp=v%3D0%0D%0Am%3Daudio+9+RTP%2FAVP+0%0D%0Aa%3Dmid%3Aa&session=%7B%7D", "session=1&sdp=m%3Daudio&sdp=x\r\n",
-            "sdp=v%3D0", "sdp=", "sdp", "", "autre=m%3Daudio",
+            "sdp=m%3Daudio+9+x+%25+%zz+%E9+%", "sdp=v%3D0", "sdp=", "sdp", "", "autre=m%3Daudio",
         ] { gate_http(mut b, calls(url, body), " [$body]".replace("\r\n", "<fin de ligne>")) }
     }
     if b.case("GAT-11/offres-refusees") {
         for bad in [
             ("sans section", "${part(sdp, "v=0\r\ns=-m=\r\n")}--lim--\r\n"), ("sans offre", "$session--lim--\r\n"),
             ("offre en fichier", "${part("$sdp; filename=\"o\"", SDP_OFFER)}--lim--\r\n"),
+            ("offre en fichier au nom étendu", "${part("$sdp; filename*=utf-8''o", SDP_OFFER)}--lim--\r\n"),
             ("offre d'un autre type", "${part("$sdp\r\nContent-Type: application/sdp", SDP_OFFER)}--lim--\r\n"),
             ("offre en texte", "${part("$sdp\r\nContent-Type: text/plain", "m=audio 9 a 0")}--lim--\r\n"),
             ("partie sans nom", "$offer${part("Content-Disposition: form-data", "x")}--lim--\r\n"),

@@ -35,3 +35,9 @@ test "un formulaire coupé ou abîmé n'importe où ne fait jamais tomber le rel
         assert offer_of(odd, bytes) is .None
     }
 }
+
+test "un en-tête de partie démesuré est refusé aussitôt (GAT-11)" {
+    let long = std.text.join(Vec.filled(200_000, ";a=\"b"), "")
+    let body = "--l\r\nContent-Disposition: form-data; name=\"sdp\"$long\r\n\r\nm=audio\r\n--l--\r\n"
+    assert offer_of("multipart/form-data; boundary=l", std.bytes.of_str(body)) is .None
+}

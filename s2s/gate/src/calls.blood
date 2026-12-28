@@ -9,6 +9,8 @@ pub const CALLS_PATH: str = "/v1/realtime/calls"
 /// La taille du corps, au plus.
 pub const MAX_OFFER: u64 = 1_048_576
 const MAX_BOUNDARY: u64 = 70
+/// La longueur d'un en-tête de partie, au plus.
+const MAX_PART_HEADER: u64 = 8190
 const TOKEN_LETTERS: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 /// Les attributs de l'offre repris dans la réponse, dans cet ordre.
 const KEPT: [str; 5] = ["a=rtcp-fb:", "a=fmtp:", "a=rtpmap:", "a=rtcp-mux", "a=rtcp-rsize"]
@@ -108,8 +110,10 @@ pub fn offer_of(kind: str, body: [u8]) -> Option<str> {
     match std.text.trim(kind[0..end]).lower() {
         "application/x-www-form-urlencoded" => {
             let text = (try std.text.from_utf8(body.to_vec())).ok() ?? return .None
-            let pairs = (try http.parse_query_pairs(std.text.trim_end(text))).ok() ?? return .None
-            for pair in pairs { if pair.0 == "sdp" { return .Some(pair.1.clone()) } }
+            for pair in std.text.trim_end(text).split("&") {
+                let equal = pair.find("=") ?? pair.len()
+                if decoded(pair[0..equal]) == "sdp" { return .Some(decoded(pair[std.num.min(equal + 1, pair.len())..])) }
+            }
             .None
         },
         "multipart/form-data" => {
@@ -119,6 +123,34 @@ pub fn offer_of(kind: str, body: [u8]) -> Option<str> {
         },
         _ => .None,
     }
+}
+
+/// Décode les `%XX` et les `+` d'un formulaire. Un `%` mal formé reste tel quel.
+fn decoded(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '%' && i + 2 < text.len() {
+            let high = hex_value(text.byte(i + 1))
+            let low = hex_value(text.byte(i + 2))
+            if high < 16 && low < 16 {
+                out.push_byte(high * 16 + low)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(if b == '+' { ' ' } else { b })
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn hex_value(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10 }
+    16
 }
 
 /// Le paramètre `name` d'un en-tête `valeur; name=…; name="…"`, vide s'il manque.
@@ -168,6 +200,7 @@ fn part_offer(body: [u8], mark: Vec<u8>) -> Option<str> {
         loop {
             if at >= body.len { return .None }
             let end = line_end(body, at)
+            if end - at > MAX_PART_HEADER { return .None }
             let line = std.text.from_utf8_lossy(body[at..text_end(body, at, end)])
             at = end
             if line == "" { break }
@@ -200,7 +233,7 @@ fn part_offer(body: [u8], mark: Vec<u8>) -> Option<str> {
         if name == "sdp" && first {
             first = false
             let plain = kind == "" || kind.starts_with("text/")
-            if option(disposition, "filename") == "" && plain {
+            if option(disposition, "filename") == "" && option(disposition, "filename*") == "" && plain {
                 let content = body[start..stop]
                 if std.bytes.ends_with(content, b"\n") { content = content[0..content.len - 1] }
                 if std.bytes.ends_with(content, b"\r") { content = content[0..content.len - 1] }

@@ -7,6 +7,9 @@
 > POST /v1/realtime/calls [offre en fichier]
 < 400
 < content-length: 0
+> POST /v1/realtime/calls [offre en fichier au nom étendu]
+< 400
+< content-length: 0
 > POST /v1/realtime/calls [offre d'un autre type]
 < 400
 < content-length: 0

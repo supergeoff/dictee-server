@@ -192,6 +192,7 @@ pub fn Conn.next_request(mut c: Conn) -> Option<Request>
                 // La suite de l'envoi n'est pas lisible et sa fin est inconnue : elle sera lue et jetée.
                 c.rx.clear()
                 c.left = std.u64.MAX
+                c.silent = false
                 let _ = try c.send(text_reply(status, "text/plain; charset=utf-8", "Invalid HTTP request received."))
                 return .None
             },
