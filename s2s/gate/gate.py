@@ -8,6 +8,13 @@ une erreur fatale. Le relais ne le transmet donc pas : il envoie à sa place `MU
 silence, pour que le détecteur de parole du service ferme le tour. Tout le reste passe sans changement.
 
 Les journaux ne contiennent ni en-tête, ni clé, ni chemin, ni contenu de trame.
+
+Une exception : `POST /v1/realtime/calls`, la négociation WebRTC. Le relais ne fait pas de média
+WebRTC, et speech-to-speech n'en fait pas non plus. Les applications OpenCode essaient pourtant
+WebRTC d'abord, et elles ne retombent en WebSocket que lorsque la connexion WebRTC échoue, jamais
+sur un refus du serveur. Le relais répond donc à l'offre SDP transmise par le serveur OpenCode avec
+une réponse SDP sans correspondant joignable (port 9 sur 127.0.0.1) : la connexion WebRTC échoue
+côté client, et l'application démarre l'appel en WebSocket, qui est relayé comme les autres.
 """
 
 import asyncio
@@ -17,6 +24,8 @@ import itertools
 import json
 import logging
 import os
+import secrets
+import string
 import sys
 
 import aiohttp
@@ -79,6 +88,88 @@ def close_code(ws, default: int = 1000) -> int:
     if code is None or code == 1005:
         return default
     return 1011 if code in NOT_SENDABLE else code
+
+
+def _random_token(alphabet: str, length: int) -> str:
+    return "".join(secrets.choice(alphabet) for _ in range(length))
+
+
+def sdp_answer(offer: str) -> str:
+    """Construit la réponse SDP d'une offre WebRTC, sans aucun correspondant joignable.
+
+    Les sections `m=` de l'offre sont reprises une pour une, avec le port 9, un candidat unique sur
+    127.0.0.1, des valeurs ICE et une empreinte aléatoires. Aucun média ne peut donc être établi :
+    c'est voulu, voir le docstring du module. Les codecs proposés dans l'offre sont repris tels quels.
+    """
+    sections: list[list[str]] = []
+    for line in offer.replace("\r\n", "\n").split("\n"):
+        if line.startswith("m="):
+            sections.append([line])
+        elif sections:
+            sections[-1].append(line)
+    if not sections:
+        raise ValueError("offre SDP sans section m=")
+
+    def attribute(section: list[str], prefix: str) -> str | None:
+        for line in section:
+            if line.startswith(prefix):
+                return line[len(prefix):]
+        return None
+
+    mids = [attribute(section, "a=mid:") or str(index) for index, section in enumerate(sections, start=1)]
+    lines = [
+        "v=0",
+        "o=- 0 0 IN IP4 127.0.0.1",
+        "s=-",
+        "t=0 0",
+        "a=group:BUNDLE " + " ".join(mids),
+        "a=msid-semantic: WMS",
+    ]
+    fingerprint = ":".join(f"{byte:02X}" for byte in os.urandom(32))
+    for section, mid in zip(sections, mids):
+        parts = section[0][2:].split(" ")
+        kind, proto, formats = parts[0], parts[2] if len(parts) > 2 else "", " ".join(parts[3:])
+        if kind == "application":
+            lines.append("m=application 9 DTLS/SCTP 5000")
+        else:
+            lines.append(f"m={kind} 9 {proto} {formats}".rstrip())
+        lines.append("c=IN IP4 127.0.0.1")
+        if kind == "audio":
+            lines.append("a=rtcp:9 IN IP4 127.0.0.1")
+        lines.append("a=candidate:1 1 udp 2113937151 127.0.0.1 9 typ host")
+        lines.append(f"a=ice-ufrag:{_random_token(string.ascii_letters + string.digits, 8)}")
+        lines.append(f"a=ice-pwd:{_random_token(string.ascii_letters + string.digits, 22)}")
+        lines.append("a=ice-options:trickle")
+        lines.append(f"a=fingerprint:sha-256 {fingerprint}")
+        lines.append("a=setup:active")
+        lines.append(f"a=mid:{mid}")
+        if kind == "audio":
+            lines.append("a=recvonly")
+        if kind == "application":
+            lines.append("a=sctp-port:5000")
+            lines.append("a=max-message-size:262144")
+        for prefix in ("a=rtcp-fb:", "a=fmtp:", "a=rtpmap:", "a=rtcp-mux", "a=rtcp-rsize"):
+            lines.extend(line for line in section if line.startswith(prefix))
+    return "\r\n".join(lines) + "\r\n"
+
+
+async def realtime_calls(request: web.Request) -> web.StreamResponse:
+    """Répond à l'offre SDP WebRTC transmise par le serveur OpenCode (voir le docstring du module)."""
+    if not is_authorized(request, request.app[KEY]):
+        return web.Response(status=401)
+    try:
+        form = await request.post()
+    except (ValueError, KeyError):
+        return web.Response(status=400)
+    offer = form.get("sdp")
+    if not isinstance(offer, str) or "m=" not in offer:
+        return web.Response(status=400)
+    try:
+        answer = sdp_answer(offer)
+    except ValueError:
+        return web.Response(status=400)
+    log.info("realtime calls: offre SDP répondue sans média")
+    return web.Response(text=answer, content_type="application/sdp")
 
 
 async def client_to_upstream(client, upstream, stats: dict) -> None:
@@ -164,6 +255,7 @@ def create_app(key: str, upstream: str = UPSTREAM) -> web.Application:
     app[KEY] = key
     app[UPSTREAM_KEY] = upstream.rstrip("/")
     app.cleanup_ctx.append(open_session)
+    app.router.add_post("/v1/realtime/calls", realtime_calls)
     app.router.add_route("*", "/{tail:.*}", relay)
     return app
 

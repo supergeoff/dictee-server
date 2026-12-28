@@ -451,6 +451,107 @@ def test_target_that_does_not_start_with_a_slash_gets_400_before_any_upstream_co
     run(go())
 
 
+OFFER = "\r\n".join(
+    [
+        "v=0",
+        "o=- 461... 2 IN IP4 127.0.0.1",
+        "s=-",
+        "t=0 0",
+        "a=group:BUNDLE 0 1",
+        "a=extmap-allow-mixed",
+        "a=msid-semantic: WMS microphone*",
+        "m=audio 9 UDP/TLS/RTP/SAVPF 111 126",
+        "c=IN IP4 0.0.0.0",
+        "a=rtcp:9 IN IP4 0.0.0.0",
+        "a=ice-ufrag:offreufrag",
+        "a=ice-pwd:offrepwd123456789012",
+        "a=ice-options:trickle",
+        "a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99",
+        "a=setup:actpass",
+        "a=mid:0",
+        "a=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level",
+        "a=sendonly",
+        "a=rtcp-mux",
+        "a=rtcp-rsize",
+        "a=rtpmap:111 opus/48000/2",
+        "a=rtcp-fb:111 transport-cc",
+        "a=fmtp:111 minptime=10;useinbandfec=1",
+        "a=rtpmap:126 telephone-event/8000",
+        "a=fmtp:126 0-13",
+        "a=candidate:1 1 udp 2113937151 192.168.1.10 53421 typ host",
+        "m=application 9 DTLS/SCTP 5000",
+        "c=IN IP4 0.0.0.0",
+        "a=ice-ufrag:offreufrag",
+        "a=ice-pwd:offrepwd123456789012",
+        "a=ice-options:trickle",
+        "a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99",
+        "a=setup:actpass",
+        "a=mid:1",
+        "a=sctp-port:5000",
+        "a=max-message-size:262144",
+        "",
+    ]
+)
+
+
+def test_sdp_answer_rebuilds_each_offer_section_on_port_9_without_any_reachable_candidate():
+    answer = gate.sdp_answer(OFFER)
+    lines = answer.split("\r\n")
+    assert lines[0] == "v=0"
+    assert "a=group:BUNDLE 0 1" in lines
+    assert "m=audio 9 UDP/TLS/RTP/SAVPF 111 126" in lines
+    assert "m=application 9 DTLS/SCTP 5000" in lines
+    assert lines.count("a=setup:active") == 2
+    assert "a=mid:0" in lines and "a=mid:1" in lines
+    assert "a=recvonly" in lines
+    assert "a=rtpmap:111 opus/48000/2" in lines
+    assert "a=sctp-port:5000" in lines
+    candidates = [line for line in lines if line.startswith("a=candidate:")]
+    assert len(candidates) == 2
+    assert all("127.0.0.1 9 typ host" in candidate for candidate in candidates)
+    fingerprints = [line for line in lines if line.startswith("a=fingerprint:sha-256 ")]
+    assert len(fingerprints) == 2
+    assert all(line.count(":") == 32 for line in fingerprints)
+    assert "offreufrag" not in answer
+    assert "192.168.1.10" not in answer
+
+
+def test_sdp_answer_without_media_section_is_refused():
+    with pytest.raises(ValueError):
+        gate.sdp_answer("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n")
+
+
+def test_realtime_calls_without_key_gets_401_and_with_key_answers_the_offer():
+    async def go():
+        async with stack() as (addr, fake), aiohttp.ClientSession() as http:
+            async with http.post(f"http://{addr}/v1/realtime/calls", data={"sdp": OFFER, "session": "{}"}) as resp:
+                assert resp.status == 401
+                assert await resp.read() == b""
+            async with http.post(
+                f"http://{addr}/v1/realtime/calls", data={"sdp": OFFER, "session": "{}"}, headers=AUTH
+            ) as resp:
+                assert resp.status == 200
+                assert resp.content_type == "application/sdp"
+                body = await resp.text()
+            assert body.startswith("v=0\r\n")
+            assert "m=audio 9 UDP/TLS/RTP/SAVPF 111 126" in body
+            assert "m=application 9 DTLS/SCTP 5000" in body
+            assert fake.path_qs == []
+
+    run(go())
+
+
+def test_realtime_calls_without_a_usable_offer_gets_400():
+    async def go():
+        async with stack() as (addr, fake), aiohttp.ClientSession() as http:
+            for data in ({}, {"session": "{}"}, {"sdp": "v=0\r\n"}, {"sdp": ""}):
+                async with http.post(f"http://{addr}/v1/realtime/calls", data=data, headers=AUTH) as resp:
+                    assert resp.status == 400
+            assert fake.path_qs == []
+
+    run(go())
+
+
 def test_session_has_a_bounded_connect_timeout_and_no_total_or_read_timeout():
     async def go():
         runner, _ = await start(gate.create_app(KEY, upstream="ws://127.0.0.1:1"))
