@@ -13,6 +13,29 @@
 » fermeture 1000 
 « fermeture 1000 
 journal <date et heure> gate close id=1 code=1000 replaced_clear=2
+> POST /v1/realtime/calls [offre]
+< 200
+< content-length: 429
+< content-type: application/sdp; charset=utf-8
+v=0
+o=- 0 0 IN IP4 127.0.0.1
+s=-
+t=0 0
+a=group:BUNDLE 1
+a=msid-semantic: WMS
+m=audio 9
+c=IN IP4 127.0.0.1
+a=rtcp:9 IN IP4 127.0.0.1
+a=candidate:1 1 udp 2113937151 127.0.0.1 9 typ host
+a=ice-ufrag:<8 caractères, lettres et chiffres>
+a=ice-pwd:<22 caractères, lettres et chiffres>
+a=ice-options:trickle
+a=fingerprint:<103 caractères, majuscules : true, empreinte 1>
+a=setup:active
+a=mid:1
+a=recvonly
+
+journal <date et heure> gate realtime calls: offre SDP répondue sans média
 > GET /secret
 < 401
 < content-length: 0
@@ -30,6 +53,7 @@ journal <date et heure> gate close id=2 code=4001 replaced_clear=0
 « fermeture 1011 
 journal <date et heure> gate open id=1
 journal <date et heure> gate close id=1 code=1000 replaced_clear=2
+journal <date et heure> gate realtime calls: offre SDP répondue sans média
 journal <date et heure> gate open id=2
 journal <date et heure> gate close id=2 code=4001 replaced_clear=0
 journal <date et heure> gate open id=3

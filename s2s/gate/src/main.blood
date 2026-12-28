@@ -181,6 +181,12 @@ fn converse(fd: std.os.Fd, key: str, ids: std.sync.Atomic<u64>) needs { Network 
     let target = std.text.from_utf8_lossy(client.rx.view_span(head.target))
     client.rx.consume(end)
     let status = judge(headers, target, key)
+    let path = target[0..target.find("?") ?? target.len()]
+    if status != 401 && head.method.name() == "POST" && path == CALLS_PATH {
+        if head.expect_continue && !send(fd, "HTTP/1.1 100 Continue\r\n\r\n") { return }
+        let chunks: Option<http.ChunkedDecoder> = if head.chunked { .Some(http.ChunkedDecoder.new()) } else { .None }
+        return negotiate(fd, mut client.rx, header(headers, "content-type") ?? "", head.content_length, move chunks)
+    }
     if status == 101 {
         return call(fd, mut client, target, header(headers, "sec-websocket-key") ?? "", ids)
     }
@@ -191,6 +197,59 @@ fn converse(fd: std.os.Fd, key: str, ids: std.sync.Atomic<u64>) needs { Network 
         headers = "content-length: 14\r\ncontent-type: text/plain; charset=utf-8\r\n"
     }
     let _ = send(fd, "HTTP/1.1 $status ${http.reason(status)}\r\n${headers}connection: close\r\n\r\n$body")
+}
+
+/// Répond à l'offre WebRTC d'un appel, dont le corps suit la tête déjà lue.
+fn negotiate(
+    fd: std.os.Fd, mut rx: std.bytes.Bytes, kind: str, size: u64, move chunks: Option<http.ChunkedDecoder>,
+) needs { Network } {
+    let body = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + HEAD_NS
+    let whole = false
+    while !whole && size <= MAX_OFFER && body.len() <= MAX_OFFER {
+        if chunks is .Some(decoder) {
+            let state = decoder
+            let .Ok(used) = try state.feed(rx, mut body) else { break }
+            rx.consume(used)
+            whole = state.is_done()
+            chunks = .Some(state)
+        } else {
+            let part = std.num.min(size - body.len(), rx.len())
+            body.push_bytes(rx.view_range(0, part))
+            rx.consume(part)
+            whole = body.len() == size
+        }
+        if !whole && !receive(fd, mut rx, deadline) { return }
+    }
+    if size > MAX_OFFER || body.len() > MAX_OFFER {
+        let text = "Maximum request body size $MAX_OFFER exceeded."
+        reply(fd, 413, "text/plain", text)
+        // Le client peut lire ce refus même s'il envoie encore la fin de son corps.
+        let _ = try std.sys.Net.shutdown_write(fd)
+        rx.clear()
+        while receive(fd, mut rx, deadline) { rx.clear() }
+        return
+    }
+    let answer: Option<str> = match offer_of(kind, body) {
+        .Some(offer) => sdp_answer(offer),
+        .None => .None,
+    }
+    match answer {
+        .Some(sdp) => {
+            log_line("realtime calls: offre SDP répondue sans média")
+            reply(fd, 200, "application/sdp", sdp)
+        },
+        .None => {
+            let _ = send(fd, "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+        },
+    }
+}
+
+fn reply(fd: std.os.Fd, status: u16, kind: str, body: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = send(
+        fd,
+        "HTTP/1.1 $status ${http.reason(status)}\r\ncontent-length: ${body.len()}\r\ncontent-type: $kind; charset=utf-8\r\nconnection: close\r\n\r\n$body",
+    )
 }
 
 /// Le statut de la réponse : 101 pour une ouverture autorisée.

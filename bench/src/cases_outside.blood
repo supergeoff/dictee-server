@@ -39,8 +39,37 @@ priv fn gate_http(mut b: Bench, r: Req, shown: str) needs { std.sys.Fs, std.sys.
     let upgraded = reply.status == 101
     if !upgraded && !w.read_body(mut reply, r.method == "HEAD", until) { b.note("! flux coupé avant sa fin") }
     w.close()
+    reply.body = mask_sdp(std.text.from_utf8_lossy(reply.body))
     b.note_reply(reply)
     if upgraded { b.wait_seen("amont", before + 2) }
+}
+
+/// Remplace ce qu'une réponse SDP tire au sort par sa forme, et note si toutes ses sections portent la même empreinte.
+priv fn mask_sdp(body: str) -> Vec<u8> {
+    if !body.contains("a=ice-ufrag:") { return std.bytes.of_str(body) }
+    let lines: Vec<str> = []
+    let prints: Vec<str> = []
+    for line in body.split("\n") {
+        let at = line.find(":") ?? line.len()
+        let name: str = line[0..at].clone()
+        let shown: str = line.clone()
+        if name == "a=ice-ufrag" || name == "a=ice-pwd" {
+            let value = std.text.trim(line[at + 1..])
+            let plain = true
+            for c in std.bytes.of_str(value) {
+                if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { plain = false }
+            }
+            shown = "$name:<${value.len()} caractères, ${if plain { "lettres et chiffres" } else { "autres signes" }}>\r"
+        }
+        if name == "a=fingerprint" {
+            let value = std.text.trim(line[at + 1..])
+            let upper = value == "sha-256 ${(value.strip_prefix("sha-256 ") ?? "").upper()}"
+            if prints.len() == 0 || prints[0] != line { prints.push(line.clone()) }
+            shown = "$name:<${value.len()} caractères, majuscules : $upper, empreinte ${prints.len()}>\r"
+        }
+        lines.push(shown)
+    }
+    std.bytes.of_str(std.text.join(lines, "\n"))
 }
 
 priv fn upgrade_headers(extra: Vec<(str, str)>) -> Vec<(str, str)> {
@@ -139,6 +168,7 @@ priv fn gate_cases(mut b: Bench)
     gate_access(mut b)
     gate_startup(mut b)
     gate_routes(mut b)
+    gate_calls(mut b)
     gate_frames(mut b)
     gate_clear(mut b)
     gate_ends(mut b)
@@ -240,6 +270,86 @@ priv fn gate_routes(mut b: Bench)
         gate_http(mut b, r, " [ouverture, avec la clé]")
         gate_http(mut b, Req { method: "OPTIONS", path: "*" }.header("Authorization", "Bearer $GATE_KEY"), " [avec la clé]")
         b.note("demandes reçues par le service : ${b.seen("amont").len()}")
+    }
+}
+
+const SDP_OFFER: str = "v=0\r\no=- 461 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\na=extmap-allow-mixed\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111 126\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=ice-ufrag:offreufrag\r\na=ice-pwd:offrepwd123456789012\r\na=fingerprint:sha-256 AA:BB:CC\r\na=setup:actpass\r\na=mid:0\r\na=sendonly\r\na=rtcp-mux\r\na=rtcp-rsize\r\na=rtpmap:111 opus/48000/2\r\na=rtcp-fb:111 transport-cc\r\na=fmtp:111 minptime=10;useinbandfec=1\r\na=rtpmap:126 telephone-event/8000\r\na=candidate:1 1 udp 2113937151 192.0.2.10 53421 typ host\r\nm=application 9 DTLS/SCTP 5000\r\na=ice-ufrag:offreufrag\r\na=mid:1\r\na=sctp-port:5000\r\n"
+
+/// Une requête d'appel WebRTC autorisée, avec son corps.
+priv fn calls(kind: str, body: str) -> Req {
+    let r = post("/v1/realtime/calls").header("Authorization", "Bearer $GATE_KEY")
+    if kind != "" { r = r.header("Content-Type", kind) }
+    r.body = std.bytes.of_str(body)
+    r
+}
+
+/// Une partie de formulaire, après sa frontière `lim`.
+priv fn part(head: str, body: str) -> str {
+    "--lim\r\n$head\r\n\r\n$body\r\n"
+}
+
+priv fn gate_calls(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let form = "multipart/form-data; boundary=lim"
+    let url = "application/x-www-form-urlencoded"
+    let sdp = "Content-Disposition: form-data; name=\"sdp\""
+    let session = part("Content-Disposition: form-data; name=\"session\"", "{}")
+    let offer = part(sdp, SDP_OFFER)
+    if b.case("GAT-11/offre") {
+        b.upstream("echo")
+        let r = calls(form, "$offer$session--lim--\r\n")
+        r.headers = [("Content-Type", form.clone())]
+        gate_http(mut b, r, " [offre sans clé]")
+        gate_http(mut b, calls(form, "$offer$session--lim--\r\n"), " [formulaire en parties]")
+        gate_http(mut b, calls(form, "avant\r\n$session$offer${part(sdp, "seconde")}--lim--"), " [offre en deuxième, puis répétée]")
+        gate_http(mut b, calls("Multipart/Form-Data; charset=utf-8; boundary=\"lim\"", "$offer--lim--\r\n"), " [frontière entre guillemets]")
+        let r = calls(form, "$offer--lim--\r\n")
+        r.path = "/v1/realtime/calls?model=x"
+        gate_http(mut b, r, " [avec une query string]")
+        let r = calls(form, "$offer--lim--\r\n")
+        for h in upgrade_headers([]) { r.headers.push((h.0.clone(), h.1.clone())) }
+        gate_http(mut b, r, " [avec une ouverture WebSocket]")
+        b.note("demandes reçues par le service : ${b.seen("amont").len()}")
+    }
+    if b.case("GAT-11/formes-de-l-offre") {
+        let shapes = [
+            ("fins de ligne LF, sans mid", "v=0\nm=audio 9 RTP/AVP 0\na=mid:\nm=video 9 RTP/AVP 96  \na=rtpmap:96 VP8/90000\n"),
+            ("sections incomplètes", "m=\r\nm=audio\r\nm=audio 9\r\na=mid:x\r\na=mid:y\r\n"),
+            ("texte accentué", "m=audio 9 é à\r\na=mid:été\r\na=fmtp:1 ça\r\n"),
+            ("canal de données aux ports modernes", "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:data\r\na=max-message-size:1\r\n"),
+        ]
+        for shape in shapes { gate_http(mut b, calls(form, "${part(sdp, shape.1)}--lim--\r\n"), " [${shape.0}]") }
+    }
+    if b.case("GAT-11/formulaire-encode") {
+        for body in [
+            "sdp=v%3D0%0D%0Am%3Daudio+9+RTP%2FAVP+0%0D%0Aa%3Dmid%3Aa&session=%7B%7D", "session=1&sdp=m%3Daudio&sdp=x\r\n",
+            "sdp=v%3D0", "sdp=", "sdp", "", "autre=m%3Daudio",
+        ] { gate_http(mut b, calls(url, body), " [$body]".replace("\r\n", "<fin de ligne>")) }
+    }
+    if b.case("GAT-11/offres-refusees") {
+        for bad in [
+            ("sans section", "${part(sdp, "v=0\r\ns=-m=\r\n")}--lim--\r\n"), ("sans offre", "$session--lim--\r\n"),
+            ("offre en fichier", "${part("$sdp; filename=\"o\"", SDP_OFFER)}--lim--\r\n"),
+            ("offre d'un autre type", "${part("$sdp\r\nContent-Type: application/sdp", SDP_OFFER)}--lim--\r\n"),
+            ("offre en texte", "${part("$sdp\r\nContent-Type: text/plain", "m=audio 9 a 0")}--lim--\r\n"),
+            ("partie sans nom", "$offer${part("Content-Disposition: form-data", "x")}--lim--\r\n"),
+            ("autre frontière", "--autre\r\n$sdp\r\n\r\nm=audio\r\n--autre--\r\n"),
+        ] { gate_http(mut b, calls(form, bad.1), " [${bad.0}]") }
+        gate_http(mut b, calls("multipart/form-data", "$offer--lim--\r\n"), " [sans frontière]")
+        gate_http(mut b, calls("application/sdp", SDP_OFFER), " [corps SDP]")
+        gate_http(mut b, calls("", SDP_OFFER), " [sans type]")
+    }
+    if b.case("GAT-11/corps-trop-grand") {
+        let big = std.text.join(Vec.filled(1_100_000, "a"), "")
+        gate_http(mut b, calls(form, "${part(sdp, "m=audio $big")}--lim--\r\n"), " [1,1 Mo en parties]")
+        gate_http(mut b, calls(url, "sdp=m%3Daudio$big"), " [1,1 Mo encodé]")
+    }
+    if b.case("GAT-11/autres-methodes") {
+        for m in ["GET", "HEAD", "PUT", "OPTIONS"] {
+            gate_http(mut b, Req { method: m.clone(), path: "/v1/realtime/calls" }.header("Authorization", "Bearer $GATE_KEY"), " [avec la clé]")
+        }
+        let r = post("/v1/realtime/calls/").header("Authorization", "Bearer $GATE_KEY")
+        gate_http(mut b, r, " [barre finale]")
     }
 }
 
@@ -498,6 +608,8 @@ priv fn gate_logs(mut b: Bench)
             w.close()
         }
         b.note_log("close id=", 1)
+        gate_http(mut b, calls("application/x-www-form-urlencoded", "sdp=m%3Daudio"), " [offre]")
+        b.note_log("realtime calls", 1)
         gate_http(mut b, get("/secret"), "")
         gate_http(mut b, get("/secret").header("Authorization", "Bearer $GATE_KEY"), " [avec la clé]")
         if gate_open(mut b, "/v1/realtime") is .Some(w) {
@@ -511,7 +623,7 @@ priv fn gate_logs(mut b: Bench)
             take(mut b, mut w, 10_000)
             w.close()
         }
-        b.note_log("", 6)
+        b.note_log("", 7)
     }
 }
 
