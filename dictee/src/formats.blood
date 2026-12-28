@@ -1,0 +1,260 @@
+/// Rendu des réponses de transcription (json, text, srt, vtt, verbose_json, diarized_json) et événements SSE.
+namespace dictee
+
+/// Un sous-titre se ferme avant le mot qui dépasserait l'une de ces limites.
+const MAX_CUE_SECONDS: f64 = 7.0
+const MAX_CUE_CHARACTERS: u64 = 84
+
+/// Un sous-titre : les mots qu'il porte, de l'instant du premier à la fin du dernier.
+pub struct Cue {
+    pub start: f64
+    pub end: f64
+    pub text: str
+    pub speaker: Option<str>
+}
+
+/// Le corps d'une réponse : un objet JSON, ou un texte.
+pub enum Rendered {
+    Object(J),
+    Text(str),
+}
+
+/// Regroupe les mots en sous-titres. Un sous-titre se ferme après un mot qui finit une phrase, avant le mot qui le
+/// ferait durer plus de 7 s ou dépasser 84 caractères et, si `split_on_speaker`, quand la personne change. Sans cette
+/// découpe, un sous-titre peut couvrir plusieurs personnes et n'en désigne aucune.
+pub fn build_cues(words: [Word], split_on_speaker: bool) -> Vec<Cue> {
+    let cues: Vec<Cue> = []
+    // Le sous-titre en cours va du mot `first` à la fin ; `size` compte ses caractères, espaces comprises.
+    let first: u64 = 0
+    let size: u64 = 0
+    for i in 0..words.len() {
+        let length = py_len(words[i].text)
+        if i > first {
+            let overflow = words[i].end - words[first].start > MAX_CUE_SECONDS
+                || size + 1 + length > MAX_CUE_CHARACTERS
+                || (split_on_speaker && speaker_differs(words[i], words[i - 1]))
+            if overflow {
+                cues.push(cue_of(words, first, i, split_on_speaker))
+                first = i
+                size = 0
+            }
+        }
+        size += if i > first { length + 1 } else { length }
+        let text: str = words[i].text.clone()
+        if text.ends_with(".") || text.ends_with("?") || text.ends_with("!") || text.ends_with("…") {
+            cues.push(cue_of(words, first, i + 1, split_on_speaker))
+            first = i + 1
+            size = 0
+        }
+    }
+    if first < words.len() { cues.push(cue_of(words, first, words.len(), split_on_speaker)) }
+    cues
+}
+
+fn speaker_differs(a: Word, b: Word) -> bool {
+    a.speaker.is_some() != b.speaker.is_some() || (a.speaker ?? "") != (b.speaker ?? "")
+}
+
+/// Le sous-titre des mots `from..to`.
+fn cue_of(words: [Word], from: u64, to: u64, split_on_speaker: bool) -> Cue {
+    let text = words[from].text.clone()
+    for i in from + 1..to { text.push(" ${words[i].text}") }
+    Cue {
+        start: words[from].start,
+        end: words[to - 1].end,
+        text,
+        speaker: if split_on_speaker { words[from].speaker.clone() } else { .None },
+    }
+}
+
+/// Les sous-titres d'une transcription. Avec des segments, elle vient de la séparation des personnes, et ses
+/// sous-titres la suivent.
+fn cues_of(t: Transcript) -> Vec<Cue> {
+    build_cues(t.words.view_of(), t.segments.is_some())
+}
+
+/// `round(x, 3)` : arrondi sur la valeur exacte.
+fn round_ms(x: f64) -> f64 {
+    std.num.parse_f64(py_fixed(x, 3)) ?? x
+}
+
+/// Un instant en `HH:MM:SS` suivi des millisecondes, après `,` (srt) ou `.` (vtt).
+fn timestamp(seconds: f64, separator: str) -> str {
+    let ms = std.num.max(0, py_round(seconds * 1000.0))
+    "${padded(ms / 3_600_000, 2)}:${padded(ms / 60_000 % 60, 2)}:${padded(ms / 1000 % 60, 2)}$separator${padded(ms % 1000, 3)}"
+}
+
+fn padded(n: i64, width: u64) -> str {
+    let digits = "$n"
+    if digits.len() >= width { digits } else { "${"0".repeat(width - digits.len())}$digits" }
+}
+
+/// Le texte seul, ou un paragraphe précédé de sa personne à chaque tour de parole.
+fn plain_text(t: Transcript) -> str {
+    let .Some(segments) = t.segments else { return t.text.clone() }
+    let turns: Vec<str> = []
+    for s in segments { turns.push("${s.speaker} : ${s.text}") }
+    std.text.join(turns, "\n\n")
+}
+
+fn srt(t: Transcript) -> str {
+    let out = ""
+    let number: u64 = 0
+    for cue in cues_of(t) {
+        number += 1
+        if number > 1 { out.push("\n") }
+        out.push("$number\n${timestamp(cue.start, ",")} --> ${timestamp(cue.end, ",")}\n")
+        if cue.speaker is .Some(speaker) { out.push("$speaker : ") }
+        out.push("${cue.text}\n")
+    }
+    out
+}
+
+fn vtt(t: Transcript) -> str {
+    let out = "WEBVTT\n\n"
+    let started = false
+    for cue in cues_of(t) {
+        if started { out.push("\n") }
+        started = true
+        out.push("${timestamp(cue.start, ".")} --> ${timestamp(cue.end, ".")}\n")
+        if cue.speaker is .Some(speaker) { out.push("<v $speaker>") }
+        // `&` et `<` ouvriraient une entité ou une balise dans le texte d'un sous-titre.
+        let text: str = cue.text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        out.push("$text\n")
+    }
+    out
+}
+
+fn verbose_json(t: Transcript, granularities: [str]) -> J fails { ApiError } {
+    let fields: Vec<(str, J)> = [
+        ("task", .Str("transcribe")),
+        ("language", .Str(to_iso_language(.Some(t.language.clone()))?)),
+        ("duration", .Float(round_ms(t.duration))),
+        ("text", .Str(t.text.clone())),
+    ]
+    let want_words = false
+    let want_segments = false
+    for g in granularities {
+        if g == "word" { want_words = true }
+        if g == "segment" { want_segments = true }
+    }
+    if want_words {
+        let words: Vec<J> = []
+        for w in t.words {
+            words.push(
+                .Obj([
+                    ("word", .Str(w.text.clone())),
+                    ("start", .Float(round_ms(w.start))),
+                    ("end", .Float(round_ms(w.end))),
+                ]),
+            )
+        }
+        fields.push(("words", .List(words)))
+    }
+    if want_segments {
+        let segments: Vec<J> = []
+        for cue in cues_of(t) {
+            // Les champs à zéro n'ont pas de sens ici, mais les clients stricts (le SDK d'OpenAI) les exigent.
+            segments.push(
+                .Obj([
+                    ("id", .Int(segments.len().to_i64())),
+                    ("seek", .Int(0)),
+                    ("start", .Float(round_ms(cue.start))),
+                    ("end", .Float(round_ms(cue.end))),
+                    ("text", .Str(cue.text.clone())),
+                    ("tokens", .List([])),
+                    ("temperature", .Float(0.0)),
+                    ("avg_logprob", .Float(0.0)),
+                    ("compression_ratio", .Float(0.0)),
+                    ("no_speech_prob", .Float(0.0)),
+                ]),
+            )
+        }
+        fields.push(("segments", .List(segments)))
+    }
+    .Obj(fields)
+}
+
+fn segment_json(s: Segment) -> J {
+    .Obj([
+        ("type", .Str("transcript.text.segment")),
+        ("id", .Str(s.id.clone())),
+        ("start", .Float(round_ms(s.start))),
+        ("end", .Float(round_ms(s.end))),
+        ("speaker", .Str(s.speaker.clone())),
+        ("text", .Str(s.text.clone())),
+    ])
+}
+
+fn diarized_json(t: Transcript) -> J {
+    // Sans séparation des personnes, il n'y a aucun segment à rendre.
+    let segments: Vec<J> = []
+    if t.segments is .Some(items) {
+        for s in items { segments.push(segment_json(s)) }
+    }
+    .Obj([
+        ("task", .Str("transcribe")),
+        ("duration", .Float(round_ms(t.duration))),
+        ("text", .Str(t.text.clone())),
+        ("segments", .List(segments)),
+    ])
+}
+
+/// Le corps de la réponse dans le format demandé. `granularities` ne sert qu'à `verbose_json` : `word` ajoute les mots,
+/// `segment` les sous-titres.
+pub fn render_body(t: Transcript, format: str, granularities: [str]) -> Rendered fails { ApiError } {
+    match format {
+        "json" => .Object(.Obj([("text", .Str(plain_text(t)))])),
+        "text" => .Text(plain_text(t)),
+        "srt" => .Text(srt(t)),
+        "vtt" => .Text(vtt(t)),
+        "verbose_json" => .Object(verbose_json(t, granularities)?),
+        "diarized_json" => .Object(diarized_json(t)),
+        _ => { fail unsupported_format(format) },
+    }
+}
+
+/// La réponse HTTP d'une transcription : un objet part en JSON, un texte en texte brut, sauf `vtt` qui a son type.
+pub fn render(t: Transcript, format: str, granularities: [str]) -> Reply fails { ApiError } {
+    match render_body(t, format, granularities)? {
+        .Object(body) => json_reply(200, body),
+        .Text(body) => {
+            let kind = if format == "vtt" { "text/vtt; charset=utf-8" } else { "text/plain; charset=utf-8" }
+            text_reply(200, kind, body)
+        },
+    }
+}
+
+fn sse_event(body: J) -> str {
+    "data: ${dump(body, .Spaced)}\n\n"
+}
+
+pub fn delta_event(text: str) -> str {
+    sse_event(.Obj([("type", .Str("transcript.text.delta")), ("delta", .Str(text.clone()))]))
+}
+
+pub fn segment_event(segment: Segment) -> str {
+    sse_event(segment_json(segment))
+}
+
+pub fn done_event(text: str) -> str {
+    sse_event(.Obj([("type", .Str("transcript.text.done")), ("text", .Str(text.clone()))]))
+}
+
+/// L'événement d'erreur d'une réponse en continu déjà commencée : le corps de l'erreur de l'API, sous `error`.
+pub fn error_event(e: ApiError) -> str {
+    sse_event(
+        .Obj([
+            ("type", .Str("error")),
+            (
+                "error",
+                .Obj([
+                    ("message", .Str(e.message.clone())),
+                    ("type", .Str(e.kind.clone())),
+                    ("param", opt_str(e.param)),
+                    ("code", opt_str(e.code)),
+                ]),
+            ),
+        ]),
+    )
+}

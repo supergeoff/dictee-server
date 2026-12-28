@@ -1,0 +1,176 @@
+namespace dictee
+
+fn one_word(text: str, start: f64, end: f64, speaker: str) -> Word {
+    Word { text: text.clone(), start, end, speaker: if speaker.is_empty() { .None } else { .Some(speaker.clone()) } }
+}
+
+/// Des mots d'une durée de `step` secondes, mis bout à bout à partir de zéro.
+fn sequence(texts: Vec<str>, step: f64) -> Vec<Word> {
+    let words: Vec<Word> = []
+    for t in texts {
+        let i = words.len().to_f64()
+        words.push(one_word(t, i * step, (i + 1.0) * step, ""))
+    }
+    words
+}
+
+fn cue_texts(words: Vec<Word>, split: bool) -> str {
+    let out: Vec<str> = []
+    for c in build_cues(words.view_of(), split) { out.push(c.text.clone()) }
+    std.text.join(out, "|")
+}
+
+fn talk(speakers: bool) -> Vec<Word> {
+    let a = if speakers { "A" } else { "" }
+    let b = if speakers { "B" } else { "" }
+    [one_word("Bonjour", 0.0, 0.4, a), one_word("à", 0.5, 0.6, a), one_word("tous.", 0.6, 1.2, a), one_word("Salut.", 2.0, 2.5, b)]
+}
+
+fn turns() -> Vec<Segment> {
+    [
+        Segment { id: "seg_0", start: 0.0, end: 1.2, speaker: "A", text: "Bonjour à tous." },
+        Segment { id: "seg_1", start: 2.0, end: 2.5, speaker: "B", text: "Salut." },
+    ]
+}
+
+fn meeting(move words: Vec<Word>, move segments: Option<Vec<Segment>>) -> Transcript {
+    Transcript { text: "Bonjour à tous. Salut.", words, duration: 2.5, language: "fr", segments }
+}
+
+fn diarized() -> Transcript {
+    meeting(talk(true), .Some(turns()))
+}
+
+fn plain() -> Transcript {
+    meeting(talk(false), .None)
+}
+
+fn body(t: Transcript, format: str, granularities: Vec<str>) -> str {
+    try {
+        match render_body(t, format, granularities.view_of())? {
+            .Object(j) => dump(j, .Reply),
+            .Text(s) => s.clone(),
+        }
+    } catch {
+        ApiError { status, param, .. } => "$status ${param ?? ""}",
+    }
+}
+
+fn content_type(format: str) -> str {
+    try {
+        let reply = render(plain(), format, [])?
+        reply.headers[0].1.clone()
+    } catch {
+        ApiError { .. } => "refused",
+    }
+}
+
+test "un sous-titre se ferme à la fin d'une phrase, pas sur une virgule" {
+    assert cue_texts(sequence(["Un", "deux.", "Trois?", "Quatre!", "Cinq…", "Six"], 1.0), false)
+        == "Un deux.|Trois?|Quatre!|Cinq…|Six"
+    assert cue_texts(sequence(["Un,", "deux;", "trois:"], 1.0), false) == "Un, deux; trois:"
+    assert cue_texts([], true) == ""
+}
+
+test "les bornes de 7 s et de 84 caractères sont incluses" {
+    let ten: Vec<str> = []
+    for _ in 0..10 { ten.push("mot") }
+    assert cue_texts(sequence(ten, 1.0), false) == "mot mot mot mot mot mot mot|mot mot mot"
+    let a = "é".repeat(40)
+    let b = "b".repeat(43)
+    assert cue_texts(sequence([a.clone(), b.clone(), "c"], 0.1), false) == "$a $b|c"
+    let long = "x".repeat(100)
+    assert cue_texts(sequence([long.clone(), "fin"], 10.0), false) == "$long|fin"
+}
+
+test "le changement de personne ne coupe que sur demande" {
+    let words: Vec<Word> = [one_word("Oui", 0.0, 0.5, "A"), one_word("non", 0.5, 1.0, "B"), one_word("peut-être", 1.0, 1.5, "B")]
+    let cues = build_cues(words.view_of(), true)
+    assert cues.len() == 2 && (cues[1].speaker ?? "") == "B" && cues[1].start == 0.5 && cues[1].end == 1.5
+    let merged = build_cues(words.view_of(), false)
+    assert merged.len() == 1 && merged[0].speaker is .None
+}
+
+test "srt, avec et sans personnes" {
+    let spoken = "1\n00:00:00,000 --> 00:00:01,200\nBonjour à tous.\n\n2\n00:00:02,000 --> 00:00:02,500\nSalut.\n"
+    assert body(plain(), "srt", []) == spoken
+    assert body(meeting(talk(true), .None), "srt", []) == spoken
+    // Des segments sans personne sur les mots : le moteur ne le produit pas, dictee étiquette tous les mots.
+    assert body(meeting(talk(false), .Some(turns())), "srt", []) == spoken
+    assert body(diarized(), "srt", [])
+        == "1\n00:00:00,000 --> 00:00:01,200\nA : Bonjour à tous.\n\n2\n00:00:02,000 --> 00:00:02,500\nB : Salut.\n"
+}
+
+test "les instants s'arrondissent à la milliseconde, au pair, et comptent les heures" {
+    let cases: Vec<(f64, str)> = [
+        (0.0, "00:00:00,000"), (1.2346, "00:00:01,235"), (61.0, "00:01:01,000"), (3661.5, "01:01:01,500"),
+        (0.0005, "00:00:00,000"), (0.0015, "00:00:00,002"), (-3.0, "00:00:00,000"), (360000.0, "100:00:00,000"),
+    ]
+    for case in cases {
+        let t = Transcript { text: "mot", words: [one_word("mot", case.0, case.0 + 1.0, "")], duration: 1.0, language: "fr" }
+        assert body(t, "srt", []).starts_with("1\n${case.1} --> ")
+    }
+}
+
+test "vtt note la personne et échappe les balises, que srt garde" {
+    assert body(diarized(), "vtt", [])
+        == "WEBVTT\n\n00:00:00.000 --> 00:00:01.200\n<v A>Bonjour à tous.\n\n00:00:02.000 --> 00:00:02.500\n<v B>Salut.\n"
+    let words: Vec<Word> = [one_word("a<b", 0.0, 0.5, ""), one_word("&", 0.5, 0.8, ""), one_word("c>\"", 0.8, 1.0, "")]
+    let t = Transcript { text: "x", words, duration: 1.0, language: "fr" }
+    assert body(t, "vtt", []).ends_with("a&lt;b &amp; c&gt;\"\n")
+    assert body(t, "srt", []).ends_with("a<b & c>\"\n")
+}
+
+test "json et text portent un paragraphe par tour" {
+    assert body(plain(), "json", []) == "{\"text\":\"Bonjour à tous. Salut.\"}"
+    assert body(plain(), "text", []) == "Bonjour à tous. Salut."
+    assert body(diarized(), "json", []) == "{\"text\":\"A : Bonjour à tous.\\n\\nB : Salut.\"}"
+    assert body(diarized(), "text", []) == "A : Bonjour à tous.\n\nB : Salut."
+}
+
+test "chaque format a son type de contenu" {
+    assert content_type("json") == "application/json" && content_type("verbose_json") == "application/json"
+    assert content_type("text") == "text/plain; charset=utf-8" && content_type("srt") == "text/plain; charset=utf-8"
+    assert content_type("vtt") == "text/vtt; charset=utf-8" && content_type("xml") == "refused"
+    assert body(plain(), "xml", []) == "400 response_format"
+}
+
+test "verbose_json n'ajoute que ce qui est demandé et arrondit à trois décimales" {
+    assert body(plain(), "verbose_json", [])
+        == "{\"task\":\"transcribe\",\"language\":\"fr\",\"duration\":2.5,\"text\":\"Bonjour à tous. Salut.\"}"
+    let t = Transcript { text: "mot", words: [one_word("mot", 0.12345, 0.98765, "")], duration: 1.23456, language: "fr-FR" }
+    let head = "{\"task\":\"transcribe\",\"language\":\"fr\",\"duration\":1.235,\"text\":\"mot\""
+    let words = ",\"words\":[{\"word\":\"mot\",\"start\":0.123,\"end\":0.988}]"
+    let segments = ",\"segments\":[{\"id\":0,\"seek\":0,\"start\":0.123,\"end\":0.988,\"text\":\"mot\",\"tokens\":[],"
+    segments.push("\"temperature\":0.0,\"avg_logprob\":0.0,\"compression_ratio\":0.0,\"no_speech_prob\":0.0}]")
+    assert body(t, "verbose_json", ["word"]) == "$head$words}"
+    assert body(t, "verbose_json", ["segment"]) == "$head$segments}"
+    assert body(t, "verbose_json", ["word", "segment"]) == "$head$words$segments}"
+}
+
+test "une transcription vide" {
+    for segments in [false, true] {
+        let empty = Transcript {
+            text: "",
+            words: [],
+            duration: -0.0,
+            language: "fr",
+            segments: if segments { .Some([]) } else { .None },
+        }
+        assert body(empty, "json", []) == "{\"text\":\"\"}" && body(empty, "text", []) == ""
+        assert body(empty, "srt", []) == "" && body(empty, "vtt", []) == "WEBVTT\n\n"
+        assert body(empty, "diarized_json", [])
+            == "{\"task\":\"transcribe\",\"duration\":-0.0,\"text\":\"\",\"segments\":[]}"
+    }
+}
+
+test "les événements SSE" {
+    assert delta_event("Bon") == "data: {\"type\": \"transcript.text.delta\", \"delta\": \"Bon\"}\n\n"
+    assert done_event("à\nbientôt") == "data: {\"type\": \"transcript.text.done\", \"text\": \"à\\nbientôt\"}\n\n"
+    let all = turns()
+    assert segment_event(all[0])
+        == "data: {\"type\": \"transcript.text.segment\", \"id\": \"seg_0\", \"start\": 0.0, \"end\": 1.2, \"speaker\": \"A\", \"text\": \"Bonjour à tous.\"}\n\n"
+    let busy = ApiError { status: 429, message: "Occupé.", kind: "rate_limit_error", code: .Some("overloaded") }
+    assert error_event(busy)
+        == "data: {\"type\": \"error\", \"error\": {\"message\": \"Occupé.\", \"type\": \"rate_limit_error\", \"param\": null, \"code\": \"overloaded\"}}\n\n"
+}

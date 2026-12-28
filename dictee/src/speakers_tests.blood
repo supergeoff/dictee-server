@@ -1,0 +1,64 @@
+namespace dictee
+
+/// Des mots d'une seconde portant ces personnes brutes ; `-` pour un mot sans personne.
+fn spoken(speakers: str) -> Vec<Word> {
+    let words: Vec<Word> = []
+    for s in speakers.split(" ") {
+        let i = words.len()
+        words.push(
+            Word {
+                text: "w$i",
+                start: i.to_f64(),
+                end: i.to_f64() + 0.5,
+                speaker: if s == "-" { .None } else { .Some(s.clone()) },
+            },
+        )
+    }
+    words
+}
+
+fn labels(speakers: str) -> str {
+    let out: Vec<str> = []
+    let words = spoken(speakers)
+    for w in label_speakers(words.view_of()) {
+        let label: str = w.speaker ?? "?"
+        out.push(label.clone())
+    }
+    std.text.join(out, " ")
+}
+
+test "les personnes prennent leur lettre dans l'ordre d'apparition" {
+    assert labels("3 1 3 2") == "A B A C"
+    assert labels("1 - 2 -") == "A A B B"
+    assert labels("- - 5") == "A A A" && labels("- -") == "A A"
+    assert label_speakers([]).is_empty()
+}
+
+test "après Z viennent S27 et S28" {
+    let raw: Vec<str> = []
+    for i in 0..28 { raw.push("$i") }
+    let out = labels(std.text.join(raw, " "))
+    assert out.starts_with("A B C ") && out.ends_with(" Y Z S27 S28")
+}
+
+test "les mots gardent leur ordre, leur texte et leurs instants" {
+    let words = spoken("7 -")
+    let out = label_speakers(words.view_of())
+    assert out.len() == 2 && out[1].text == "w1" && out[1].start == 1.0 && out[1].end == 1.5
+    assert (words[0].speaker ?? "") == "7"
+}
+
+test "les mots consécutifs d'une personne forment un segment" {
+    let words = spoken("A A B A")
+    let out = build_segments(words.view_of())?
+    assert out.len() == 3
+    assert out[0].id == "seg_0" && out[0].text == "w0 w1" && out[0].start == 0.0 && out[0].end == 1.5
+    assert out[1].id == "seg_1" && out[1].speaker == "B" && out[2].id == "seg_2" && out[2].speaker == "A"
+    assert build_segments([])?.is_empty()
+}
+
+test "grouper des mots sans personne échoue" {
+    let words = spoken("A -")
+    let refused = try { let _ = build_segments(words.view_of())?; false } catch { MissingSpeaker { .. } => true }
+    assert refused
+}
