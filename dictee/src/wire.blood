@@ -1,0 +1,86 @@
+/// Attente et entrées-sorties d'un descripteur de réseau non bloquant, avec un délai. L'annulation de la tâche réveille
+/// toute attente.
+namespace dictee
+
+/// L'autre côté a raccroché, ou n'a rien envoyé ou rien lu à temps.
+@derive(Copy)
+pub struct Gone {}
+
+/// Met le descripteur en mode non bloquant et ouvre sa surveillance, à fermer par `Poll.close`.
+pub fn watch(fd: std.os.Fd) -> std.sys.Poller needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    poll
+}
+
+pub fn unwatch(mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = try std.sys.Poll.close(mut poll)
+}
+
+/// Attend que le descripteur se lise (ou s'écrive avec `writing`), au plus tard à `deadline`. Rend faux au-delà ou si la
+/// tâche est annulée.
+pub fn wait_fd(fd: std.os.Fd, mut poll: std.sys.Poller, writing: bool, deadline: u64) -> bool
+    needs { std.sys.Poll, std.sys.Clock } {
+    let want = std.sys.Interest.of(if writing { .Writable } else { .Readable })
+    if (try std.sys.Poll.modify_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, want)).is_err() { return false }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        if std.tasks.scope_cancelled() { return false }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return false }
+        events.clear()
+        let .Ok(count) = try std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now)) else { return false }
+        if count > 0 { return true }
+    }
+}
+
+/// Lit au plus `max` octets à la suite de `into` ; rend 0 quand l'autre côté a fini d'envoyer.
+pub fn read_fd(fd: std.os.Fd, mut poll: std.sys.Poller, mut into: std.bytes.Bytes, max: u64, deadline: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
+    loop {
+        if !wait_fd(fd, mut poll, false, deadline) { fail Gone {} }
+        match try std.sys.Net.recv_upto(fd, mut into, max) {
+            .Ok(got) => return got,
+            .Err(e) => if !(e.kind is .WouldBlock) { fail Gone {} },
+        }
+    }
+}
+
+/// Écrit tous les octets.
+pub fn write_fd(fd: std.os.Fd, mut poll: std.sys.Poller, bytes: std.bytes.Bytes, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        match try std.sys.Net.send_from(fd, bytes, at) {
+            .Ok(sent) => {
+                at += sent
+            },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail Gone {} }
+                if !wait_fd(fd, mut poll, true, deadline) { fail Gone {} }
+            },
+        }
+    }
+}
+
+/// Rend la main quand l'autre côté raccroche, ou quand la tâche est annulée. Rien n'est lu : ce que le client envoie
+/// d'avance reste pour la connexion.
+pub fn wait_gone(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    match move try watch(fd) {
+        .Ok(poll) => {
+            let events: Vec<std.sys.PollEvent> = []
+            loop {
+                events.clear()
+                if std.tasks.scope_cancelled() { break }
+                let waited: Option<u64> = try std.sys.Poll.wait(mut poll, mut events, .None)
+                if waited is .None { break }
+                if (events.any { e => e.hangup || e.error }) { break }
+                // Des octets attendent déjà : on guette le départ sans boucler à vide.
+                let _ = try std.tasks.sleep(std.time.millis(50))
+            }
+            unwatch(mut poll)
+        },
+        .Err(_) => {},
+    }
+}

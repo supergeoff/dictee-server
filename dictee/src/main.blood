@@ -1,5 +1,132 @@
+/// Lance dictee, réglé par les variables d'environnement.
 namespace dictee
 
-pub fn main() -> u8 {
-    0
+/// Le port d'écoute, sur toutes les adresses de la machine.
+const PORT: u16 = 8000
+/// Les connexions servies en même temps ; les suivantes attendent leur tour.
+const CONNECTIONS: u64 = 200
+/// Le délai laissé aux requêtes en cours à l'arrêt, plus court que celui de Docker.
+const GRACE_NS: u64 = 20_000_000_000
+
+pub fn main() -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Process, std.sys.Dns
+} {
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "healthcheck" {
+        return provide { http.DnsLookup } { if healthy("http://127.0.0.1:$PORT/health") { 0u8 } else { 1u8 } }
+    }
+    let env = Map.new<str, str>()
+    for name in SETTING_NAMES { env.insert(name.clone(), std.os.env(name) ?? "") }
+    let settings = try { read_settings(env)? } catch {
+        BadSettings { message } => {
+            std.sys.Stdio.eprintln("configuration error: $message")
+            return 1
+        },
+    }
+    if (try prepare_store(settings.db_path)).is_err() || (try std.sys.Fs.make_dir_all(settings.tasks_dir())).is_err() {
+        std.sys.Stdio.eprintln("startup error: the database folder is not writable")
+        return 1
+    }
+    provide { std.tasks.PoolTasks, http.DnsLookup, Store.File(settings.db_path) } { serve(settings) }
+}
+
+/// Vrai si le serveur local répond 200.
+pub fn healthy(url: str) -> bool
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup
+    } {
+    let answer: Option<Answer> = try exchange(Call { method: "GET", url: url.clone(), idle_s: .Some(5.0) })
+    match answer {
+        .Some(a) => a.status == 200,
+        .None => false,
+    }
+}
+
+/// Écoute jusqu'à SIGTERM ou SIGINT, puis laisse finir les requêtes en cours. Rend le code de sortie d'un processus
+/// arrêté par ce signal.
+fn serve(settings: Settings) -> u8 needs { World, std.sys.Signals } {
+    let address: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(0), port: PORT }
+    let opened: Option<std.os.Fd> = try std.sys.Net.listen(address, .{ backlog: 2048 })
+    let .Some(listener) = move opened else {
+        std.sys.Stdio.eprintln("startup error: port $PORT is not available")
+        return 1
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let watched: Option<std.sys.SignalWatcher> = try std.sys.Signals.open([.Term, .Int])
+    let .Some(signals) = move watched else { return 1 }
+    let app = App { settings: settings.clone() }
+    let queue = std.sync.Channel.unbounded<std.os.Fd>()
+    let busy = std.sync.Atomic.new(0u64)
+    let stopping = std.sync.Atomic.new(false)
+    let code: u8 = scope {
+        let accepting = fork { accept_all(listener, queue) }
+        let serving = fork { std.tasks.run_workers(CONNECTIONS) { _i => work(queue, app, busy, stopping) } }
+        let caught: Option<Option<std.sys.Signal>> = try std.sys.Signals.wait(signals, .None)
+        stopping.store(true, .Release)
+        std.tasks.Task.cancel(move accepting)
+        let until = std.sys.Clock.now() + GRACE_NS
+        while busy.load(.Acquire) > 0 && std.sys.Clock.now() < until { let _ = try std.tasks.sleep(std.time.millis(20)) }
+        std.sync.Channel.close(queue)
+        std.tasks.Task.cancel(move serving)
+        if caught is .Some(.Some(.Int)) { 130 } else { 143 }
+    }
+    let _ = try std.sys.Signals.close(move signals)
+    std.sync.Channel.close_drain(move queue) { move fd => std.sys.Net.close_quiet(move fd) }
+    let _ = std.sync.Atomic.into_inner(move busy)
+    let _ = std.sync.Atomic.into_inner(move stopping)
+    let App { .. } = move app
+    code
+}
+
+/// Confie chaque connexion acceptée à la file.
+fn accept_all(listener: std.os.Fd, queue: std.sync.Channel<std.os.Fd>)
+    needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        match move try std.sys.Net.accept(listener) {
+            .Ok(fd) => {
+                match move queue.send(move fd) {
+                    .Ok(_) => {},
+                    .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+                    .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+                }
+            },
+            // Une connexion déjà partie, ou plus de descripteur libre : on réessaie sans boucler à vide.
+            .Err(_) => { let _ = try std.tasks.sleep(std.time.millis(20)) },
+        }
+    }
+}
+
+/// Sert une connexion après l'autre.
+fn work(queue: std.sync.Channel<std.os.Fd>, app: App, busy: std.sync.Atomic<u64>, stopping: std.sync.Atomic<bool>)
+    needs { World } {
+    loop {
+        match move try queue.recv() {
+            .Ok(fd) => {
+                match move Conn.open(move fd) {
+                    .Some(c) => {
+                        converse(mut c, app, busy, stopping)
+                        c.close()
+                    },
+                    .None => {},
+                }
+            },
+            .Err(_) => return,
+        }
+    }
+}
+
+/// Répond aux requêtes d'une connexion, l'une après l'autre.
+fn converse(mut c: Conn, app: App, busy: std.sync.Atomic<u64>, stopping: std.sync.Atomic<bool>) needs { World } {
+    let first = true
+    loop {
+        let .Some(request) = c.next_request(first) else { return }
+        first = false
+        let _ = busy.fetch_add(1, .AcqRel)
+        if stopping.load(.Acquire) { c.closing = true }
+        let sent = (try answer(mut c, request, app)).is_ok()
+        let _ = busy.fetch_sub(1, .AcqRel)
+        if !sent || c.closing || stopping.load(.Acquire) { return }
+    }
 }

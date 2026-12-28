@@ -1,0 +1,42 @@
+namespace dictee
+
+fn required() -> Map<str, str> {
+    let env = Map.new<str, str>()
+    for name in [
+        "LITELLM_URL", "LITELLM_API_KEY", "OPENWEBUI_SERVICE_KEY", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET",
+        "PUBLIC_URL", "SESSION_SECRET", "CRISPASR_API_KEY",
+    ] { env.insert(name.clone(), "x") }
+    env
+}
+
+fn refusal(name: str, value: str) -> str {
+    let env = required()
+    env.insert(name.clone(), value.clone())
+    try { let _ = read_settings(env)?; "" } catch { BadSettings { message } => message }
+}
+
+test "les valeurs par défaut" {
+    let s = read_settings(required())?
+    assert s.cleanup_model == "simple" && s.default_voice == "Lucien" && s.long_audio_seconds == 600.0
+    assert s.max_upload_mb == 300 && s.max_queued_long == 3 && s.task_retention_hours == 24.0
+    assert s.db_path == "/data/dictee.db" && s.tasks_dir() == "/data/tasks"
+    assert s.crispasr_url == "http://crispasr:8080" && s.diar_method == "sortformer"
+    assert s.live_max_sessions == 2 && s.live_threads == 4 && s.live_stream_args.is_empty()
+    assert s.tts_url == "http://phonon:8880" && s.tts_sample_rate == 24000 && s.tts_max_concurrent == 1
+}
+
+test "les refus nomment la variable" {
+    assert refusal("SESSION_SECRET", "  ") == "missing required environment variables: SESSION_SECRET"
+    assert refusal("CRISPASR_API_KEY", "") == "missing required environment variables: CRISPASR_API_KEY"
+    assert refusal("MAX_UPLOAD_MB", "beaucoup") == "MAX_UPLOAD_MB must be a int, got 'beaucoup'"
+    assert refusal("TASK_RETENTION_HOURS", "un") == "TASK_RETENTION_HOURS must be a float, got 'un'"
+    assert refusal("TTS_MAX_CONCURRENT", "0") == "TTS_MAX_CONCURRENT must be at least 1, got 0"
+    assert refusal("LIVE_MAX_SESSIONS", "-1") == "LIVE_MAX_SESSIONS must be at least 1, got -1"
+    assert refusal("STT_ENGINE", "nemo") == "STT_ENGINE must be one of crispasr, got 'nemo'"
+    assert refusal("TASK_RETENTION_HOURS", "1.5") == "" && refusal("TTS_MAX_CONCURRENT", "1") == ""
+}
+
+test "LIVE_STREAM_ARGS se découpe comme une ligne de shell" {
+    assert shell_words("--keep 'a b' \"c \\\" d\"  e\\ f ''")? == ["--keep", "a b", "c \" d", "e f", ""]
+    assert (try shell_words("--keep 'a")).is_err()
+}

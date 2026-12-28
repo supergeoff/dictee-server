@@ -1,0 +1,669 @@
+/// La base SQLite de dictee : comptes, clés, réglages et tâches. Chaque opération ouvre la base, la referme et forme une
+/// transaction ; un verrou les met à la suite les unes des autres.
+namespace dictee
+
+/// La base n'a pas répondu ou refuse une écriture.
+@derive(Copy)
+pub struct StoreError {}
+
+/// Version du schéma, rangée dans `pragma user_version`. La version 1 porte les comptes, les clés et les réglages ; la
+/// version 2 ajoute les tâches.
+const SCHEMA_VERSION: i64 = 2
+
+const SCHEMA: str = """
+create table if not exists users (
+    id integer primary key,
+    sub text not null unique,
+    email text not null unique,
+    name text not null,
+    created_at text not null,
+    last_login_at text not null
+);
+create table if not exists api_keys (
+    id integer primary key,
+    user_id integer not null references users (id),
+    label text not null,
+    prefix text not null,
+    hash text not null unique,
+    created_at text not null,
+    last_used_at text,
+    revoked_at text
+);
+create index if not exists api_keys_user_id on api_keys (user_id);
+create table if not exists settings (
+    user_id integer primary key references users (id),
+    glossary text not null default '',
+    instructions text not null default '',
+    voice text not null default ''
+);
+"""
+
+/// Les dates des tâches sont des secondes Unix entières. `owner` ne référence pas `users`, car le compte par défaut n'a
+/// pas de ligne.
+const TASKS_SCHEMA: str = """
+create table if not exists tasks (
+    id text primary key,
+    owner integer,
+    model text not null,
+    mode text not null,
+    language text not null,
+    response_format text not null,
+    granularities text not null,
+    upload_sha256 text not null,
+    params_sha256 text not null,
+    params text not null,
+    status text not null,
+    error_code text,
+    error_message text,
+    duration real not null,
+    progress real not null default 0,
+    cuts text,
+    result text,
+    attempts integer not null default 0,
+    created_at integer not null,
+    started_at integer,
+    completed_at integer,
+    expires_at integer
+);
+create index if not exists tasks_identical on tasks (owner, upload_sha256, params_sha256);
+create table if not exists task_chunks (
+    task_id text not null references tasks (id) on delete cascade,
+    idx integer not null,
+    start real not null,
+    "end" real not null,
+    text text not null,
+    words text not null,
+    primary key (task_id, idx)
+);
+"""
+
+/// Ce que la page montre d'une clé : jamais la clé elle-même.
+pub struct KeyInfo {
+    pub id: i64
+    pub label: str
+    pub prefix: str
+    pub created_at: str
+    pub last_used_at: Option<str>
+    pub revoked_at: Option<str>
+}
+
+/// Réglages d'un compte ; un texte vide renvoie à la valeur par défaut.
+@derive(std.Eq)
+pub struct StoredSettings {
+    pub glossary: str = ""
+    pub instructions: str = ""
+    pub voice: str = ""
+}
+
+/// Une tâche à créer, en file et sans progrès.
+pub struct NewTask {
+    pub id: str
+    pub owner: Option<i64>
+    pub model: str
+    pub params: TaskParams
+    pub response_format: str
+    pub granularities: Vec<str>
+    pub upload_sha256: str
+    pub duration: f64
+}
+
+/// Comptes, clés d'API et réglages. Les emails sont rangés en minuscules et les dates en ISO 8601 UTC.
+pub shareable service Accounts {
+    /// Crée le compte au premier passage de `sub` ; ensuite met à jour son email et son nom.
+    fn upsert_user(sub: str, email: str, name: str) -> i64 fails { StoreError };
+    fn user_by_email(email: str) -> Option<i64> fails { StoreError };
+    /// Le `sub` du compte. Une session cite un numéro de compte et son `sub` : si la base a été remise à zéro, seul le
+    /// `sub` dit que ce numéro n'est plus le sien.
+    fn user_sub(user_id: i64) -> Option<str> fails { StoreError };
+    /// Crée une clé et la rend en clair, pour la seule fois : la base n'en garde que l'empreinte.
+    fn create_key(user_id: i64, label: str) -> str fails { StoreError };
+    /// Le propriétaire d'une clé, dont le dernier usage est mis à jour ; `None` pour une clé inconnue ou révoquée.
+    fn key_owner(key: str) -> Option<i64> fails { StoreError };
+    /// Les clés d'un compte, révoquées comprises, de la plus ancienne à la plus récente.
+    fn list_keys(user_id: i64) -> Vec<KeyInfo> fails { StoreError };
+    /// Révoque une clé de ce compte ; faux si elle n'existe pas, appartient à un autre ou est déjà révoquée.
+    fn revoke_key(user_id: i64, key_id: i64) -> bool fails { StoreError };
+    fn settings_of(user_id: i64) -> StoredSettings fails { StoreError };
+    /// Enregistre les réglages donnés ; ceux qui valent `None` gardent leur valeur.
+    fn save_settings(user_id: i64, glossary: Option<str>, instructions: Option<str>, voice: Option<str>)
+        fails { StoreError };
+}
+
+/// Registre des tâches et de leurs morceaux. Une tâche finie garde sa première fin : rien ne la modifie ensuite. `now` et
+/// `expires_at` sont des secondes Unix. Une tâche inconnue rend `None`.
+pub shareable service Tasks {
+    fn create(task: NewTask, now: i64) -> Task fails { StoreError };
+    fn find(id: str) -> Option<Task> fails { StoreError };
+    /// La tâche de ce propriétaire ; `None` aussi pour un autre propriétaire ou une tâche effacée à `now`.
+    fn visible(id: str, owner: Option<i64>, now: i64) -> Option<Task> fails { StoreError };
+    /// La plus récente des tâches du propriétaire qu'un même envoi peut rejoindre : en file, en cours, ou réussie et pas
+    /// effacée à `now`. Une reformulation qui s'est repliée sur le texte brut ne se rejoint pas.
+    fn find_identical(owner: Option<i64>, upload_sha256: str, params_digest: str, now: i64) -> Option<Task>
+        fails { StoreError };
+    /// Passe la tâche en cours et compte ce démarrage ; `started_at` garde la date du premier.
+    fn start(id: str, now: i64) -> Option<Task> fails { StoreError };
+    /// Garde les points de coupe, pour qu'une reprise retrouve les mêmes morceaux.
+    fn set_cuts(id: str, cuts: Vec<f64>) fails { StoreError };
+    /// Garde un morceau et remplace celui du même rang.
+    fn save_chunk(id: str, chunk: Chunk) fails { StoreError };
+    fn chunks(id: str) -> Vec<Chunk> fails { StoreError };
+    fn set_progress(id: str, progress: f64) fails { StoreError };
+    fn complete(id: str, result: TaskResult, now: i64, expires_at: i64) -> Option<Task> fails { StoreError };
+    fn mark_failed(id: str, code: str, message: str, now: i64, expires_at: i64) -> Option<Task> fails { StoreError };
+    fn cancel(id: str, now: i64, expires_at: i64) -> Option<Task> fails { StoreError };
+    /// Les tâches en file ou en cours, de la plus ancienne à la plus récente.
+    fn unfinished() -> Vec<Task> fails { StoreError };
+    /// Efface les tâches dont `expires_at` est atteint, avec leurs morceaux, et rend leurs identifiants triés.
+    fn delete_expired(now: i64) -> Vec<str> fails { StoreError };
+    fn known_ids() -> Vec<str> fails { StoreError };
+}
+
+/// La base du fichier `path`, que `prepare_store` a créée ou mise à niveau.
+pub layer Store.File(path: str): Accounts, Tasks needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let lock: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    defer free_lock(move lock)
+
+    fn upsert_user(sub: str, email: str, name: str) -> i64 fails { StoreError } {
+        let now = iso_now()
+        let rows = ask(lock, path, """
+insert into users (sub, email, name, created_at, last_login_at) values (?, ?, ?, ?, ?)
+on conflict (sub) do update set email = excluded.email, name = excluded.name, last_login_at = excluded.last_login_at
+returning id
+""", [text(sub), text(plain_email(email)), text(name), text(now), text(now)])?
+        first_int(rows) ?? fail StoreError {}
+    }
+
+    fn user_by_email(email: str) -> Option<i64> fails { StoreError } {
+        first_int(ask(lock, path, "select id from users where email = ?", [text(plain_email(email))])?)
+    }
+
+    fn user_sub(user_id: i64) -> Option<str> fails { StoreError } {
+        let rows = ask(lock, path, "select sub from users where id = ?", [.Int(user_id)])?
+        if rows.is_empty() { .None } else { .Some(cell_text(rows, 0, 0)) }
+    }
+
+    fn create_key(user_id: i64, label: str) -> str fails { StoreError } {
+        let .Ok(secret) = try std.sys.Random.bytes(32) else { fail StoreError {} }
+        let key = "dk_${std.enc.base64_str(secret, .UrlNoPad)}"
+        let shown: str = key[0..10].clone()
+        let _ = ask(lock, path, "insert into api_keys (user_id, label, prefix, hash, created_at) values (?, ?, ?, ?, ?) returning id", [
+                .Int(user_id), text(label), text(shown), text(hash_key(key)), text(iso_now()),
+            ])?
+        key
+    }
+
+    fn key_owner(key: str) -> Option<i64> fails { StoreError } {
+        first_int(ask(lock, path, "update api_keys set last_used_at = ? where hash = ? and revoked_at is null returning user_id", [
+                text(iso_now()), text(hash_key(key)),
+            ])?)
+    }
+
+    fn list_keys(user_id: i64) -> Vec<KeyInfo> fails { StoreError } {
+        let rows = ask(lock, path, """
+select id, label, prefix, created_at, last_used_at, revoked_at from api_keys where user_id = ? order by id
+""", [.Int(user_id)])?
+        let out: Vec<KeyInfo> = []
+        for i in 0..rows.len() {
+            out.push(KeyInfo {
+                id: cell_int(rows, i, 0),
+                label: cell_text(rows, i, 1),
+                prefix: cell_text(rows, i, 2),
+                created_at: cell_text(rows, i, 3),
+                last_used_at: maybe_text(rows, i, 4),
+                revoked_at: maybe_text(rows, i, 5),
+            })
+        }
+        out
+    }
+
+    fn revoke_key(user_id: i64, key_id: i64) -> bool fails { StoreError } {
+        let rows = ask(lock, path, """
+update api_keys set revoked_at = ? where id = ? and user_id = ? and revoked_at is null returning id
+""", [text(iso_now()), .Int(key_id), .Int(user_id)])?
+        !rows.is_empty()
+    }
+
+    fn settings_of(user_id: i64) -> StoredSettings fails { StoreError } {
+        let rows = ask(lock, path, "select glossary, instructions, voice from settings where user_id = ?", [.Int(user_id)])?
+        if rows.is_empty() { return StoredSettings {} }
+        StoredSettings {
+            glossary: cell_text(rows, 0, 0),
+            instructions: cell_text(rows, 0, 1),
+            voice: cell_text(rows, 0, 2),
+        }
+    }
+
+    fn save_settings(user_id: i64, glossary: Option<str>, instructions: Option<str>, voice: Option<str>)
+        fails { StoreError } {
+        let _ = ask(lock, path, """
+insert into settings (user_id, glossary, instructions, voice)
+values (?1, coalesce(?2, ''), coalesce(?3, ''), coalesce(?4, ''))
+on conflict (user_id) do update set
+glossary = coalesce(?2, glossary), instructions = coalesce(?3, instructions), voice = coalesce(?4, voice)
+returning user_id
+""", [.Int(user_id), maybe(glossary), maybe(instructions), maybe(voice)])?
+    }
+
+    fn create(task: NewTask, now: i64) -> Task fails { StoreError } {
+        let p = task.params
+        let rows = ask(lock, path, """
+insert into tasks (id, owner, model, mode, language, response_format, granularities, upload_sha256, params_sha256,
+params, status, duration, created_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?) returning *
+""", [
+                text(task.id), maybe_int(task.owner), text(task.model), text(p.mode.name()), text(p.language),
+                text(task.response_format), text(names_json(task.granularities)), text(task.upload_sha256),
+                text(p.digest()), text(params_json(p)), .Real(task.duration), .Int(now),
+            ])?
+        let made = first_task(rows)?
+        made ?? fail StoreError {}
+    }
+
+    fn find(id: str) -> Option<Task> fails { StoreError } {
+        first_task(ask(lock, path, "select * from tasks where id = ?", [text(id)])?)?
+    }
+
+    fn visible(id: str, owner: Option<i64>, now: i64) -> Option<Task> fails { StoreError } {
+        first_task(ask(lock, path, """
+select * from tasks where id = ? and owner is ? and (expires_at is null or expires_at > ?)
+""", [text(id), maybe_int(owner), .Int(now)])?)?
+    }
+
+    fn find_identical(owner: Option<i64>, upload_sha256: str, params_digest: str, now: i64) -> Option<Task>
+        fails { StoreError } {
+        first_task(ask(lock, path, """
+select * from tasks where owner is ? and upload_sha256 = ? and params_sha256 = ?
+and (status in ('queued', 'in_progress') or (status = 'completed' and expires_at > ?
+and (mode != 'clean' or json_extract(result, '$$.decision') in ('cleaned', 'short', 'long'))))
+order by created_at desc, id desc limit 1
+""", [maybe_int(owner), text(upload_sha256), text(params_digest), .Int(now)])?)?
+    }
+
+    fn start(id: str, now: i64) -> Option<Task> fails { StoreError } {
+        change(lock, path, id, """
+status = 'in_progress', attempts = attempts + 1, started_at = coalesce(started_at, ?)
+""", [.Int(now)])?
+    }
+
+    fn set_cuts(id: str, cuts: Vec<f64>) fails { StoreError } {
+        let items: Vec<J> = []
+        for cut in cuts { items.push(.Float(cut)) }
+        let _ = ask(lock, path, "update tasks set cuts = ? where id = ? returning id", [text(dump(.List(items), .Stored)), text(id)])?
+    }
+
+    fn save_chunk(id: str, chunk: Chunk) fails { StoreError } {
+        let _ = ask(lock, path, """
+insert into task_chunks (task_id, idx, start, "end", text, words) values (?, ?, ?, ?, ?, ?)
+on conflict (task_id, idx) do update set start = excluded.start, "end" = excluded."end",
+text = excluded.text, words = excluded.words returning idx
+""", [
+                text(id), .Int(chunk.idx), .Real(chunk.start), .Real(chunk.end), text(chunk.text),
+                text(dump(words_json(chunk.words), .Stored)),
+            ])?
+    }
+
+    fn chunks(id: str) -> Vec<Chunk> fails { StoreError } {
+        let rows = ask(lock, path, """
+select idx, start, "end", text, words from task_chunks where task_id = ? order by idx
+""", [text(id)])?
+        let out: Vec<Chunk> = []
+        for i in 0..rows.len() {
+            let words: Vec<Word> = std.json.decode(cell_text(rows, i, 4)) ?? fail StoreError {}
+            out.push(Chunk {
+                idx: cell_int(rows, i, 0),
+                start: cell_real(rows, i, 1),
+                end: cell_real(rows, i, 2),
+                text: cell_text(rows, i, 3),
+                words,
+            })
+        }
+        out
+    }
+
+    fn set_progress(id: str, progress: f64) fails { StoreError } {
+        let _ = change(lock, path, id, "progress = ?", [.Real(progress)])?
+    }
+
+    fn complete(id: str, result: TaskResult, now: i64, expires_at: i64) -> Option<Task> fails { StoreError } {
+        change(lock, path, id, """
+status = 'completed', progress = 1.0, result = ?, completed_at = ?, expires_at = ?
+""", [text(dump(result_json(result), .Stored)), .Int(now), .Int(expires_at)])?
+    }
+
+    fn mark_failed(id: str, code: str, message: str, now: i64, expires_at: i64) -> Option<Task> fails { StoreError } {
+        change(lock, path, id, """
+status = 'failed', error_code = ?, error_message = ?, completed_at = ?, expires_at = ?
+""", [text(code), text(message), .Int(now), .Int(expires_at)])?
+    }
+
+    fn cancel(id: str, now: i64, expires_at: i64) -> Option<Task> fails { StoreError } {
+        change(lock, path, id, "status = 'cancelled', completed_at = ?, expires_at = ?", [.Int(now), .Int(expires_at)])?
+    }
+
+    fn unfinished() -> Vec<Task> fails { StoreError } {
+        let rows = ask(lock, path, "select * from tasks where status in ('queued', 'in_progress') order by created_at, id", [])?
+        let out: Vec<Task> = []
+        for i in 0..rows.len() { out.push(task_at(rows, i)?) }
+        out
+    }
+
+    fn delete_expired(now: i64) -> Vec<str> fails { StoreError } {
+        let rows = ask(lock, path, "delete from tasks where expires_at is not null and expires_at <= ? returning id", [.Int(now)])?
+        let ids = first_column(rows)
+        ids.sort()
+        ids
+    }
+
+    fn known_ids() -> Vec<str> fails { StoreError } {
+        first_column(ask(lock, path, "select id from tasks", [])?)
+    }
+}
+
+/// Crée la base et son dossier s'ils manquent, et ajoute les tables des tâches à une base de la version 1. Une version
+/// plus récente n'est pas touchée.
+pub fn prepare_store(path: str) needs { std.sys.Fs } fails { StoreError } {
+    let folder = std.path.parent(path) ?? "."
+    if (try std.sys.Fs.make_dir_all(folder)).is_err() { fail StoreError {} }
+    try {
+        let db = open_store(path)?
+        defer db.close()
+        let _ = db.exec(SCHEMA)?
+        let version = db.query("pragma user_version")?
+        if (first_int(version) ?? 0) < SCHEMA_VERSION {
+            let _ = db.exec(TASKS_SCHEMA)?
+            let _ = db.exec("pragma user_version = $SCHEMA_VERSION")?
+        }
+    } catch {
+        e => fail store_error(e),
+    }
+}
+
+/// Une panne de la base ne garde pas sa cause, qui pourrait citer une valeur.
+fn store_error(_e: bsqlite.Error) -> StoreError {
+    StoreError {}
+}
+
+fn free_lock(move lock: std.sync.Mutex<bool>) {
+    let _ = std.sync.Mutex.into_inner(move lock)
+}
+
+/// Ouvre la base, clés étrangères actives : effacer une tâche efface ses morceaux.
+fn open_store(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_writer(path, "")?
+    errdefer db.close()
+    db.set_busy_timeout(std.time.millis(5000))
+    let _ = db.exec("pragma foreign_keys = on")?
+    db
+}
+
+/// Exécute une instruction sur sa propre connexion et rend ses lignes. Une écriture finit par `returning`.
+fn run(path: str, statement: str, params: Vec<bsqlite.OwnedVal>) -> bsqlite.RowSet
+    needs { std.sys.Fs } fails { StoreError } {
+    try {
+        let db = open_store(path)?
+        defer db.close()
+        if statement.trim().starts_with("select") {
+            db.query_params(statement, params)?
+        } else {
+            db.returning_params(statement, params)?
+        }
+    } catch {
+        e => fail store_error(e),
+    }
+}
+
+/// `run`, sous le verrou de la base.
+fn ask(lock: std.sync.Mutex<bool>, path: str, statement: str, params: Vec<bsqlite.OwnedVal>) -> bsqlite.RowSet
+    needs { std.sys.Fs } fails { StoreError } {
+    lock.with { mut _held => run(path, statement, params)? }
+}
+
+/// Modifie une tâche si elle n'est pas finie, puis la rend telle qu'elle est ; `None` si elle n'existe pas.
+fn change(lock: std.sync.Mutex<bool>, path: str, id: str, assignments: str, values: Vec<bsqlite.OwnedVal>) -> Option<Task>
+    needs { std.sys.Fs } fails { StoreError } {
+    let params = values.clone()
+    params.push(text(id))
+    lock.with { mut _held =>
+        let changed = run(path, "update tasks set $assignments where id = ? and status in ('queued', 'in_progress') returning *", params)?
+        if !changed.is_empty() { return first_task(changed)? }
+        first_task(run(path, "select * from tasks where id = ?", [text(id)])?)?
+    }
+}
+
+fn text(s: str) -> bsqlite.OwnedVal {
+    .Text(std.bytes.of_str(s))
+}
+
+fn maybe(s: Option<str>) -> bsqlite.OwnedVal {
+    match s {
+        .Some(v) => text(v),
+        .None => .Null,
+    }
+}
+
+fn maybe_int(n: Option<i64>) -> bsqlite.OwnedVal {
+    match n {
+        .Some(v) => .Int(v),
+        .None => .Null,
+    }
+}
+
+fn maybe_text(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<str> {
+    match rows.cell(row, column) {
+        .Some(.Text(b)) => .Some(std.text.from_utf8_lossy(b)),
+        _ => .None,
+    }
+}
+
+fn cell_text(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
+    maybe_text(rows, row, column) ?? ""
+}
+
+fn cell_maybe_int(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<i64> {
+    match rows.cell(row, column) {
+        .Some(.Int(n)) => .Some(n),
+        _ => .None,
+    }
+}
+
+fn cell_int(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 {
+    cell_maybe_int(rows, row, column) ?? 0
+}
+
+fn cell_real(rows: bsqlite.RowSet, row: u64, column: u64) -> f64 {
+    match rows.cell(row, column) {
+        .Some(.Real(x)) => x,
+        .Some(.Int(n)) => n.to_f64(),
+        _ => 0.0,
+    }
+}
+
+fn first_int(rows: bsqlite.RowSet) -> Option<i64> {
+    cell_maybe_int(rows, 0, 0)
+}
+
+fn first_column(rows: bsqlite.RowSet) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..rows.len() { out.push(cell_text(rows, i, 0)) }
+    out
+}
+
+fn first_task(rows: bsqlite.RowSet) -> Option<Task> fails { StoreError } {
+    if rows.is_empty() { .None } else { .Some(task_at(rows, 0)?) }
+}
+
+/// Les colonnes JSON `params` : une tâche ancienne y porte aussi `boost`, qui n'est plus lu.
+@derive(std.Json)
+struct StoredParams {
+    glossary: Vec<GlossaryEntry>
+    instructions: Option<str>
+}
+
+/// La tâche de la ligne `i`, dans l'ordre des colonnes de la table.
+fn task_at(rows: bsqlite.RowSet, i: u64) -> Task fails { StoreError } {
+    let mode = mode_named(cell_text(rows, i, 3)) ?? fail StoreError {}
+    let status = status_named(cell_text(rows, i, 10)) ?? fail StoreError {}
+    let kept: StoredParams = std.json.decode(cell_text(rows, i, 9)) ?? fail StoreError {}
+    let granularities: Vec<str> = std.json.decode(cell_text(rows, i, 6)) ?? fail StoreError {}
+    let cuts: Option<Vec<f64>> = match maybe_text(rows, i, 15) {
+        .Some(json) => .Some(std.json.decode(json) ?? fail StoreError {}),
+        .None => .None,
+    }
+    let result: Option<TaskResult> = match maybe_text(rows, i, 16) {
+        .Some(json) => .Some(std.json.decode(json) ?? fail StoreError {}),
+        .None => .None,
+    }
+    Task {
+        id: cell_text(rows, i, 0),
+        owner: cell_maybe_int(rows, i, 1),
+        model: cell_text(rows, i, 2),
+        params: TaskParams {
+            language: cell_text(rows, i, 4),
+            mode,
+            glossary: kept.glossary,
+            instructions: kept.instructions,
+        },
+        response_format: cell_text(rows, i, 5),
+        granularities,
+        upload_sha256: cell_text(rows, i, 7),
+        status,
+        error_code: maybe_text(rows, i, 11),
+        error_message: maybe_text(rows, i, 12),
+        duration: cell_real(rows, i, 13),
+        progress: cell_real(rows, i, 14),
+        cuts,
+        result,
+        attempts: cell_int(rows, i, 17),
+        created_at: cell_int(rows, i, 18),
+        started_at: cell_maybe_int(rows, i, 19),
+        completed_at: cell_maybe_int(rows, i, 20),
+        expires_at: cell_maybe_int(rows, i, 21),
+    }
+}
+
+pub fn hash_key(key: str) -> str {
+    sha256_hex(std.bytes.of_str(key))
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+fn plain_email(email: str) -> str {
+    py_strip(email).lower()
+}
+
+/// La date courante, `2026-12-28T13:05:43+00:00`.
+fn iso_now() -> str needs { std.sys.Clock } {
+    std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y-%m-%dT%H:%M:%S+00:00")
+}
+
+fn glossary_json(entries: Vec<GlossaryEntry>) -> J {
+    let out: Vec<J> = []
+    for entry in entries {
+        let heard: Vec<J> = []
+        for form in entry.heard_as { heard.push(.Str(form.clone())) }
+        out.push(.Obj([("term", .Str(entry.term.clone())), ("heard_as", .List(heard))]))
+    }
+    .List(out)
+}
+
+pub fn words_json(words: Vec<Word>) -> J {
+    let out: Vec<J> = []
+    for w in words {
+        out.push(.Obj([
+            ("text", .Str(w.text.clone())), ("start", .Float(w.start)), ("end", .Float(w.end)),
+            ("speaker", opt_str(w.speaker)),
+        ]))
+    }
+    .List(out)
+}
+
+fn segments_json(segments: Option<Vec<Segment>>) -> J {
+    let .Some(items) = segments else { return .Null }
+    let out: Vec<J> = []
+    for s in items {
+        out.push(.Obj([
+            ("id", .Str(s.id.clone())), ("start", .Float(s.start)), ("end", .Float(s.end)),
+            ("speaker", .Str(s.speaker.clone())), ("text", .Str(s.text.clone())),
+        ]))
+    }
+    .List(out)
+}
+
+fn result_json(r: TaskResult) -> J {
+    .Obj([
+        ("text", .Str(r.text.clone())),
+        ("words", words_json(r.words)),
+        ("segments", segments_json(r.segments)),
+        ("duration", .Float(r.duration)),
+        ("language", .Str(r.language.clone())),
+        ("cleaned", opt_str(r.cleaned)),
+        ("decision", opt_str(r.decision)),
+    ])
+}
+
+fn names_json(names: Vec<str>) -> str {
+    let sorted = names.clone()
+    sorted.sort()
+    let out: Vec<J> = []
+    for i in 0..sorted.len() {
+        if i == 0 || sorted[i] != sorted[i - 1] { out.push(.Str(sorted[i].clone())) }
+    }
+    dump(.List(out), .Stored)
+}
+
+/// La colonne `params` : le glossaire et les consignes. La langue et le mode ont chacun leur colonne.
+fn params_json(p: TaskParams) -> str {
+    dump(.Obj([("glossary", glossary_json(p.glossary)), ("instructions", opt_str(p.instructions))]), .Stored)
+}
+
+/// L'empreinte des réglages : deux envois qui la partagent se traitent de même.
+pub fn TaskParams.digest(p: TaskParams) -> str {
+    let fields: J = .Obj([
+        ("language", .Str(p.language.clone())),
+        ("mode", .Str(p.mode.name())),
+        ("glossary", glossary_json(p.glossary)),
+        ("instructions", opt_str(p.instructions)),
+    ])
+    sha256_hex(std.bytes.of_str(dump(fields, .Stored)))
+}
+
+/// La transcription à rendre : le texte reformulé quand il existe, sinon le texte brut.
+pub fn TaskResult.transcript(r: TaskResult) -> Transcript {
+    Transcript {
+        text: match r.cleaned {
+            .Some(t) => t.clone(),
+            .None => r.text.clone(),
+        },
+        words: r.words.clone(),
+        duration: r.duration,
+        language: r.language.clone(),
+        segments: r.segments.clone(),
+    }
+}
+
+/// Un identifiant de tâche : `trn_`, l'horodatage `ms` sur 48 bits, puis 80 bits aléatoires, en 26 caractères de
+/// Crockford. Les identifiants se trient ainsi dans l'ordre de création.
+pub fn task_id(ms: i64, random: [u8]) -> str {
+    let digits = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    let bits: Vec<u8> = []
+    for shift in [40u64, 32, 24, 16, 8, 0] { bits.push(((ms.to_u64() >> shift) & 255).to_u8()) }
+    bits.push_bytes(random[0..10])
+    let out = "trn_"
+    // Les 128 bits se lisent par groupes de 5, le premier groupe n'en ayant que 3.
+    for k in 0..26 {
+        let value: u64 = 0
+        for b in 0..5 {
+            let at = k * 5 + b
+            let bit: u64 = if at < 2 { 0 } else { (bits[(at - 2) / 8].to_u64() >> (7 - (at - 2) % 8)) & 1 }
+            value = value * 2 + bit
+        }
+        out.push(digits[value..value + 1])
+    }
+    out
+}
+
+pub fn new_task_id() -> str needs { std.sys.Clock, std.sys.Random } fails { StoreError } {
+    let .Ok(random) = try std.sys.Random.bytes(10) else { fail StoreError {} }
+    task_id(unix_ms(), random)
+}

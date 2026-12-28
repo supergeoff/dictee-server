@@ -1,0 +1,87 @@
+/// Les routes de dictee et ce qu'elles partagent.
+namespace dictee
+
+/// Tout ce qu'une route peut appeler. Chaque service se partage entre les tâches.
+pub bundle World = {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio,
+    http.HostLookup, std.tasks.Tasks, Accounts, Tasks,
+}
+
+/// Les modèles que l'API publie : texte brut, texte reformulé, personnes marquées.
+const MODELS: [str; 3] = ["dictee", "dictee-clean", "dictee-diarize"]
+
+/// Ce que les requêtes se partagent le temps du service.
+pub struct App {
+    pub settings: Settings
+}
+
+/// Une adresse connue, avec ce qu'elle porte.
+@derive(Copy)
+enum Route {
+    Health,
+    Models,
+}
+
+/// La route d'un chemin et la méthode qu'elle accepte ; `GET` accepte aussi `HEAD`.
+fn route_of(path: str) -> Option<(Route, str)> {
+    match path {
+        "/health" => .Some((.Health, "GET")),
+        "/v1/models" => .Some((.Models, "GET")),
+        _ => .None,
+    }
+}
+
+/// Répond à une requête. La connexion se ferme ensuite si `c.closing` le dit.
+pub fn answer(mut c: Conn, r: Request, app: App) needs { World } fails { Gone } {
+    if r.upgrade && std.text.eq_ignore_ascii_case(r.header("upgrade") ?? "", "websocket") {
+        c.closing = true
+        c.send(text_reply(403, "text/plain; charset=utf-8", "Forbidden"))?
+        return
+    }
+    let reply = try { dispatch(mut c, r, app)? } catch {
+        ApiError { status, message, kind, code, param } => .Some(json_reply(status, envelope(message, kind, param, code))),
+        StoreError { .. } => .Some(unexpected_error("OperationalError").reply()),
+        Gone { .. } => fail Gone {},
+    }
+    match reply {
+        .Some(whole) => c.send(whole)?,
+        .None => {},
+    }
+}
+
+/// La réponse d'une requête, ou `None` si la route l'a déjà écrite elle-même.
+fn dispatch(mut c: Conn, r: Request, app: App) -> Option<Reply> needs { World } fails { ApiError, StoreError, Gone } {
+    let .Some(found) = route_of(r.path) else {
+        if r.path.len() > 1 {
+            let other: str = if r.path.ends_with("/") { r.path[0..r.path.len() - 1].clone() } else { "${r.path}/" }
+            if route_of(other) is .Some(_) { return .Some(slash_redirect(r, other)) }
+        }
+        fail http_error(404, "Not Found")
+    }
+    let (route, method) = found
+    if r.method != method && !(method == "GET" && r.method == "HEAD") {
+        let allowed = if method == "GET" { "GET, HEAD" } else { method.clone() }
+        return .Some(http_error(405, "Method Not Allowed").reply().with("allow", allowed))
+    }
+    match route {
+        .Health => .Some(json_reply(200, .Obj([("status", .Str("ok"))]))),
+        .Models => .Some(list_models(r, app)?),
+    }
+}
+
+/// Le renvoi vers la même adresse, avec ou sans barre finale.
+fn slash_redirect(r: Request, path: str) -> Reply {
+    let query = if r.query.is_empty() { "" } else { "?${r.query}" }
+    Reply { status: 307, headers: [("location", "http://${r.header("host") ?? ""}$path$query")] }
+}
+
+fn list_models(r: Request, app: App) -> Reply needs { Accounts } fails { ApiError, StoreError } {
+    let _ = require_caller(r, app.settings)?
+    let data: Vec<J> = []
+    for id in MODELS {
+        data.push(.Obj([
+            ("id", .Str(id.clone())), ("object", .Str("model")), ("created", .Int(0)), ("owned_by", .Str("dictee")),
+        ]))
+    }
+    json_reply(200, .Obj([("object", .Str("list")), ("data", .List(data))]))
+}

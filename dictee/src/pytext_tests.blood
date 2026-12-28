@@ -1,0 +1,32 @@
+namespace dictee
+
+test "les nombres à virgule suivent repr" {
+    let cases: [(f64, str); 12] = [
+        (0.0, "0.0"), (-0.0, "-0.0"), (1.0, "1.0"), (0.1, "0.1"), (3.25, "3.25"), (100.0, "100.0"), (0.0001, "0.0001"),
+        (0.00001, "1e-05"), (1e15, "1000000000000000.0"), (1e16, "1e+16"), (1.5e300, "1.5e+300"), (-12.375, "-12.375"),
+    ]
+    for c in cases { assert py_float(c.0) == c.1 }
+    assert py_fixed(0.25, 1) == "0.2"
+    assert py_fixed(2.35, 1) == "2.4"
+    assert py_round(2.5) == 2
+}
+
+test "le JSON suit json.dumps" {
+    let v: J = .Obj([("b", .Str("é\n\u{1F600}\u{7f}")), ("a", .List([.Int(1), .Null, .Float(2.0)]))])
+    assert dump(v, .Reply) == "{\"b\":\"é\\n\u{1F600}\u{7f}\",\"a\":[1,null,2.0]}"
+    assert dump(v, .Stored) == "{\"a\":[1,null,2.0],\"b\":\"\\u00e9\\n\\ud83d\\ude00\u{7f}\"}"
+    assert dump(v, .Spaced) == "{\"b\": \"é\\n\u{1F600}\u{7f}\", \"a\": [1, null, 2.0]}"
+}
+
+test "les espaces de Python" {
+    assert py_strip("\u{a0} a b\u{2003}\n") == "a b"
+    assert py_strip(" \t") == ""
+    assert py_split(" a\u{2028}b  c ").len() == 3
+    assert py_len("é\u{1F600}") == 2
+}
+
+test "les entiers et repr de Python" {
+    assert py_int(" 3_00 ") == .Some(300) && py_int("-2") == .Some(-2) && py_int("+4") == .Some(4)
+    for bad in ["", "1.5", "1__0", "_1", "1_", "1-2", "é", "+-1"] { assert py_int(bad) is .None }
+    assert py_repr("a'b") == "\"a'b\"" && py_repr("a'\"é\n") == "'a\\'\"é\\n'"
+}

@@ -24,22 +24,13 @@ priv fn key_row(user: u64, key: str) -> str {
 }
 
 /// Écrit la base : le schéma, les comptes, puis `extra`.
-pub fn seed_db(path: str, extra: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
-    provide { sql.sqlite.Open(path, .{}) } {
-        sql.exec_script(SCHEMA_SQL)?
-        sql.exec_script(ACCOUNTS_SQL)?
-        sql.exec_script(key_row(1, ANNA_KEY))?
-        sql.exec_script(key_row(2, BOB_KEY))?
-        if extra != "" { sql.exec_script(extra)? }
-        sql.sqlite.Sqlite.pragma_exec("user_version = 2")?
-        sql.sqlite.Sqlite.pragma_exec("journal_mode = DELETE")?
-    }
+pub fn seed_db(path: str, extra: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    run_sql(path, "$SCHEMA_SQL$ACCOUNTS_SQL${key_row(1, ANNA_KEY)}${key_row(2, BOB_KEY)}$extra;pragma user_version = 2")?
 }
 
-/// Exécute `script` sur une base existante, programme arrêté.
-pub fn run_sql(path: str, script: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
-    provide { sql.sqlite.Open(path, .{}) } {
-        sql.exec_script(script)?
-        sql.sqlite.Sqlite.pragma_exec("journal_mode = DELETE")?
-    }
+/// Exécute `script` sur la base `path`.
+pub fn run_sql(path: str, script: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_writer(path, "")?
+    defer db.close()
+    let _ = db.exec(script)?
 }

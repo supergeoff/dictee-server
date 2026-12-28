@@ -1,0 +1,143 @@
+/// Le côté serveur d'une WebSocket : une tâche lit, une autre peut écrire en même temps.
+namespace dictee
+
+/// Un message du client plus grand ferme la connexion avec le code 1009, comme avec uvicorn.
+const MAX_MESSAGE: u64 = 16_777_216
+
+pub enum WsIn {
+    Text(str),
+    Binary(Vec<u8>),
+    /// Le client a fermé ; 1005 dit qu'il n'a pas donné de code, et 1006 qu'il a raccroché sans fermer.
+    Closed(u16),
+}
+
+/// La lecture d'une WebSocket. Elle emprunte le descripteur de la connexion.
+pub struct WsReader {
+    rx: std.bytes.Bytes
+    poll: std.sys.Poller
+    whole: std.bytes.Bytes
+    opcode: u8
+}
+
+/// L'écriture d'une WebSocket, que plusieurs tâches peuvent partager.
+pub linear struct WsWriter {
+    lock: Mutex<bool>
+}
+
+/// Accepte l'ouverture demandée par `r`, avec le sous-protocole `protocol` s'il n'est pas vide.
+pub fn Conn.accept_ws(mut c: Conn, r: Request, protocol: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let extra = if protocol == "" { "" } else { "sec-websocket-protocol: $protocol\r\n" }
+    let tx = std.bytes.Bytes.new()
+    let key = r.header("sec-websocket-key") ?? ""
+    if !http.write_websocket_upgrade(mut tx, key, extra, http.date_header(std.sys.Clock.wall())) { return false }
+    c.answered = true
+    c.closing = true
+    (try write_fd(c.fd, mut c.poll, tx, std.sys.Clock.now() + IO_NS)).is_ok()
+}
+
+pub fn WsReader.open(fd: std.os.Fd, rx: std.bytes.Bytes) -> WsReader
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    WsReader { rx: rx.clone(), poll: watch(fd)?, whole: std.bytes.Bytes.new(), opcode: 0 }
+}
+
+pub fn WsReader.close(mut r: WsReader) needs { std.sys.Poll } {
+    unwatch(mut r.poll)
+}
+
+pub fn WsWriter.new() -> WsWriter {
+    WsWriter { lock: Mutex.new(false) }
+}
+
+pub fn WsWriter.release(move w: WsWriter) {
+    let WsWriter { lock } = move w
+    let _ = Mutex.into_inner(move lock)
+}
+
+/// Le prochain message du client, ou `None` si rien n'arrive avant `deadline`. Les pings reçoivent leur pong.
+pub fn WsReader.next(mut r: WsReader, fd: std.os.Fd, w: WsWriter, deadline: u64) -> Option<WsIn>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        match http.ws_decode_frame(r.rx, MAX_MESSAGE) {
+            .Frame { frame, consumed } => {
+                r.rx.consume(consumed)
+                if !frame.masked { return .Some(w.refuse(fd, 1002)) }
+                match frame.opcode {
+                    8 => {
+                        let v = frame.payload.view_of()
+                        let code: u16 = if v.len >= 2 { v[0].to_u16() * 256 + v[1].to_u16() } else { 1005 }
+                        w.close(fd, if code == 1005 { 1000 } else { code }, "")
+                        return .Some(.Closed(code))
+                    },
+                    9 => {
+                        let _ = w.frame(fd, 10, frame.payload)
+                    },
+                    10 => {},
+                    _ => {
+                        if (frame.opcode == 0) == (r.opcode == 0) { return .Some(w.refuse(fd, 1002)) }
+                        if frame.opcode != 0 { r.opcode = frame.opcode }
+                        r.whole.push_bytes(frame.payload)
+                        if r.whole.len() > MAX_MESSAGE { return .Some(w.refuse(fd, 1009)) }
+                        if frame.fin {
+                            let opcode = r.opcode
+                            r.opcode = 0
+                            let bytes = r.whole.view_of().to_vec()
+                            r.whole.clear()
+                            if opcode == 2 { return .Some(.Binary(move bytes)) }
+                            let .Ok(text) = try std.text.from_utf8(bytes) else { return .Some(w.refuse(fd, 1007)) }
+                            return .Some(.Text(move text))
+                        }
+                    },
+                }
+            },
+            .Incomplete => {
+                let got: Option<u64> = try read_fd(fd, mut r.poll, mut r.rx, 65536, deadline)
+                if got is .None && !std.tasks.scope_cancelled() && std.sys.Clock.now() >= deadline { return .None }
+                if (got ?? 0) == 0 { return .Some(.Closed(1006)) }
+            },
+            .TooLarge { .. } => return .Some(w.refuse(fd, 1009)),
+            .Malformed => return .Some(w.refuse(fd, 1002)),
+        }
+    }
+}
+
+fn WsWriter.refuse(w: WsWriter, fd: std.os.Fd, code: u16) -> WsIn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    w.close(fd, code, "")
+    .Closed(code)
+}
+
+/// Écrit une trame. Rend faux si le client est parti ou si la fermeture est déjà envoyée.
+fn WsWriter.frame(w: WsWriter, fd: std.os.Fd, opcode: u8, payload: [u8]) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let tx = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut tx, true, opcode, payload, .None)
+    w.lock.with { mut closed =>
+        if closed { return false }
+        if opcode == 8 { closed = true }
+        let .Ok(poll) = try watch(fd) else { return false }
+        let sent = (try write_fd(fd, mut poll, tx, std.sys.Clock.now() + IO_NS)).is_ok()
+        unwatch(mut poll)
+        if !sent { closed = true }
+        sent
+    }
+}
+
+pub fn WsWriter.text(w: WsWriter, fd: std.os.Fd, message: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    w.frame(fd, 1, std.bytes.of_str(message))
+}
+
+pub fn WsWriter.binary(w: WsWriter, fd: std.os.Fd, message: [u8]) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    w.frame(fd, 2, message)
+}
+
+/// Envoie la fermeture ; sans effet si elle est déjà partie.
+pub fn WsWriter.close(w: WsWriter, fd: std.os.Fd, code: u16, reason: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u16_be(code)
+    payload.push_str(reason)
+    let _ = w.frame(fd, 8, payload)
+}

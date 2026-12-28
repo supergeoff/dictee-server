@@ -1,0 +1,77 @@
+/// Erreurs de l'API, rendues dans l'enveloppe d'erreur d'OpenAI, et échecs des moteurs.
+namespace dictee
+
+/// Une erreur à renvoyer au client avec le statut HTTP donné.
+pub struct ApiError {
+    pub status: u16
+    pub message: str
+    pub kind: str = "invalid_request_error"
+    pub code: Option<str> = .None
+    pub param: Option<str> = .None
+}
+
+/// L'échec d'un moteur. `Unavailable` : pas de réponse, connexion coupée ou modèle en chargement. `Overloaded` : sa file
+/// est pleine. `Failed` : il a refusé la requête ou rendu une réponse illisible. Aucun ne porte de contenu.
+@derive(Copy, std.Eq)
+pub enum EngineError {
+    Unavailable,
+    Overloaded,
+    Failed,
+}
+
+/// Le nom de la classe de l'original, que le journal cite.
+pub fn EngineError.class_name(e: EngineError) -> str {
+    match e {
+        .Unavailable => "EngineUnavailable",
+        .Overloaded => "EngineOverloaded",
+        .Failed => "EngineError",
+    }
+}
+
+pub fn envelope(message: str, kind: str, param: Option<str>, code: Option<str>) -> J {
+    .Obj([
+        (
+            "error",
+            .Obj([
+                ("message", .Str(message.clone())),
+                ("type", .Str(kind.clone())),
+                ("param", opt_str(param)),
+                ("code", opt_str(code)),
+            ]),
+        ),
+    ])
+}
+
+pub fn ApiError.reply(e: ApiError) -> Reply {
+    json_reply(e.status, envelope(e.message, e.kind, e.param, e.code))
+}
+
+/// L'erreur d'une route inconnue ou d'une méthode refusée.
+pub fn http_error(status: u16, detail: str) -> ApiError {
+    ApiError { status, message: detail.clone(), kind: if status < 500 { "invalid_request_error" } else { "server_error" } }
+}
+
+/// Erreur 500 générique d'une panne imprévue. Seul le nom de sa classe est journalisé, jamais son message : il pourrait
+/// reprendre du texte transcrit.
+pub fn unexpected_error(class_name: str) -> ApiError needs { std.sys.Stdio, std.sys.Clock } {
+    log_line("ERROR", "unexpected error class=$class_name")
+    ApiError { status: 500, message: "The server failed to process the request.", kind: "server_error" }
+}
+
+/// Erreur de l'API pour un échec du moteur audio : 429 s'il est saturé, 502 sinon.
+pub fn engine_failure(e: EngineError) -> ApiError {
+    if e == .Overloaded {
+        return ApiError {
+            status: 429,
+            message: "The speech engine is busy, try again shortly.",
+            kind: "rate_limit_error",
+            code: .Some("overloaded"),
+        }
+    }
+    ApiError {
+        status: 502,
+        message: "The speech engine did not answer correctly.",
+        kind: "server_error",
+        code: .Some("upstream_error"),
+    }
+}

@@ -1,0 +1,39 @@
+/// Le journal de dictee, sur la sortie d'erreur. Il ne reçoit jamais de texte transcrit, d'audio ni de consigne.
+namespace dictee
+
+/// Écrit `2026-12-28 13:05:43,398 INFO dictee message`, en temps universel.
+pub fn log_line(level: str, message: str) needs { std.sys.Stdio, std.sys.Clock } {
+    std.sys.Stdio.eprintln("${stamp(std.sys.Clock.wall())} $level dictee $message")
+}
+
+pub fn info(message: str) needs { std.sys.Stdio, std.sys.Clock } {
+    log_line("INFO", message)
+}
+
+pub fn warning(message: str) needs { std.sys.Stdio, std.sys.Clock } {
+    log_line("WARNING", message)
+}
+
+/// Les secondes Unix de l'heure courante, avec leur partie décimale.
+pub fn now_seconds() -> f64 needs { std.sys.Clock } {
+    unix_ms().to_f64() / 1000.0
+}
+
+/// Les secondes Unix entières de l'heure courante.
+pub fn now_unix() -> i64 needs { std.sys.Clock } {
+    unix_ms() / 1000
+}
+
+pub fn unix_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+/// Millisecondes écoulées depuis `started`, relevé avec `std.sys.Clock.now()`, arrondies au plus proche.
+pub fn elapsed_ms(started: u64) -> i64 needs { std.sys.Clock } {
+    ((std.sys.Clock.now() - started).to_f64() / 1_000_000.0).round_ties_even().to_i64()
+}
+
+fn stamp(t: std.time.Timestamp) -> str {
+    let civil = std.time.format_civil(std.time.utc(t), "%Y-%m-%d %H:%M:%S,%N")
+    civil[0..23].clone()
+}
