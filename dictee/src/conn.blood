@@ -1,8 +1,10 @@
 /// Une connexion d'un client : lecture des requêtes et de leur corps, écriture des réponses, entières ou au fil de l'eau.
 namespace dictee
 
-/// La plus longue tête de requête lue, la limite de h11 dans l'original.
-const MAX_HEAD_BYTES: u64 = 16_384
+/// La plus longue tête de requête lue et son nombre d'en-têtes.
+const HEAD_LIMITS: http.ConnLimits = http.ConnLimits { max_head: 65_536, max_headers: 1000 }
+/// Un client qui envoie encore après une réponse définitive a ce temps pour finir et la lire.
+const DRAIN_NS: u64 = 10_000_000_000
 /// Une connexion reste ouverte ce temps sans requête, comme avec uvicorn.
 const KEEP_ALIVE_NS: u64 = 5_000_000_000
 /// Un client a ce temps pour envoyer la suite d'une requête commencée, ou pour lire une réponse.
@@ -47,7 +49,17 @@ pub fn Conn.open(move fd: std.os.Fd) -> Option<Conn> needs { std.sys.Net, std.sy
     }
 }
 
-pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+/// Ferme la connexion. Quand le client envoie encore un corps que la route n'a pas lu, la suite est lue et jetée : une
+/// fermeture immédiate lui ferait perdre la réponse.
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.answered && (c.left > 0 || c.chunks is .Some(_)) {
+        let _ = try std.sys.Net.shutdown_write(c.fd)
+        let deadline = std.sys.Clock.now() + DRAIN_NS
+        loop {
+            c.rx.clear()
+            if (c.fill(deadline) ?? 0) == 0 { break }
+        }
+    }
     let Conn { fd, poll, .. } = move c
     unwatch(mut poll)
     std.sys.Net.close_quiet(move fd)
@@ -69,6 +81,28 @@ fn header_lines(text: str) -> Vec<(str, str)> {
     out
 }
 
+/// La requête d'une tête entière dont seule la méthode est inconnue de `http` : la route répond alors comme à toute
+/// méthode qu'elle n'accepte pas.
+fn unknown_method(rx: std.bytes.Bytes) -> Option<Request> {
+    let text = std.text.from_utf8_lossy(rx.view_range(0, rx.len()))
+    let end = text.find("\r\n\r\n") ?? return .None
+    let line = text.find("\r\n") ?? return .None
+    let first: str = text[0..line].clone()
+    let words = first.split(" ")
+    let known: Vec<str> = ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "CONNECT", "TRACE"]
+    if words.len() != 3 || known.contains(words[0]) || !words[1].starts_with("/") { return .None }
+    if words[0].is_empty() || !words[2].starts_with("HTTP/1.") { return .None }
+    for b in std.bytes.of_str(words[0]) {
+        if !(b >= 'A' && b <= 'Z') && b != '-' && b != '_' { return .None }
+    }
+    let at = words[1].find("?") ?? words[1].len()
+    .Some(Request {
+        method: words[0].clone(), target: words[1].clone(), path: decode_percent(words[1][0..at], false), query: "",
+        headers: header_lines(text[line + 2..end]), content_length: 0, chunked: false, keep_alive: false,
+        upgrade: false,
+    })
+}
+
 /// Attend la prochaine requête et lit sa tête. Rend `None` quand la connexion doit se fermer : client parti, attente trop
 /// longue ou requête mal formée, qui a alors déjà reçu sa réponse.
 pub fn Conn.next_request(mut c: Conn, first: bool) -> Option<Request>
@@ -76,7 +110,7 @@ pub fn Conn.next_request(mut c: Conn, first: bool) -> Option<Request>
     let scan: u64 = 0
     let deadline = std.sys.Clock.now() + (if first { IO_NS } else { KEEP_ALIVE_NS })
     loop {
-        match http.next_head(c.rx, mut scan, http.ConnLimits { max_head: MAX_HEAD_BYTES }) {
+        match http.next_head(c.rx, mut scan, HEAD_LIMITS) {
             .Whole { head, end } => {
                 let target = span_text(c.rx, head.target)
                 let at = target.find("?") ?? target.len()
@@ -102,6 +136,11 @@ pub fn Conn.next_request(mut c: Conn, first: bool) -> Option<Request>
                 return .Some(request)
             },
             .Refused { status, .. } => {
+                if unknown_method(c.rx) is .Some(request) {
+                    c.answered = false
+                    c.closing = true
+                    return .Some(request)
+                }
                 let _ = try c.send(text_reply(status, "text/plain; charset=utf-8", "Invalid HTTP request received."))
                 return .None
             },

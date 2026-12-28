@@ -7,6 +7,8 @@ const PORT: u16 = 8000
 const CONNECTIONS: u64 = 200
 /// Le délai laissé aux requêtes en cours à l'arrêt, plus court que celui de Docker.
 const GRACE_NS: u64 = 20_000_000_000
+/// Le jeton de l'écoute dans la surveillance ; aucun descripteur de connexion ne porte ce numéro.
+const LISTENING: u64 = 1
 
 pub fn main() -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random,
@@ -124,21 +126,62 @@ fn serve(app: App) -> u8 needs { World, std.sys.Signals } {
     code
 }
 
-/// Confie chaque connexion acceptée à la file.
+/// Accepte les connexions et confie à la file celles qui ont commencé à envoyer. Une connexion muette attend ici sans
+/// prendre de travailleur, et se ferme au bout de `IO_NS`.
 fn accept_all(listener: std.os.Fd, queue: std.sync.Channel<std.os.Fd>)
-    needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let .Ok(poll) = move try watch(listener) else { return }
+    // Les connexions muettes, avec l'heure de leur fermeture.
+    let silent = Map.new<u64, u64>()
+    let events: Vec<std.sys.PollEvent> = []
     loop {
-        if std.tasks.scope_cancelled() { return }
-        match move try std.sys.Net.accept(listener) {
-            .Ok(fd) => {
-                match move queue.send(move fd) {
+        if std.tasks.scope_cancelled() { break }
+        let _ = try std.sys.Poll.wait(mut poll, mut events, .Some(1_000_000_000))
+        for e in events {
+            if e.token.raw == LISTENING {
+                accept_ready(listener, mut poll, mut silent)
+            } else if silent.remove(e.token.raw) is .Some(_) {
+                let _ = try std.sys.Poll.deregister(mut poll, e.token.raw.to_i32())
+                match move queue.send(std.os.from_raw(e.token.raw.to_i32())) {
                     .Ok(_) => {},
                     .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
                     .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
                 }
+            }
+        }
+        let now = std.sys.Clock.now()
+        for raw in silent.keys() {
+            if (silent.lookup(raw) ?? now) <= now { drop_silent(mut silent, raw) }
+        }
+    }
+    for raw in silent.keys() { drop_silent(mut silent, raw) }
+    unwatch(mut poll)
+}
+
+fn drop_silent(mut silent: Map<u64, u64>, raw: u64) needs { std.sys.Net } {
+    let _ = silent.remove(raw)
+    // La fermeture retire aussi la connexion de la surveillance.
+    std.sys.Net.close_quiet(std.os.from_raw(raw.to_i32()))
+}
+
+/// Accepte tout ce qui attend, et surveille chaque connexion sous le numéro de son descripteur.
+fn accept_ready(listener: std.os.Fd, mut poll: std.sys.Poller, mut silent: Map<u64, u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        match move try std.sys.Net.accept(listener) {
+            .Ok(fd) => {
+                let raw = std.os.into_raw(move fd)
+                silent.insert(raw.to_u64(), std.sys.Clock.now() + IO_NS)
+                let watched = try std.sys.Poll.register(
+                    mut poll, raw, std.sys.Token { raw: raw.to_u64() }, std.sys.Interest.of(.Readable),
+                )
+                if watched.is_err() { drop_silent(mut silent, raw.to_u64()) }
             },
-            // Une connexion déjà partie, ou plus de descripteur libre : on réessaie sans boucler à vide.
-            .Err(_) => { let _ = try std.tasks.sleep(std.time.millis(20)) },
+            .Err(e) => {
+                // Une connexion déjà partie, ou plus de descripteur libre : on réessaie sans boucler à vide.
+                if !(e.kind is .WouldBlock) { let _ = try std.tasks.sleep(std.time.millis(20)) }
+                return
+            },
         }
     }
 }
