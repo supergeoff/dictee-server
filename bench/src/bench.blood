@@ -514,6 +514,8 @@ pub fn Bench.start(mut b: Bench)
             cmd.args.push("$banc:$banc:ro")
             cmd.args.push(move tag)
         }
+        // Sans PATH, le programme se nomme par son chemin.
+        if b.env.contains(NO_PROGRAMS) { cmd.args.push("/usr/local/bin/dictee") }
     }
     let options = std.sys.SpawnOptions {
         stdin: .Null,
@@ -596,6 +598,9 @@ priv fn healthy() -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     }
 }
 
+/// Le PATH d'une machine sans aucun programme, dont ffmpeg.
+const NO_PROGRAMS: str = "PATH=/absent"
+
 pub fn command_of(target: Target, env: Vec<str>, dir: str) -> std.sys.Command {
     match target {
         .Python(path) => {
@@ -613,7 +618,8 @@ pub fn command_of(target: Target, env: Vec<str>, dir: str) -> std.sys.Command {
             let cmd = std.sys.command("docker")
             cmd.args = ["run", "--rm", "--name", "banc-dictee", "--network", "host", "--user", "0", "-v", "$dir:$dir"]
             for e in env {
-                if e.starts_with("PATH=") || e.starts_with("HOME=") { continue }
+                // L'image garde son propre PATH, sauf dans le cas qui retire ffmpeg.
+                if e.starts_with("PATH=") && e != NO_PROGRAMS || e.starts_with("HOME=") { continue }
                 cmd.args.push("-e")
                 cmd.args.push(e.clone())
             }
