@@ -206,7 +206,7 @@ fn meeting_pass(task: Task, settings: Settings, tuning: Tuning, stats: std.sync.
 ///
 /// Un échec laisse en base les morceaux déjà faits.
 pub fn process_task(task: Task, settings: Settings, tuning: Tuning, stats: std.sync.Mutex<RunStats>) -> TaskResult
-    needs { World } fails { EngineError, MediaError, StoreError, ApiError } {
+    needs { TaskWorld } fails { EngineError, MediaError, StoreError, ApiError } {
     let text = ""
     let words: Vec<Word> = []
     let segments: Option<Vec<Segment>> = .None

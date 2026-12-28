@@ -4,13 +4,27 @@ namespace dictee
 /// Tout ce qu'une route peut appeler. Chaque service se partage entre les tâches.
 pub bundle World = {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio,
-    http.HostLookup, std.tasks.Tasks, Accounts, Tasks, FileTranscriber,
+    http.HostLookup, std.tasks.Tasks, Accounts, Tasks, FileTranscriber, LiveTranscriber,
 }
 
 /// Ce que les requêtes se partagent le temps du service.
 pub struct App {
     pub settings: Settings
     pub runner: Runner
+    /// Vrai dès que le programme doit s'arrêter : les connexions longues se ferment alors.
+    pub stopping: std.sync.Atomic<bool>
+}
+
+pub fn App.new(settings: Settings) -> App {
+    App {
+        settings: settings.clone(), runner: Runner.new(settings), stopping: std.sync.Atomic.new(false),
+    }
+}
+
+pub fn App.close(move app: App) {
+    let App { runner, stopping, .. } = move app
+    runner.close()
+    let _ = std.sync.Atomic.into_inner(move stopping)
 }
 
 /// Une adresse connue, avec ce qu'elle porte.
@@ -33,7 +47,17 @@ fn route_of(path: str) -> Option<(Route, str)> {
 pub fn answer(mut c: Conn, r: Request, app: App) needs { World } fails { Gone } {
     if r.upgrade && std.text.eq_ignore_ascii_case(r.header("upgrade") ?? "", "websocket") {
         c.closing = true
-        c.send(text_reply(403, "text/plain; charset=utf-8", "Forbidden"))?
+        if r.method == "GET" {
+            if ws_refusal(r) is .Some(refusal) {
+                c.send(refusal)?
+                return
+            }
+            if r.path == "/v1/realtime" {
+                realtime(mut c, r, app, LiveLimits {})?
+                return
+            }
+        }
+        c.send(text_reply(403, "text/plain; charset=utf-8", ""))?
         return
     }
     let reply = try { dispatch(mut c, r, app)? } catch {

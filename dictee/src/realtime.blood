@@ -1,0 +1,910 @@
+/// Dictée en direct : `/v1/realtime?intent=transcription`, au format du Realtime d'OpenAI en mode transcription.
+///
+/// dictee relaie l'audio du client vers une session du moteur de dictée en direct et traduit les événements dans les
+/// deux sens. La dictée en direct ne rend que le texte brut, sans reformulation ni personnes ; elle n'est pas
+/// enregistrée et ne passe pas par la file des tâches longues.
+///
+/// Une connexion compte trois tâches, qui se parlent par des canaux : la lecture du client, les sessions du moteur, et
+/// la route elle-même, seule à toucher à l'état de la connexion et à écrire les événements. Le journal ne reçoit qu'une
+/// ligne par connexion, sans texte, sans audio et sans glossaire. Les erreurs envoyées au client portent des messages
+/// fixes : celui d'une panne n'est jamais repris, car il peut citer le glossaire.
+namespace dictee
+
+const DEFAULT_RATE: u64 = 24000
+const MIN_RATE: i64 = 8000
+const MAX_RATE: i64 = 96000
+/// Silence qui ferme une prise de parole avec `server_vad`, quand le client n'en donne pas.
+const DEFAULT_SILENCE_MS: i64 = 500
+/// L'attente au plus entre deux regards sur l'arrêt du programme et sur les pings.
+const TICK_NS: u64 = 50_000_000
+/// Le temps laissé au client pour répondre à la fermeture avant que la connexion soit coupée.
+const CLOSE_WAIT_NS: u64 = 10_000_000_000
+/// Les messages du client et du moteur que la route n'a pas encore lus, au plus.
+const PENDING_EVENTS: u64 = 16
+
+const INPUT: str = "session.audio.input"
+const DELTA: str = "conversation.item.input_audio_transcription.delta"
+const COMPLETED: str = "conversation.item.input_audio_transcription.completed"
+
+/// Ce dont une connexion a besoin.
+pub bundle LiveWorld = {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Accounts, LiveTranscriber,
+}
+
+/// Les bornes d'une connexion.
+@derive(Copy)
+pub struct LiveLimits {
+    /// Audio reçu au plus, en secondes.
+    pub max_audio_s: f64 = 7200.0
+    /// Attente au plus d'un message du client.
+    pub idle_ns: u64 = 1_800_000_000_000
+    /// Un ping part à ce rythme, et un pong est attendu dans le même temps, comme avec uvicorn.
+    pub ping_ns: u64 = 20_000_000_000
+}
+
+/// Les réglages de la session en vigueur : ceux que la prochaine session du moteur reçoit.
+struct LiveSettings {
+    rate: u64 = DEFAULT_RATE
+    /// Code ISO-639-1, ou `None` quand aucune langue n'est imposée au moteur.
+    language: Option<str> = .None
+    keywords: Vec<str> = []
+    /// Les entrées du `prompt`, qui complètent le glossaire du compte.
+    prompt_entries: Vec<GlossaryEntry> = []
+    /// Le silence de `server_vad`, ou `None` quand le client valide lui-même.
+    silence_ms: Option<i64> = .None
+}
+
+/// Une prise de parole : son numéro, la durée de son audio, son commit et ses textes finals. Le moteur peut rendre
+/// plusieurs textes finals pour une même prise de parole : le client n'en reçoit qu'un seul `completed`, qui les joint.
+struct Item {
+    number: u64
+    seconds: f64 = 0.0
+    committed: bool = false
+    texts: Vec<str> = []
+}
+
+fn Item.id(i: Item) -> str {
+    "item_${i.number}"
+}
+
+/// La fin d'une connexion : le statut de sa ligne de journal, l'erreur à envoyer et le code de fermeture.
+struct LiveEnd {
+    status: str
+    error: Option<ApiError> = .None
+    close_code: Option<u16> = .None
+    /// L'identifiant de l'événement du client qui a causé l'erreur.
+    event_id: Option<PyStr> = .None
+}
+
+/// Ce que la route attend.
+enum LiveEvent {
+    Client(WsIn),
+    /// Le client n'a rien envoyé pendant le temps permis.
+    Idle,
+    Engine(LiveOut),
+}
+
+/// Ce que la route demande à la tâche des sessions du moteur.
+enum LiveCommand {
+    Open(LiveOptions),
+    Send(LiveIn),
+}
+
+/// L'état d'une connexion. `items` garde, dans l'ordre, les prises de parole dont le moteur n'a pas fini les textes : il
+/// traite l'audio dans l'ordre reçu, donc chacun de ses événements concerne la plus ancienne. Seule la dernière peut ne
+/// pas être validée : c'est alors celle qui reçoit l'audio.
+struct LiveState {
+    id: str
+    config: LiveSettings
+    glossary: Vec<GlossaryEntry> = []
+    server_vad: bool
+    many_commits: bool
+    events_sent: u64 = 0
+    item_number: u64 = 0
+    /// Une session du moteur reçoit l'audio.
+    sending: bool = false
+    /// La session demandée n'a pas encore répondu : les messages du client attendent.
+    opening: bool = false
+    items: Vec<Item> = []
+    last_committed: Option<str> = .None
+    audio_s: f64 = 0.0
+    turns: u64 = 0
+}
+
+/// Ce que la route écrit au client.
+struct LiveLink {
+    writer: WsWriter
+    commands: std.sync.Channel<LiveCommand>
+}
+
+/// Sert une connexion de dictée en direct, de l'identification de l'appelant à sa ligne de journal. La poignée de main
+/// de `r` est déjà vérifiée.
+pub fn realtime(mut c: Conn, r: Request, app: App, limits: LiveLimits) needs { LiveWorld } fails { Gone } {
+    let caller: Option<Caller> = .None
+    let refusal: Option<ApiError> = .None
+    try { caller = .Some(require_caller(r, app.settings)?) } catch {
+        ApiError { status, message, kind, code, param } => {
+            refusal = .Some(ApiError { status, message, kind, code, param })
+        },
+        StoreError { .. } => {
+            // Une panne avant l'acceptation refuse la connexion, sans message.
+            let _ = unexpected_error("OperationalError")
+            live_line("-", 0.0, 0, "server_error")
+            c.send(text_reply(403, "text/plain; charset=utf-8", ""))?
+            return
+        },
+    }
+    if !c.accept_ws(r, "") { return }
+    let link = LiveLink { writer: WsWriter.new(), commands: std.sync.Channel.unbounded<LiveCommand>() }
+    let state = LiveState {
+        id: "sess_${random_hex(12)}",
+        config: LiveSettings {},
+        server_vad: LiveTranscriber.server_vad(),
+        many_commits: LiveTranscriber.many_commits(),
+    }
+    let user = "-"
+    let refused: Option<LiveEnd> = match refusal {
+        .Some(error) => {
+            let status: str = (error.code ?? "invalid_api_key").clone()
+            .Some(LiveEnd { status, error: .Some(copy_error(error)), close_code: .Some(1008) })
+        },
+        .None => match caller {
+            .Some(found) => {
+                user = found.logged()
+                greet(c.fd, link, mut state, r, found)
+            },
+            .None => .None,
+        },
+    }
+    match move refused {
+        .Some(end) => {
+            finish_live(c.fd, link, mut state, end)
+            live_line(user, state.audio_s, state.turns, end.status)
+            await_close(c.fd, c.rx, link.writer)
+        },
+        .None => converse_live(c.fd, c.rx, link, mut state, app, limits, user),
+    }
+    let LiveLink { writer, commands } = move link
+    writer.release()
+    std.sync.Channel.release(move commands)
+}
+
+fn copy_error(e: ApiError) -> ApiError {
+    ApiError {
+        status: e.status,
+        message: e.message.clone(),
+        kind: e.kind.clone(),
+        code: e.code.clone(),
+        param: e.param.clone(),
+    }
+}
+
+fn random_hex(bytes: u64) -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(bytes) ?? Vec.filled(bytes, 0u8)
+    std.enc.hex_str(raw)
+}
+
+fn live_line(user: str, audio_s: f64, turns: u64, status: str) needs { std.sys.Stdio, std.sys.Clock } {
+    info("route=realtime user=$user audio_s=${py_fixed(audio_s, 1)} turns=$turns status=$status")
+}
+
+/// Vérifie ce que l'adresse demande, lit le glossaire et envoie `session.created` ; rend la fin d'un refus.
+fn greet(fd: std.os.Fd, link: LiveLink, mut state: LiveState, r: Request, caller: Caller) -> Option<LiveEnd>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, Accounts } {
+    let intent: Option<str> = .None
+    let model: Option<str> = .None
+    for (name, value) in r.query_pairs() {
+        if name == "intent" { intent = .Some(value.clone()) }
+        if name == "model" { model = .Some(value.clone()) }
+    }
+    if (intent ?? "") != "transcription" {
+        let message = "This route serves transcription sessions only: connect with intent=transcription."
+        return .Some(refuse_setup("unsupported_intent", message, .None))
+    }
+    if model is .Some(name) && !known_model(name) && !name.contains("transcribe") {
+        let message = "This route serves transcription models only."
+        return .Some(refuse_setup("unsupported_model", message, .Some("model")))
+    }
+    if caller.user_id is .Some(user_id) {
+        let .Ok(stored) = try Accounts.settings_of(user_id) else {
+            return .Some(crashed("OperationalError", .None))
+        }
+        state.glossary = parse_glossary(stored.glossary)
+    }
+    let _ = send_event(fd, link, mut state, "session.created", [("session", session_json(state))])
+    .None
+}
+
+fn known_model(name: str) -> bool {
+    for m in MODELS {
+        if m == name { return true }
+    }
+    false
+}
+
+fn refuse_setup(code: str, message: str, param: Option<str>) -> LiveEnd {
+    let error = ApiError { status: 400, message: message.clone(), code: .Some(code.clone()), param: param.clone() }
+    LiveEnd { status: code.clone(), error: .Some(move error), close_code: .Some(1008) }
+}
+
+/// La fin d'une connexion sur une panne imprévue, dont seule la classe est journalisée.
+fn crashed(class_name: str, event_id: Option<PyStr>) -> LiveEnd needs { std.sys.Stdio, std.sys.Clock } {
+    let error = unexpected_error(class_name)
+    LiveEnd { status: error.kind.clone(), error: .Some(move error), close_code: .Some(1011), event_id: event_id.clone() }
+}
+
+fn engine_broke(e: EngineError) -> LiveEnd {
+    let error = engine_failure(e)
+    let status: str = (error.code ?? "").clone()
+    LiveEnd { status, error: .Some(move error), close_code: .Some(1011) }
+}
+
+/// Envoie l'erreur de fin et ferme avec son code, au mieux : un client déjà parti ne reçoit rien.
+fn finish_live(fd: std.os.Fd, link: LiveLink, mut state: LiveState, end: LiveEnd)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if end.error is .Some(error) {
+        let _ = send_error(fd, link, mut state, error, end.event_id)
+    }
+    if end.close_code is .Some(code) { link.writer.close(fd, code, "") }
+}
+
+/// Attend la fermeture du client, `CLOSE_WAIT_NS` au plus.
+fn await_close(fd: std.os.Fd, rx: std.bytes.Bytes, writer: WsWriter)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Ok(opened) = move try WsReader.open(fd, rx) else { return }
+    let reader = move opened
+    defer reader.close()
+    let until = std.sys.Clock.now() + CLOSE_WAIT_NS
+    loop {
+        match reader.next(fd, writer, until) {
+            .Some(.Closed(_)) => return,
+            .Some(_) => {},
+            .None => return,
+        }
+    }
+}
+
+/// Mène la connexion acceptée jusqu'à sa fin. La ligne du journal s'écrit une fois les sessions du moteur fermées.
+fn converse_live(
+    fd: std.os.Fd,
+    rx: std.bytes.Bytes,
+    link: LiveLink,
+    mut state: LiveState,
+    app: App,
+    limits: LiveLimits,
+    user: str,
+) needs { LiveWorld } {
+    let events = std.sync.Channel.new<LiveEvent>(PENDING_EVENTS)
+    scope {
+        let reading = fork { read_client(fd, rx, link.writer, events, limits.idle_ns) }
+        let status = ""
+        let closed_by_client = false
+        scope {
+            let engine = fork { run_sessions(link.commands, events) }
+            let (end, gone) = drive(fd, link, mut state, events, app, limits)
+            closed_by_client = gone
+            finish_live(fd, link, mut state, end)
+            status = end.status.clone()
+            std.tasks.Task.cancel(move engine)
+        }
+        live_line(user, state.audio_s, state.turns, status)
+        // uvicorn coupe aussitôt à l'arrêt du programme ; sinon le client a le temps de répondre à la fermeture.
+        if !closed_by_client && !app.stopping.load(.Acquire) {
+            let until = std.sys.Clock.now() + CLOSE_WAIT_NS
+            loop {
+                let now = std.sys.Clock.now()
+                if now >= until { break }
+                match move events.recv_timeout(until - now) {
+                    .Ok(.Client(.Closed(_))) => break,
+                    .Ok(_) => {},
+                    .Err(_) => break,
+                }
+            }
+        }
+        std.tasks.Task.cancel(move reading)
+    }
+    std.sync.Channel.close_drain(move events) { move _ => {} }
+}
+
+/// Confie à la route chaque message du client, et signale une attente trop longue. Les pongs ne comptent pas.
+fn read_client(
+    fd: std.os.Fd,
+    rx: std.bytes.Bytes,
+    writer: WsWriter,
+    events: std.sync.Channel<LiveEvent>,
+    idle_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Ok(opened) = move try WsReader.open(fd, rx) else {
+        let _ = events.send(.Client(.Closed(1006)))
+        return
+    }
+    let reader = move opened
+    defer reader.close()
+    let deadline = std.sys.Clock.now() + idle_ns
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        let event: LiveEvent = match reader.next(fd, writer, deadline) {
+            .Some(message) => .Client(move message),
+            .None => .Idle,
+        }
+        let last = event is .Client(.Closed(_))
+        let data = !(event is .Client(.Pong(_)))
+        if !events.send(move event).is_ok() || last { return }
+        if data { deadline = std.sys.Clock.now() + idle_ns }
+    }
+}
+
+/// Mène les sessions du moteur, une après l'autre, et confie leurs réponses à la route. Une session qui n'accepte qu'un
+/// commit se ferme après son `Committed`.
+fn run_sessions(commands: std.sync.Channel<LiveCommand>, events: std.sync.Channel<LiveEvent>)
+    needs { LiveTranscriber, std.tasks.Tasks } {
+    let many = LiveTranscriber.many_commits()
+    loop {
+        let .Ok(command) = move try commands.recv() else { return }
+        let .Open(options) = move command else { continue }
+        let input = std.sync.Channel.unbounded<LiveIn>()
+        let output = std.sync.Channel.unbounded<LiveOut>()
+        scope {
+            let session = fork { LiveTranscriber.session(options, input, output) }
+            let pumping = fork { pump(commands, input, many) }
+            loop {
+                let .Ok(reply) = move try output.recv() else { break }
+                let committed = reply is .Committed
+                if !events.send(.Engine(move reply)).is_ok() || committed && !many { break }
+            }
+            std.tasks.Task.cancel(move pumping)
+            std.tasks.Task.cancel(move session)
+        }
+        std.sync.Channel.close_drain(move input) { move _ => {} }
+        std.sync.Channel.close_drain(move output) { move _ => {} }
+    }
+}
+
+/// Passe à la session en cours ce que la route lui envoie. Après le commit d'une session qui n'en accepte qu'un, la suite
+/// revient à la session suivante.
+fn pump(commands: std.sync.Channel<LiveCommand>, input: std.sync.Channel<LiveIn>, many: bool) {
+    loop {
+        let .Ok(command) = move try commands.recv() else { return }
+        let .Send(message) = move command else { continue }
+        let commit = message is .Commit
+        let _ = input.send(move message)
+        if commit && !many { return }
+    }
+}
+
+/// Traite les messages du client et les réponses du moteur jusqu'à la fin de la connexion. Rend cette fin, et vrai quand
+/// le client a déjà fermé.
+fn drive(
+    fd: std.os.Fd,
+    link: LiveLink,
+    mut state: LiveState,
+    events: std.sync.Channel<LiveEvent>,
+    app: App,
+    limits: LiveLimits,
+) -> (LiveEnd, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let waiting: Vec<WsIn> = []
+    let ping_at = std.sys.Clock.now() + limits.ping_ns
+    let ping_sent = false
+    loop {
+        if app.stopping.load(.Acquire) { return (LiveEnd { status: "closed", close_code: .Some(1012) }, false) }
+        if std.tasks.scope_cancelled() { return (LiveEnd { status: "closed" }, true) }
+        let now = std.sys.Clock.now()
+        if now >= ping_at {
+            if ping_sent {
+                link.writer.close(fd, 1011, "keepalive ping timeout")
+                return (LiveEnd { status: "closed" }, true)
+            }
+            let _ = link.writer.ping(fd, std.bytes.of_str("ping"))
+            ping_sent = true
+            ping_at = now + limits.ping_ns
+        }
+        let message: WsIn = if !state.opening && !waiting.is_empty() {
+            waiting.remove(0) ?? .Pong([])
+        } else {
+            let .Ok(event) = move events.recv_timeout(std.num.min(TICK_NS, ping_at - std.num.min(now, ping_at))) else {
+                continue
+            }
+            match move event {
+                .Client(.Pong(payload)) => {
+                    if ping_sent && std.text.from_utf8_lossy(payload.view_of()) == "ping" {
+                        ping_sent = false
+                        ping_at = std.sys.Clock.now() + limits.ping_ns
+                    }
+                    continue
+                },
+                .Client(.Closed(code)) => {
+                    // Un client qui part pendant l'ouverture, sans rien d'autre à traiter, n'attend pas le moteur.
+                    if !state.opening || waiting.is_empty() { return (LiveEnd { status: "closed" }, true) }
+                    waiting.push(.Closed(code))
+                    continue
+                },
+                .Client(other) => {
+                    if state.opening {
+                        waiting.push(move other)
+                        continue
+                    }
+                    move other
+                },
+                .Idle => {
+                    let seconds = limits.idle_ns / 1_000_000_000
+                    let text = "The session ended after $seconds seconds without any client event."
+                    let error = ApiError { status: 400, message: text, code: .Some("idle_timeout") }
+                    return (LiveEnd { status: "idle", error: .Some(move error), close_code: .Some(1000) }, false)
+                },
+                .Engine(reply) => {
+                    if on_reply(fd, link, mut state, reply) is .Some(end) { return (move end, false) }
+                    continue
+                },
+            }
+        }
+        match move message {
+            .Closed(_) => return (LiveEnd { status: "closed" }, true),
+            .Text(text) => {
+                if on_text(fd, link, mut state, text, limits) is .Some(end) { return (move end, false) }
+            },
+            .Binary(_) => {
+                if not_an_event(fd, link, mut state) is .Some(end) { return (move end, false) }
+            },
+            .Pong(_) => {},
+        }
+    }
+}
+
+/// Traduit un événement du moteur pour le client, sur la plus ancienne prise de parole qui l'attend.
+fn on_reply(fd: std.os.Fd, link: LiveLink, mut state: LiveState, reply: LiveOut) -> Option<LiveEnd>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match reply {
+        .Opened => state.opening = false,
+        .Overloaded => return .Some(engine_broke(.Overloaded)),
+        .Failed(error) => return .Some(engine_broke(error)),
+        .Cleared => { let _ = send_event(fd, link, mut state, "input_audio_buffer.cleared", []) },
+        // Sans prise de parole, c'est un reste d'une prise vidée : personne ne l'attend.
+        .Partial(text) => {
+            if !state.items.is_empty() {
+                let fields: Vec<(str, J)> = [
+                    ("item_id", .Str(state.items[0].id())), ("content_index", .Int(0)), ("delta", .Str(text.clone())),
+                ]
+                let _ = send_event(fd, link, mut state, DELTA, move fields)
+            }
+        },
+        .Final(text) => {
+            if !state.items.is_empty() {
+                let entries = state.glossary.clone()
+                for e in state.config.prompt_entries { entries.push(e.clone()) }
+                let heard = Final { text: text.clone(), words: [] }
+                state.items[0].texts.push(correct_final(move heard, entries.view_of()).text.clone())
+                // Le moteur a fermé seul la prise de parole après le silence de `server_vad` : il n'enverra pas de
+                // `Committed` pour elle, et l'audio suivant ouvre une autre prise de parole.
+                if !state.items[0].committed {
+                    announce(fd, link, mut state, 0)
+                    complete(fd, link, mut state)
+                }
+            }
+        },
+        .Committed => {
+            if !state.items.is_empty() && state.items[0].committed { complete(fd, link, mut state) }
+        },
+    }
+    .None
+}
+
+/// `input_audio_buffer.committed` d'une prise de parole, liée à celle validée avant elle.
+fn announce(fd: std.os.Fd, link: LiveLink, mut state: LiveState, index: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    state.items[index].committed = true
+    let id = state.items[index].id()
+    let previous = opt_str(state.last_committed)
+    state.last_committed = .Some(id.clone())
+    state.turns += 1
+    let fields: Vec<(str, J)> = [("item_id", .Str(move id)), ("previous_item_id", move previous)]
+    let _ = send_event(fd, link, mut state, "input_audio_buffer.committed", move fields)
+}
+
+/// Retire la plus ancienne prise de parole et envoie son texte final, ses textes non vides joints par une espace, avec la
+/// durée de son audio.
+fn complete(fd: std.os.Fd, link: LiveLink, mut state: LiveState) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Ok(item) = move try state.items.remove(0) else { return }
+    let texts: Vec<str> = []
+    for t in item.texts {
+        if !t.is_empty() { texts.push(t.clone()) }
+    }
+    let seconds = std.num.parse_f64(py_fixed(item.seconds, 3)) ?? item.seconds
+    let fields: Vec<(str, J)> = [
+        ("item_id", .Str(item.id())),
+        ("content_index", .Int(0)),
+        ("transcript", .Str(std.text.join(texts, " "))),
+        ("usage", .Obj([("type", .Str("duration")), ("seconds", .Float(seconds))])),
+    ]
+    let _ = send_event(fd, link, mut state, COMPLETED, move fields)
+}
+
+fn session_json(state: LiveState) -> J {
+    let detection: J = match state.config.silence_ms {
+        .Some(ms) => .Obj([("type", .Str("server_vad")), ("silence_duration_ms", .Int(ms))]),
+        .None => .Null,
+    }
+    let rate = state.config.rate
+    .Obj([
+        ("id", .Str(state.id.clone())),
+        ("object", .Str("realtime.transcription_session")),
+        ("type", .Str("transcription")),
+        (
+            "audio",
+            .Obj([
+                (
+                    "input",
+                    .Obj([
+                        ("format", .Obj([("type", .Str("audio/pcm")), ("rate", .Int(rate.to_i64()))])),
+                        (
+                            "transcription",
+                            .Obj([("model", .Str("dictee")), ("language", opt_str(state.config.language))]),
+                        ),
+                        ("turn_detection", move detection),
+                    ]),
+                ),
+            ]),
+        ),
+    ])
+}
+
+/// Écrit un événement numéroté. Rend faux si le client est parti.
+fn send_event(fd: std.os.Fd, link: LiveLink, mut state: LiveState, kind: str, move fields: Vec<(str, J)>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    state.events_sent += 1
+    let body: Vec<(str, J)> = [("type", .Str(kind.clone())), ("event_id", .Str("event_${state.events_sent}"))]
+    for f in fields { body.push((f.0.clone(), f.1.clone())) }
+    link.writer.text(fd, dump(.Obj(move body), .Reply))
+}
+
+/// Envoie une erreur. Rend faux quand elle ne peut pas s'écrire, car l'identifiant du client porte un substitut isolé :
+/// le numéro de l'événement est alors consommé.
+fn send_error(fd: std.os.Fd, link: LiveLink, mut state: LiveState, e: ApiError, event_id: Option<PyStr>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let echoed: J = match event_id {
+        .Some(id) => {
+            if id.lone_surrogate {
+                state.events_sent += 1
+                return false
+            }
+            .Str(id.text.clone())
+        },
+        .None => .Null,
+    }
+    let body = J.Obj([
+        ("type", .Str(e.kind.clone())),
+        ("code", opt_str(e.code)),
+        ("message", .Str(e.message.clone())),
+        ("param", opt_str(e.param)),
+        ("event_id", move echoed),
+    ])
+    let _ = send_event(fd, link, mut state, "error", [("error", move body)])
+    true
+}
+
+/// Répond à une erreur du client, qui laisse la session continuer.
+fn reject(fd: std.os.Fd, link: LiveLink, mut state: LiveState, e: ApiError, event_id: Option<PyStr>) -> Option<LiveEnd>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if send_error(fd, link, mut state, e, event_id) { return .None }
+    .Some(crashed("UnicodeEncodeError", .None))
+}
+
+fn not_an_event(fd: std.os.Fd, link: LiveLink, mut state: LiveState) -> Option<LiveEnd>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let text = "Each client event must be a JSON object sent as a text message."
+    reject(fd, link, mut state, ApiError { status: 400, message: text, code: .Some("invalid_json") }, .None)
+}
+
+/// Traite un événement du client ; une erreur de sa part lui revient en `error`, et la session continue.
+fn on_text(fd: std.os.Fd, link: LiveLink, mut state: LiveState, text: str, limits: LiveLimits) -> Option<LiveEnd>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let event = PyValue.Null
+    try { event = py_json(text)? } catch {
+        PyJsonError.TooDeep => return .Some(crashed("RecursionError", .None)),
+        PyJsonError.Invalid => return not_an_event(fd, link, mut state),
+    }
+    if !(event is .Object(_)) { return not_an_event(fd, link, mut state) }
+    let event_id: Option<PyStr> = match event.get("event_id") {
+        .Some(.Str(id)) => .Some(id.clone()),
+        _ => .None,
+    }
+    let kind: str = match event.get("type") {
+        .Some(.Str(name)) => name.text.clone(),
+        _ => "",
+    }
+    try {
+        match kind {
+            "session.update" => update_session(fd, link, mut state, event.get("session"))?,
+            "input_audio_buffer.append" => return append(fd, link, mut state, event.get("audio"), event_id, limits)?,
+            "input_audio_buffer.commit" => commit(fd, link, mut state)?,
+            "input_audio_buffer.clear" => clear(fd, link, mut state),
+            _ => { fail invalid("type", "Unsupported event type for a transcription session.") },
+        }
+    } catch {
+        ApiError { status, message, kind, code, param } => {
+            return reject(fd, link, mut state, ApiError { status, message, kind, code, param }, event_id)
+        },
+    }
+    .None
+}
+
+fn invalid(param: str, message: str) -> ApiError {
+    ApiError { status: 400, message: message.clone(), code: .Some("invalid_value"), param: .Some(param.clone()) }
+}
+
+/// Change les réglages en vigueur, tant qu'aucune session du moteur ne reçoit l'audio : les réglages d'une session se
+/// fixent à son ouverture.
+fn update_session(fd: std.os.Fd, link: LiveLink, mut state: LiveState, session: Option<view PyValue>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ApiError } {
+    if state.sending {
+        fail ApiError {
+            status: 400,
+            message: "The session settings cannot change once its audio has started.",
+            code: .Some("session_already_started"),
+            param: .Some("session"),
+        }
+    }
+    let config = read_session(session, state.config, state.server_vad)?
+    state.config = move config
+    let _ = send_event(fd, link, mut state, "session.updated", [("session", session_json(state))])
+}
+
+/// L'objet `container[key]`, `None` s'il manque ou vaut `null` ; toute autre valeur est refusée.
+fn object_field(container: Option<view PyValue>, key: str, param: str) -> Option<view PyValue> from { container }
+    fails { ApiError } {
+    let .Some(holder) = container else { return .None }
+    let .Some(value) = holder.get(key) else { return .None }
+    match value {
+        .Null => .None,
+        .Object(_) => .Some(value),
+        _ => { fail invalid(param, "'$param' must be an object.") },
+    }
+}
+
+/// Les réglages que donne un `session.update`, à partir de ceux en vigueur : un champ absent garde sa valeur. L'erreur
+/// désigne par `param` le champ refusé.
+fn read_session(session: Option<view PyValue>, current: LiveSettings, server_vad: bool) -> LiveSettings
+    fails { ApiError } {
+    let .Some(given) = session else { fail invalid("session", "'session' must be an object.") }
+    if !(given is .Object(_)) { fail invalid("session", "'session' must be an object.") }
+    if given.get("type") is .Some(kind) {
+        let transcription = match kind {
+            .Str(name) => name.text == "transcription",
+            _ => false,
+        }
+        if !transcription { fail invalid("session.type", "Only transcription sessions are supported.") }
+    }
+    let audio = object_field(.Some(given), "audio", "session.audio")?
+    let audio_input = object_field(audio, "input", INPUT)?
+    let config = LiveSettings {
+        rate: current.rate,
+        language: current.language.clone(),
+        keywords: current.keywords.clone(),
+        prompt_entries: current.prompt_entries.clone(),
+        silence_ms: current.silence_ms,
+    }
+    if object_field(audio_input, "format", "$INPUT.format")? is .Some(format) { config.rate = read_rate(format)? }
+    if object_field(audio_input, "transcription", "$INPUT.transcription")? is .Some(transcription) {
+        read_live_transcription(transcription, mut config)?
+    }
+    if audio_input is .Some(given_input) {
+        if given_input.get("turn_detection") is .Some(detection) {
+            config.silence_ms = read_turn_detection(detection, server_vad)?
+        }
+    }
+    config
+}
+
+fn read_rate(format: PyValue) -> u64 fails { ApiError } {
+    let pcm = match format.get("type") {
+        .Some(.Str(name)) => name.text == "audio/pcm",
+        _ => false,
+    }
+    if !pcm { fail invalid("$INPUT.format.type", "Only audio/pcm is supported: 16-bit little-endian mono PCM.") }
+    let rate: i64 = match format.get("rate") {
+        .Some(.Int(n)) => n,
+        .Some(_) => 0,
+        .None => DEFAULT_RATE.to_i64(),
+    }
+    if rate < MIN_RATE || rate > MAX_RATE {
+        fail invalid("$INPUT.format.rate", "The rate must be an integer from $MIN_RATE to $MAX_RATE.")
+    }
+    rate.to_u64()
+}
+
+/// Le code ISO-639-1 d'une langue demandée ; `None` quand aucune n'est imposée (absente, `auto` ou `und`).
+fn read_language(code: PyValue, param: str) -> Option<str> fails { ApiError } {
+    let requested: Option<str> = match code {
+        .Null => .None,
+        .Str(name) => .Some(name.text.clone()),
+        _ => .Some("?"),
+    }
+    let .Ok(language) = try to_iso_language(requested) else {
+        fail invalid(param, "Unsupported language. Send an ISO-639-1 code such as 'fr' or 'en'.")
+    }
+    if language == "und" { .None } else { .Some(language) }
+}
+
+/// Ce que Python tient pour faux.
+fn is_falsy(value: PyValue) -> bool {
+    match value {
+        .Null => true,
+        .Bool(b) => !b,
+        .Int(n) => n == 0,
+        .Float(x) => x == 0.0,
+        .Str(s) => s.text.is_empty(),
+        .List(items) => items.is_empty(),
+        .Object(fields) => fields.is_empty(),
+    }
+}
+
+/// La langue (`languages[0]`, sinon `language`), `keywords` et `prompt` ; `delay` et `model` sont ignorés. Le `prompt`
+/// se lit comme le glossaire de la page, dans les mêmes bornes et sans les phrases de contexte.
+fn read_live_transcription(transcription: PyValue, mut config: LiveSettings) fails { ApiError } {
+    let listed: Option<view PyValue> = match transcription.get("languages") {
+        .Some(.Null) => .None,
+        other => other,
+    }
+    if listed is .Some(languages) {
+        let param = "$INPUT.transcription.languages"
+        let message = "'languages' must be a non-empty list of language codes."
+        match languages {
+            .List(items) => {
+                if items.is_empty() { fail invalid(param, message) }
+                config.language = read_language(items[0], param)?
+            },
+            _ => { fail invalid(param, message) },
+        }
+    } else if transcription.get("language") is .Some(language) {
+        config.language = read_language(language, "$INPUT.transcription.language")?
+    }
+    if transcription.get("keywords") is .Some(keywords) {
+        let words: Vec<str> = []
+        if !is_falsy(keywords) {
+            let param = "$INPUT.transcription.keywords"
+            let message = "'keywords' must be a list of strings."
+            let .List(items) = keywords else { fail invalid(param, message) }
+            for item in items {
+                let .Str(word) = item else { fail invalid(param, message) }
+                let stripped = py_strip(word.text)
+                if !stripped.is_empty() && !words.contains(stripped) { words.push(move stripped) }
+            }
+        }
+        config.keywords = move words
+    }
+    if transcription.get("prompt") is .Some(prompt) {
+        let param = "$INPUT.transcription.prompt"
+        let text: str = if is_falsy(prompt) {
+            ""
+        } else {
+            let .Str(given) = prompt else { fail invalid(param, "'prompt' must be a string.") }
+            given.text.clone()
+        }
+        if glossary_too_large(text) { fail invalid(param, "'prompt' is limited to 20000 characters and 500 lines.") }
+        config.prompt_entries = prompt_glossary(text)
+    }
+}
+
+/// Le silence de `server_vad`, ou `None` quand le client valide chaque prise de parole par un commit. `semantic_vad` est
+/// toujours refusé, et `server_vad` tant que le moteur ne ferme pas seul une prise de parole.
+fn read_turn_detection(detection: PyValue, server_vad: bool) -> Option<i64> fails { ApiError } {
+    if detection is .Null { return .None }
+    let param = "$INPUT.turn_detection"
+    let asked = match detection.get("type") {
+        .Some(.Str(name)) => name.text == "server_vad",
+        _ => false,
+    }
+    if !asked || !server_vad {
+        let accepted = if server_vad { "null or server_vad" } else { "null, with a commit for each turn" }
+        fail ApiError {
+            status: 400,
+            message: "Unsupported turn_detection: use $accepted.",
+            code: .Some("unsupported_turn_detection"),
+            param: .Some(move param),
+        }
+    }
+    match detection.get("silence_duration_ms") {
+        .None | .Some(.Null) => .Some(DEFAULT_SILENCE_MS),
+        .Some(.Int(ms)) => {
+            if ms <= 0 { fail invalid_silence(param) }
+            .Some(ms)
+        },
+        .Some(_) => { fail invalid_silence(param) },
+    }
+}
+
+fn invalid_silence(param: str) -> ApiError {
+    invalid("$param.silence_duration_ms", "'silence_duration_ms' must be a positive integer.")
+}
+
+/// Ce que la session du moteur reçoit : le glossaire de l'appelant, puis les termes du `prompt` et les `keywords` qui
+/// n'y sont pas déjà.
+fn live_options(state: LiveState) -> LiveOptions {
+    let phrases: Vec<str> = []
+    let known = Set.new<str>()
+    let terms = glossary_terms(state.glossary.view_of())
+    for t in glossary_terms(state.config.prompt_entries.view_of()) { terms.push(t.clone()) }
+    for t in state.config.keywords { terms.push(t.clone()) }
+    for t in terms {
+        if known.insert(t.clone()) { phrases.push(t.clone()) }
+    }
+    let language = to_engine_language(state.config.language) ?? "auto"
+    LiveOptions { sample_rate: state.config.rate, language, phrases, endpointing_ms: state.config.silence_ms }
+}
+
+/// Transmet l'audio décodé au moteur, en ouvrant la session et la prise de parole au besoin ; rend la fin à la limite
+/// d'audio reçu.
+fn append(
+    fd: std.os.Fd,
+    link: LiveLink,
+    mut state: LiveState,
+    audio: Option<view PyValue>,
+    event_id: Option<PyStr>,
+    limits: LiveLimits,
+) -> Option<LiveEnd> needs { std.sys.Clock, std.sys.Stdio } fails { ApiError } {
+    let refusal = "'audio' must be base64-encoded 16-bit PCM."
+    let pcm: Vec<u8> = match audio {
+        .Some(.Str(given)) => {
+            // Python refuse un texte hors de l'ASCII avant de le lire comme du base64.
+            if given.text.len() != py_len(given.text) { return .Some(crashed("ValueError", .None)) }
+            let .Some(decoded) = py_b64decode(given.text) else { fail invalid("audio", refusal) }
+            move decoded
+        },
+        _ => { fail invalid("audio", refusal) },
+    }
+    // Un nombre impair d'octets décalerait d'un octet tous les échantillons suivants : le morceau est refusé avant de
+    // compter son audio ou d'ouvrir une session du moteur.
+    if pcm.len() % 2 != 0 {
+        fail invalid("audio", "'audio' must hold whole 16-bit samples, so an even number of bytes.")
+    }
+    let seconds = pcm.len().to_f64() / (2 * state.config.rate).to_f64()
+    state.audio_s += seconds
+    if state.audio_s > limits.max_audio_s {
+        let limit = limits.max_audio_s.to_u64()
+        let message = "The session reached its limit of $limit seconds of audio."
+        let error = ApiError { status: 400, message, code: .Some("audio_too_long") }
+        return .Some(LiveEnd { status: "limit", error: .Some(move error), close_code: .Some(1000), event_id: event_id.clone() })
+    }
+    if pcm.is_empty() { return .None }
+    if !state.sending {
+        let _ = link.commands.send(.Open(live_options(state)))
+        state.sending = true
+        state.opening = true
+    }
+    if state.items.is_empty() || state.items[state.items.len() - 1].committed {
+        state.item_number += 1
+        state.items.push(Item { number: state.item_number })
+    }
+    state.items[state.items.len() - 1].seconds += seconds
+    let _ = link.commands.send(.Send(.Audio(move pcm)))
+    .None
+}
+
+/// Vrai si une session du moteur reçoit l'audio d'une prise de parole qui n'est pas encore validée.
+fn has_current(state: LiveState) -> bool {
+    state.sending && !state.items.is_empty() && !state.items[state.items.len() - 1].committed
+}
+
+fn commit(fd: std.os.Fd, link: LiveLink, mut state: LiveState)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ApiError } {
+    if !has_current(state) {
+        fail ApiError {
+            status: 400,
+            message: "The audio buffer is empty: append audio before committing.",
+            code: .Some("input_audio_buffer_commit_empty"),
+        }
+    }
+    if !state.many_commits { state.sending = false }
+    announce(fd, link, mut state, state.items.len() - 1)
+    let _ = link.commands.send(.Send(.Commit))
+}
+
+/// Vide la prise de parole en cours ; le moteur confirme par `Cleared`. Sans audio en cours, la confirmation part
+/// aussitôt.
+fn clear(fd: std.os.Fd, link: LiveLink, mut state: LiveState) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !has_current(state) {
+        let _ = send_event(fd, link, mut state, "input_audio_buffer.cleared", [])
+        return
+    }
+    state.items.truncate(state.items.len() - 1)
+    let _ = link.commands.send(.Send(.Clear))
+}

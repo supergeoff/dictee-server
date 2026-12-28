@@ -10,6 +10,12 @@
 /// journalisé ici qui vienne du contenu.
 namespace dictee
 
+/// Ce dont l'exécution d'une tâche a besoin.
+pub bundle TaskWorld = {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process,
+    std.sys.Stdio, http.HostLookup, std.tasks.Tasks, Tasks, FileTranscriber,
+}
+
 /// Une tâche en cours dont le nombre de démarrages atteint cette borne n'est plus reprise.
 const MAX_TASK_STARTS: i64 = 3
 /// Le rythme auquel les attentes relisent l'état du lanceur.
@@ -191,7 +197,7 @@ enum Holder {
 
 /// Annule la tâche et rend son état, ou `None` pour une tâche inconnue. Une tâche finie reste telle quelle. Au retour,
 /// le travail est arrêté, l'audio effacé et la place rendue.
-pub fn Runner.cancel(r: Runner, id: str) -> Option<Task> needs { World } fails { StoreError } {
+pub fn Runner.cancel(r: Runner, id: str) -> Option<Task> needs { TaskWorld } fails { StoreError } {
     let found = Tasks.find(id)?
     let .Some(before) = move found else { return .None }
     let now = now_unix()
@@ -295,7 +301,7 @@ pub fn Runner.cleanup(r: Runner) needs { Tasks, std.sys.Fs, std.sys.Clock } fail
 }
 
 /// Le ménage, tout de suite puis à sa période ; un échec ne l'arrête pas.
-fn clean_forever(r: Runner) needs { World } {
+fn clean_forever(r: Runner) needs { TaskWorld } {
     loop {
         if (try r.cleanup()).is_err() { let _ = unexpected_error("OperationalError") }
         if (try std.tasks.sleep(std.time.millis(r.tuning.cleanup_every_ms.to_i64()))).is_err() { return }
@@ -304,7 +310,7 @@ fn clean_forever(r: Runner) needs { World } {
 
 /// Reprend les tâches en file ou en cours, de la plus ancienne à la plus récente. Une tâche trouvée en cours après
 /// `MAX_TASK_STARTS` démarrages échoue avec `interrupted`.
-pub fn Runner.resume(r: Runner) needs { World } fails { StoreError } {
+pub fn Runner.resume(r: Runner) needs { TaskWorld } fails { StoreError } {
     for task in Tasks.unfinished()? {
         if task.status == .InProgress && task.attempts >= MAX_TASK_STARTS {
             let now = now_unix()
@@ -317,7 +323,7 @@ pub fn Runner.resume(r: Runner) needs { World } fails { StoreError } {
 }
 
 /// Fait tourner les tâches et le ménage, jusqu'à ce que la tâche qui l'appelle soit annulée.
-pub fn Runner.serve(r: Runner) needs { World } {
+pub fn Runner.serve(r: Runner) needs { TaskWorld } {
     scope {
         let long = fork { run_queue(r, r.long) }
         let cleaner = fork { clean_forever(r) }
@@ -332,7 +338,7 @@ pub fn Runner.stop(r: Runner) {
     r.board.with { mut b => b.stopping = true }
 }
 
-fn run_queue(r: Runner, queue: std.sync.Channel<str>) needs { World } {
+fn run_queue(r: Runner, queue: std.sync.Channel<str>) needs { TaskWorld } {
     loop {
         match move try queue.recv() {
             .Ok(id) => {
@@ -345,7 +351,7 @@ fn run_queue(r: Runner, queue: std.sync.Channel<str>) needs { World } {
 }
 
 /// Fait le travail d'une tâche, que son annulation arrête, puis règle sa fin.
-fn run_job(r: Runner, id: str) needs { World } {
+fn run_job(r: Runner, id: str) needs { TaskWorld } {
     let claimed: Option<Job> = r.board.with { mut b =>
         match b.jobs.lookup(id) {
             .Some(job) => {
@@ -399,7 +405,7 @@ fn watch_cancel(r: Runner, id: str) needs { std.tasks.Tasks } {
 
 /// Le passage d'une tâche : son tour, son démarrage, son traitement, puis son résultat ou son échec. Un passage annulé
 /// n'écrit rien.
-fn run_passage(r: Runner, id: str, ticket: Option<u64>, stats: std.sync.Mutex<RunStats>) needs { World } {
+fn run_passage(r: Runner, id: str, ticket: Option<u64>, stats: std.sync.Mutex<RunStats>) needs { TaskWorld } {
     if ticket is .Some(place) {
         if !r.wait_turn(place) { return }
     }

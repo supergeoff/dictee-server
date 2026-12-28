@@ -47,7 +47,7 @@ pub layer CrispasrStream(
         true
     }
 
-    fn session(sample_rate: u64, language: str, input: std.sync.Channel<LiveIn>, output: std.sync.Channel<LiveOut>) {
+    fn session(options: LiveOptions, input: std.sync.Channel<LiveIn>, output: std.sync.Channel<LiveOut>) {
         // Les deux modèles sont vérifiés avant de prendre une place : sans son modèle de voix, CrispASR continue sans
         // détection de voix et ne ferme jamais une prise de parole.
         let failure: Option<EngineError> = if !is_file(model_path) || !is_file(vad_model_path) {
@@ -56,8 +56,9 @@ pub layer CrispasrStream(
             let _ = open.fetch_sub(1, .AcqRel)
             .Some(.Overloaded)
         } else {
-            let args = stream_command(command, model_path, vad_model_path, language, threads, stream_args)
-            let ended = run_session(ffmpeg, args, std.num.max(sample_rate, 1u64), input, output)
+            let args = stream_command(command, model_path, vad_model_path, options.language, threads, stream_args)
+            let rate = std.num.max(options.sample_rate, 1u64)
+            let ended = run_session(ffmpeg, args, rate, input, output)
             let _ = open.fetch_sub(1, .AcqRel)
             ended
         }
@@ -264,6 +265,10 @@ struct Turns {
     speed: u64
     /// Octets rangés pour ffmpeg depuis le début, silences compris.
     written: u64
+    /// La fin, comptée comme `written`, de chaque morceau pas encore entièrement écrit vers ffmpeg, et celle du dernier
+    /// qui l'est : un morceau compte en entier dans l'attente tant que sa fin n'est pas partie.
+    ends: Vec<u64>
+    released: u64
     /// Pour chaque validation en attente : son temps d'audio et celui du `silence` qui la clôt.
     commits: Vec<(f64, f64)>
     last_commit: f64
@@ -282,7 +287,7 @@ struct Turns {
 
 fn Turns.new(rate: u64) -> Turns {
     Turns {
-        speed: 2 * rate, written: 0, commits: [], last_commit: 0.0, dropped: [], finals: [], utterance: "null",
+        speed: 2 * rate, written: 0, ends: [], released: 0, commits: [], last_commit: 0.0, dropped: [], finals: [], utterance: "null",
         utterance_start: 0.0, previous: [], emitted: 0, spoken: false,
     }
 }
@@ -294,6 +299,19 @@ fn Turns.seconds(t: Turns) -> f64 {
 fn Turns.queue(mut t: Turns, pcm: [u8], mut pending: std.bytes.Bytes) {
     pending.push_bytes(pcm)
     t.written += pcm.len
+    t.ends.push(t.written)
+}
+
+/// Les octets en attente d'écriture, quand `pending` en garde encore à écrire.
+fn Turns.backlog(mut t: Turns, pending: std.bytes.Bytes) -> u64 {
+    let sent = t.written - pending.len()
+    let done: u64 = 0
+    while done < t.ends.len() && t.ends[done] <= sent { done += 1 }
+    if done > 0 {
+        t.released = t.ends[done - 1]
+        t.ends = t.ends.slice(done, t.ends.len())
+    }
+    t.written - t.released
 }
 
 fn Turns.closing_silence(mut t: Turns, mut pending: std.bytes.Bytes) {
@@ -306,7 +324,7 @@ fn Turns.closing_silence(mut t: Turns, mut pending: std.bytes.Bytes) {
 fn Turns.take(mut t: Turns, message: LiveIn, mut pending: std.bytes.Bytes, mut out: Vec<LiveOut>) {
     match message {
         .Audio(pcm) => {
-            if pending.len() + pcm.len() > MAX_PENDING_S * t.speed {
+            if t.backlog(pending) + pcm.len() > MAX_PENDING_S * t.speed {
                 out.push(.Overloaded)
             } else {
                 t.queue(pcm, mut pending)

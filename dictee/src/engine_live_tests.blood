@@ -172,7 +172,7 @@ fn dictate(move messages: Vec<LiveIn>, commits: u64) -> Vec<str> needs { LiveTra
     let output = std.sync.Channel.new<LiveOut>(0)
     let seen: Vec<str> = []
     scope {
-        let session = fork { LiveTranscriber.session(RATE, "fr-FR", input, output) }
+        let session = fork { LiveTranscriber.session(LiveOptions { sample_rate: RATE, language: "fr-FR" }, input, output) }
         for m in messages { send(input, m.clone()) }
         for _ in 0..commits {
             for e in until(output, "committed") { seen.push(e.clone()) }
@@ -383,7 +383,7 @@ test "au-delà du nombre de sessions le moteur est saturé, et la place est rend
             let input = std.sync.Channel.new<LiveIn>(0)
             let output = std.sync.Channel.new<LiveOut>(0)
             scope {
-                let first = fork { LiveTranscriber.session(RATE, "auto", input, output) }
+                let first = fork { LiveTranscriber.session(LiveOptions { sample_rate: RATE, language: "auto" }, input, output) }
                 assert next(output) == "opened"
                 assert dictate([], 1) == ["failed:EngineOverloaded", "closed"]
                 std.sync.Channel.close(input)
@@ -468,7 +468,7 @@ test "l'arrêt de ffmpeg rend la session indisponible" {
             let input = std.sync.Channel.new<LiveIn>(0)
             let output = std.sync.Channel.new<LiveOut>(0)
             scope {
-                let session = fork { LiveTranscriber.session(RATE, "fr", input, output) }
+                let session = fork { LiveTranscriber.session(LiveOptions { sample_rate: RATE, language: "fr" }, input, output) }
                 assert next(output) == "opened"
                 assert next(output) == "partial:prêt"
                 let noted: str = std.sys.Fs.read_text("$root/ffmpeg.pid") ?? ""
@@ -495,7 +495,7 @@ test "l'envoi d'audio n'attend pas un moteur bloqué, au-delà de 120 s il est r
             let input = std.sync.Channel.new<LiveIn>(0)
             let output = std.sync.Channel.new<LiveOut>(0)
             scope {
-                let session = fork { LiveTranscriber.session(RATE, "fr", input, output) }
+                let session = fork { LiveTranscriber.session(LiveOptions { sample_rate: RATE, language: "fr" }, input, output) }
                 assert next(output) == "opened"
                 for _ in 0..130 { send(input, live_silence(10)) }
                 send(input, .Commit)
@@ -541,7 +541,7 @@ test "fermer l'entrée ou annuler la tâche tue et attend les deux processus, m�
                 let input = std.sync.Channel.new<LiveIn>(0)
                 let output = std.sync.Channel.new<LiveOut>(0)
                 scope {
-                    let session = fork { LiveTranscriber.session(RATE, "fr", input, output) }
+                    let session = fork { LiveTranscriber.session(LiveOptions { sample_rate: RATE, language: "fr" }, input, output) }
                     assert next(output) == "opened"
                     for _ in 0..30 { send(input, live_silence(10)) }
                     assert next(output) == "partial:prêt"

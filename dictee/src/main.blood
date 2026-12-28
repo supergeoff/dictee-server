@@ -33,8 +33,12 @@ pub fn main() -> u8 needs {
         http.DnsLookup,
         Store.File(settings.db_path),
         Crispasr(settings.crispasr_url, settings.crispasr_api_key, settings.diar_method),
+        CrispasrStream(
+            settings.live_command.clone(), settings.live_model_path.clone(), settings.live_vad_model_path.clone(),
+            settings.live_max_sessions, settings.live_threads, settings.live_stream_args.clone(), "ffmpeg",
+        ),
     } {
-        let app = App { settings: settings.clone(), runner: Runner.new(settings.clone()) }
+        let app = App.new(settings)
         // La reprise passe avant la première requête.
         let code: u8 = if (try app.runner.resume()).is_ok() {
             serve(app)
@@ -42,8 +46,7 @@ pub fn main() -> u8 needs {
             std.sys.Stdio.eprintln("startup error: the database cannot be read")
             1
         }
-        let App { runner, .. } = move app
-        runner.close()
+        app.close()
         code
     }
 }
@@ -76,13 +79,12 @@ fn serve(app: App) -> u8 needs { World, std.sys.Signals } {
     }
     let queue = std.sync.Channel.unbounded<std.os.Fd>()
     let busy = std.sync.Atomic.new(0u64)
-    let stopping = std.sync.Atomic.new(false)
     // `Task.cancel` annule toute la portée de sa tâche : les connexions, le lanceur et l'écoute ont chacun la leur.
     let code: u8 = scope {
         // `run_workers` ne fait tourner que 64 travailleurs à la fois.
         let serving = fork {
             std.tasks.run_workers(CONNECTIONS / 50) { _i =>
-                std.tasks.run_workers(50) { _j => work(queue, app, busy, stopping) }
+                std.tasks.run_workers(50) { _j => work(queue, app, busy) }
             }
         }
         let code: u8 = scope {
@@ -90,7 +92,7 @@ fn serve(app: App) -> u8 needs { World, std.sys.Signals } {
             let caught: Option<Option<std.sys.Signal>> = scope {
                 let accepting = fork { accept_all(listener, queue) }
                 let caught: Option<Option<std.sys.Signal>> = try std.sys.Signals.wait(signals, .None)
-                stopping.store(true, .Release)
+                app.stopping.store(true, .Release)
                 std.tasks.Task.cancel(move accepting)
                 caught
             }
@@ -112,7 +114,9 @@ fn serve(app: App) -> u8 needs { World, std.sys.Signals } {
     let _ = try std.sys.Signals.close(move signals)
     std.sync.Channel.close_drain(move queue) { move fd => std.sys.Net.close_quiet(move fd) }
     let _ = std.sync.Atomic.into_inner(move busy)
-    let _ = std.sync.Atomic.into_inner(move stopping)
+    // Comme uvicorn, le programme se renvoie le signal une fois arrêté. Un PID 1, qui l'ignore, sort avec `code`.
+    let number: i32 = if code == 130 { 2 } else { 15 }
+    let _ = try std.sys.Process.kill(std.os.current_pid().to_u64(), number)
     code
 }
 
@@ -136,14 +140,14 @@ fn accept_all(listener: std.os.Fd, queue: std.sync.Channel<std.os.Fd>)
 }
 
 /// Sert une connexion après l'autre.
-fn work(queue: std.sync.Channel<std.os.Fd>, app: App, busy: std.sync.Atomic<u64>, stopping: std.sync.Atomic<bool>)
+fn work(queue: std.sync.Channel<std.os.Fd>, app: App, busy: std.sync.Atomic<u64>)
     needs { World } {
     loop {
         match move try queue.recv() {
             .Ok(fd) => {
                 match move Conn.open(move fd) {
                     .Some(c) => {
-                        converse(mut c, app, busy, stopping)
+                        converse(mut c, app, busy)
                         c.close()
                     },
                     .None => {},
@@ -155,15 +159,15 @@ fn work(queue: std.sync.Channel<std.os.Fd>, app: App, busy: std.sync.Atomic<u64>
 }
 
 /// Répond aux requêtes d'une connexion, l'une après l'autre.
-fn converse(mut c: Conn, app: App, busy: std.sync.Atomic<u64>, stopping: std.sync.Atomic<bool>) needs { World } {
+fn converse(mut c: Conn, app: App, busy: std.sync.Atomic<u64>) needs { World } {
     let first = true
     loop {
         let .Some(request) = c.next_request(first) else { return }
         first = false
         let _ = busy.fetch_add(1, .AcqRel)
-        if stopping.load(.Acquire) { c.closing = true }
+        if app.stopping.load(.Acquire) { c.closing = true }
         let sent = (try answer(mut c, request, app)).is_ok()
         let _ = busy.fetch_sub(1, .AcqRel)
-        if !sent || c.closing || stopping.load(.Acquire) { return }
+        if !sent || c.closing || app.stopping.load(.Acquire) { return }
     }
 }

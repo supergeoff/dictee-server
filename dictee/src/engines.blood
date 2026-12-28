@@ -30,6 +30,18 @@ pub enum LiveIn {
     Clear,
 }
 
+/// Les réglages d'une session de dictée en direct, fixés à son ouverture.
+pub struct LiveOptions {
+    /// La fréquence, en hertz, du PCM du client.
+    pub sample_rate: u64
+    /// Le code ISO-639-1 de la langue, ou `auto`.
+    pub language: str
+    /// Les termes dont le moteur renforce la reconnaissance, s'il le sait.
+    pub phrases: Vec<str> = []
+    /// Le silence, en millisecondes, après lequel un moteur à `server_vad` ferme seul une prise de parole.
+    pub endpointing_ms: Option<i64> = .None
+}
+
 /// Ce qu'une session de dictée en direct répond, dans l'ordre.
 pub enum LiveOut {
     /// La session est ouverte : c'est toujours le premier événement d'une session qui s'ouvre.
@@ -55,7 +67,7 @@ pub shareable service LiveTranscriber {
     fn many_commits() -> bool;
     /// Mène une session de bout en bout. Elle finit quand `input` est fermé, quand sa tâche est annulée ou sur un échec
     /// du moteur, et ne laisse alors aucun processus. Elle ferme `output` en sortant.
-    fn session(sample_rate: u64, language: str, input: std.sync.Channel<LiveIn>, output: std.sync.Channel<LiveOut>);
+    fn session(options: LiveOptions, input: std.sync.Channel<LiveIn>, output: std.sync.Channel<LiveOut>);
 }
 
 /// Synthèse vocale.

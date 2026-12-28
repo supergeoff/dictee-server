@@ -30,3 +30,13 @@ test "les entiers et repr de Python" {
     for bad in ["", "1.5", "1__0", "_1", "1_", "1-2", "é", "+-1"] { assert py_int(bad) is .None }
     assert py_repr("a'b") == "\"a'b\"" && py_repr("a'\"é\n") == "'a\\'\"é\\n'"
 }
+
+test "le base64 strict de Python" {
+    assert py_b64decode("") == .Some([])
+    assert py_b64decode("AAAAAA==") == .Some([0u8, 0u8, 0u8, 0u8])
+    assert py_b64decode("AB==") == .Some([0u8])
+    assert py_b64decode("AAB=") == .Some([0u8, 0u8])
+    for text in ["A===", "AA=", "AAA==", "AA", "====", "AAAA====", "AA==AAAA", "AA AA", "AA-_", "=AAA", "AAAA\n"] {
+        assert py_b64decode(text) == .None
+    }
+}
