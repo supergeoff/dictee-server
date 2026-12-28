@@ -116,7 +116,7 @@ fn dispatch(mut c: Conn, r: Request, app: App) -> Option<Reply> needs { World } 
         .Speech => speech_route(mut c, r, app)?,
         .Web(page) => .Some(web_reply(mut c, r, page, app.settings)?),
         .Transcriptions => transcriptions(mut c, r, app)?,
-        .Task(id) => .Some(get_task(r, id, app.settings)?),
+        .Task(id) => .Some(get_task(r, id, app)?),
         .CancelTask(id) => .Some(cancel_task(r, id, app)?),
     }
 }

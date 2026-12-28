@@ -63,18 +63,19 @@ pub fn task_object(task: Task, format: Option<str> = .None, granularities: Optio
 }
 
 /// La tâche de l'adresse si l'appelant la voit. L'appelant est identifié d'abord.
-fn visible_task(r: Request, id: str, settings: Settings) -> Task
-    needs { Accounts, Tasks, std.sys.Clock } fails { ApiError, StoreError } {
-    let caller = require_caller(r, settings)?
+fn visible_task(r: Request, id: str, app: App) -> Task
+    needs { Accounts, Tasks, std.sys.Clock, std.tasks.Tasks } fails { ApiError, StoreError } {
+    let caller = require_caller(r, app.settings)?
     let found = Tasks.visible(id, caller.user_id, now_unix())?
     let .Some(task) = move found else { fail task_not_found(id) }
+    app.runner.settle(task)
     task
 }
 
 /// `GET /v1/audio/transcriptions/{id}` : l'objet de la tâche, au format demandé ou à son format initial.
-pub fn get_task(r: Request, id: str, settings: Settings) -> Reply
-    needs { Accounts, Tasks, std.sys.Clock } fails { ApiError, StoreError } {
-    let task = visible_task(r, id, settings)?
+pub fn get_task(r: Request, id: str, app: App) -> Reply
+    needs { Accounts, Tasks, std.sys.Clock, std.tasks.Tasks } fails { ApiError, StoreError } {
+    let task = visible_task(r, id, app)?
     // Le dernier exemplaire de `response_format` l'emporte.
     let format: Option<str> = .None
     let values: Vec<str> = []
@@ -121,7 +122,7 @@ fn check_reading_format(mode: Mode, format: str) fails { ApiError } {
 /// `POST /v1/audio/transcriptions/{id}/cancel` : arrête la tâche et rend son objet. L'appel est idempotent et sans effet
 /// sur une tâche finie.
 pub fn cancel_task(r: Request, id: str, app: App) -> Reply needs { World } fails { ApiError, StoreError } {
-    let task = visible_task(r, id, app.settings)?
+    let task = visible_task(r, id, app)?
     let cancelled = app.runner.cancel(task.id)?
     // Le ménage a pu l'effacer entre la lecture et l'annulation.
     let .Some(ended) = move cancelled else { fail task_not_found(id) }

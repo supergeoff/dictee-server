@@ -125,9 +125,19 @@ pub fn Runner.wait_turn(r: Runner, ticket: u64) -> bool needs { std.tasks.Tasks 
 }
 
 /// La tâche qu'un envoi identique rejoint, avec le même propriétaire, les mêmes octets et les mêmes réglages.
-pub fn Runner.identical(_r: Runner, owner: Option<i64>, upload_sha256: str, params: TaskParams) -> Option<Task>
-    needs { Tasks, std.sys.Clock } fails { StoreError } {
-    Tasks.find_identical(owner, upload_sha256, params.digest(), now_unix())?
+pub fn Runner.identical(r: Runner, owner: Option<i64>, upload_sha256: str, params: TaskParams) -> Option<Task>
+    needs { Tasks, std.sys.Clock, std.tasks.Tasks } fails { StoreError } {
+    let found = Tasks.find_identical(owner, upload_sha256, params.digest(), now_unix())?
+    if found is .Some(task) { r.settle(task) }
+    found
+}
+
+/// Attend qu'une tâche finie ait effacé son audio et écrit sa ligne : personne ne la voit finie avant.
+pub fn Runner.settle(r: Runner, task: Task) needs { std.tasks.Tasks } {
+    if !task.status.is_final() { return }
+    while has_job(r, task.id) {
+        if (try std.tasks.sleep(std.time.millis(POLL_MS))).is_err() { return }
+    }
 }
 
 /// Confie une tâche enregistrée au lanceur, qui prend la charge de `ticket`, la place d'un audio long. Un audio long
