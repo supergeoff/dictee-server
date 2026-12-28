@@ -102,11 +102,9 @@ priv fn live_argv(mut b: Bench)
             let path = "${b.dir}/live-argv"
             let until = std.sys.Clock.now() + 10_000_000_000
             while read_file(path).is_empty() && std.sys.Clock.now() < until { pause(10) }
-            let argv = read_file(path)
-            let words = argv.split(" ")
-            let rest: Vec<str> = []
-            for k in 1..words.len() { rest.push(words[k].clone()) }
-            b.note("lancé : ${std.text.join(rest, " ").replace(b.dir, "<dossier>")}")
+            let read: Option<Vec<str>> = try std.json.decode<Vec<str>>(read_file(path))
+            let words = read ?? []
+            b.note("lancé : ${std.text.join(words, " ").replace(b.dir, "<dossier>")}")
             ws_bye(move w)
         },
         .None => {},

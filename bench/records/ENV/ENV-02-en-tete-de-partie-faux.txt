@@ -1,4 +1,4 @@
-> POST /v1/audio/transcriptions [type: multipart/form-data; boundary=banc-frontiere-7f3a] --banc-frontiere-7f3a\r\nsans deux points\r\n\r\nx\r\<jeton 1>\r\n
+> POST /v1/audio/transcriptions [type: multipart/form-data; boundary=banc-frontiere-7f3a] --banc-frontiere-7f3a\r\nsans deux points\r\n\r\nx\r\n--banc-frontiere-7f3a--\r\n
 < 400
 < content-length: 112
 < content-type: application/json
