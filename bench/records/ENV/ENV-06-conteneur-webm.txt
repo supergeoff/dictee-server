@@ -4,4 +4,4 @@ fichier fabriqué : true
 < content-length: 23
 < content-type: text/plain; charset=utf-8
 Bonjour à tous. Salut.
-reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 32044 octets crc=576319762]
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 32044 octets, la conversion d'ffmpeg]

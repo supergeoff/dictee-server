@@ -492,6 +492,23 @@ pub fn Bench.note_log(mut b: Bench, needle: str, count: u64) needs { std.sys.Fs,
     }
 }
 
+/// Remplace l'empreinte du WAV reçu par le moteur par un nom, si elle est au bit près celle de la conversion de `path` par
+/// l'ffmpeg de cette machine, avec les options de l'original. Le décodeur Opus d'ffmpeg arrondit selon le processeur : une
+/// empreinte enregistrée ne vaudrait que sur la machine qui l'a prise.
+pub fn Bench.name_converted(mut b: Bench, path: str) needs { std.sys.Fs, std.sys.Process } {
+    let wav = "${b.dir}/converti.wav"
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = [
+        "-nostdin", "-loglevel", "error", "-y", "-i", path.clone(), "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+        "-fflags", "+bitexact", "-flags:a", "+bitexact", wav.clone(),
+    ]
+    let _ = try std.sys.Process.run_status(cmd)
+    let sound = std.sys.Fs.read(wav) ?? []
+    let text = std.text.from_utf8_lossy(b.out)
+    b.out.clear()
+    b.out.push_str(text.replace("${sound.len()} octets crc=${std.hash.crc32(sound)}", "${sound.len()} octets, la conversion d'ffmpeg"))
+}
+
 /// Un dossier neuf, avec la base préparée et des modèles factices.
 pub fn prepare_dir(dir: str, seed: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let _ = try std.sys.Fs.remove_tree(dir)

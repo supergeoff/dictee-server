@@ -153,6 +153,7 @@ priv fn trx_models(mut b: Bench)
         let sound = encoded(b, "essai.ogg", "libopus", 1900)
         b.http(transcribe_parts(ANNA_KEY, [("model", "dictee")], "essai.ogg", "audio/ogg", sound, []))
         aftermath(mut b, 2)
+        b.name_converted("${b.dir}/essai.ogg")
     }
 }
 

@@ -214,6 +214,7 @@ priv fn env_audio(mut b: Bench)
             let bytes = ffmpeg_file(b, c.1, "sine=frequency=440:duration=1:sample_rate=16000", options)
             b.note("fichier fabriqué : ${bytes.len() > 0}")
             decoded(mut b, c.1, bytes)
+            if c.0 == "webm" { b.name_converted("${b.dir}/${c.1}") }
         }
     }
     if b.case("ENV-06/conteneur-amr") {
