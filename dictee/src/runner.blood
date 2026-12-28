@@ -19,7 +19,7 @@ pub bundle TaskWorld = {
 /// Une tâche en cours dont le nombre de démarrages atteint cette borne n'est plus reprise.
 const MAX_TASK_STARTS: i64 = 3
 /// Le rythme auquel les attentes relisent l'état du lanceur.
-const POLL_MS: i64 = 20
+const POLL_MS: i64 = 5
 
 const INTERRUPTED_MESSAGE: str = "The transcription was interrupted several times."
 
