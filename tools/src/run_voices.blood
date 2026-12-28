@@ -49,6 +49,10 @@ fn run_speak_voices(folder: str) -> bool needs { RunWorld } fails { RunFail } {
 pub fn run_voices(args: [str]) -> u8 needs { RunWorld } {
     let open = true
     for arg in args {
+        if arg == "-h" || arg == "--help" {
+            run_say("usage: voices [-h] [--no-open]")
+            return 0
+        }
         if arg != "--no-open" {
             run_eprint("usage: voices [-h] [--no-open]\nvoices: error: unrecognized arguments: $arg")
             return 2

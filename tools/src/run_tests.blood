@@ -287,3 +287,8 @@ test "CPL-10 : sans HF_TOKEN ou PTTS_MODEL, rien n'est produit et la variable es
         }
     }
 }
+
+test "les mots se séparent sur tous les blancs, comme `str.split`" {
+    assert run_split_blanks(" a\r\nb\u{a0}c\u{202f}d\te ") == ["a", "b", "c", "d", "e"]
+    assert run_squeeze("a \u{202f}b\n") == "ab"
+}

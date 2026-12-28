@@ -110,3 +110,9 @@ test "CPL-08 : un fichier conforme n'est pas retéléchargé" {
         assert std.sys.Fs.read_text("$folder/asr.gguf")? == "hello"
     }
 }
+
+test "un nom qui ne se résout pas est réessayé, avec le code 6" {
+    let error = http.ClientError.Request { method: .Get, url: "", kind: .Dns { host: "", detail: "" } }
+    let failure = failure_of(error)
+    assert failure.code == 6 && failure.retry
+}

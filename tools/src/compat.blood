@@ -585,15 +585,22 @@ fn tool_turns(ctx: Ctx, mut conn: Conn, second_pcm: [u8], strict: bool) -> ToolF
     conn.send(respond_to_input(second_id))?
     let second_output = "[]"
     let second_error = ""
-    match move try second_answer(mut conn, mark) {
-        .Ok(output) => second_output = output,
-        .Err(.Fail(why)) => {
-            conn.idle(after_s(2))?
-            let state = conn.closed ?? "connexion encore ouverte 2 s après"
-            if strict || conn.closed is .Some(_) { fail .Fail("$why ; $state") }
-            second_error = "$why ; $state"
+    // Une réponse qui n'arrive pas fait toujours échouer. Les autres échecs sont tolérés par la variante factuelle, tant
+    // que la connexion tient.
+    let problem: Option<str> = match move try second_answer(mut conn, mark) {
+        .Ok(output) => {
+            second_output = output
+            .None
         },
+        .Err(.Waited) => fail .Fail("pas de response.done pour la seconde question ; événements : ${conn.seen(mark)}"),
+        .Err(.Fail(why)) => .Some(why.clone()),
         .Err(stop) => fail stop,
+    }
+    if problem is .Some(why) {
+        conn.idle(after_s(2))?
+        let state = conn.closed ?? "connexion encore ouverte 2 s après"
+        if strict || conn.closed is .Some(_) { fail .Fail("$why ; $state") }
+        second_error = "$why ; $state"
     }
 
     // Résultat d'outil, puis lecture du résultat (bridge.result puis bridge.respond {call_id}).
@@ -629,7 +636,7 @@ fn chat_request(item: std.json.Value) -> Option<str> {
 
 fn second_answer(mut conn: Conn, mark: u64) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Stop } {
-    let done = expect(mut conn, "response.done", 60, mark, "pas de response.done pour la seconde question")?
+    let done = conn.wait_kind("response.done", 60, mark)?
     let response = response_of(conn, done)
     if !completed(response) {
         fail .Fail("response.done de la seconde question, statut ${status_of(response)} : ${short(conn.events[done].value)}")

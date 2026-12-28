@@ -66,7 +66,7 @@ fn say_once(listener: std.os.Fd, reply: str) needs { std.sys.Net } {
 }
 
 test "ECA-05 : healthcheck ne réussit que si le relais local refuse par un 401" {
-    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let any: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(0x7f000001), port: 0 }
         let listener = std.sys.Net.listen(any, .{ backlog: 4 })?
         let port: u16 = std.sys.Net.local_port(listener) ?? 0
@@ -81,4 +81,30 @@ test "ECA-05 : healthcheck ne réussit que si le relais local refuse par un 401"
         // Plus personne n'écoute.
         assert(!healthy(port))
     }
+}
+
+test "des pongs et des fragments vides à la suite ne font pas tomber le relais (GAT-04)" {
+    let side = Side.new(true)
+    for _ in 0..320_000 { side.rx.push_bytes([0x8a, 0]) }
+    assert(side.next() is .Nothing)
+    side.rx.push_bytes([0x02, 0])
+    for _ in 0..320_000 { side.rx.push_bytes([0x00, 0]) }
+    side.rx.push_bytes([0x80, 0])
+    assert(side.next() is .Message { opcode: 2, .. })
+}
+
+test "des pings sans lecture ne font pas grossir la mémoire sans fin" {
+    let client = Side.new(false)
+    let service = Side.new(true)
+    for _ in 0..100_000 {
+        client.rx.push_bytes([0x89, 0xfd, 0, 0, 0, 0])
+        for _ in 0..125 { client.rx.push_byte(0) }
+    }
+    let replaced: u64 = 0
+    provide { std.sys.Random.Live } {
+        assert(transfer(mut client, mut service, "", mut replaced) is .None)
+    }
+    // Les pongs s'arrêtent au seuil, et les pings restants attendent dans le tampon.
+    assert(client.tx.len() < HIGH_WATER + 200)
+    assert(client.rx.len() > 0)
 }

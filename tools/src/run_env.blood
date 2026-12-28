@@ -110,8 +110,13 @@ pub fn run_integration() -> u8 needs { RunWorld } {
         run_eprint("CRISPASR_VERSION est requise : la valeur de CRISPASR_VERSION dans les args du compose dictee de la plateforme (CRISPASR_VERSION=<version> make integration)")
         return 1
     }
-    let present: Option<str> = try std.sys.Fs.read_text(".env")
-    if present is .None {
+    // Un `.env` présent n'est pas lu ici, et n'est donc jamais écrasé, quel que soit son contenu.
+    let present: Option<bool> = try std.sys.Fs.exists(".env")
+    let .Some(present) = present else {
+        run_eprint("impossible de savoir si .env existe : il n'est ni lu ni écrit")
+        return 1
+    }
+    if !present {
         let .Some(text) = run_new_env() else { return 1 }
         if (try run_write_env(text)) is .Err(_) {
             run_eprint("écriture de .env impossible")

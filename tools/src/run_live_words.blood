@@ -394,10 +394,15 @@ fn run_measure(args: RunLiveArgs) -> u8
 
 /// La sous-commande `live-words`.
 pub fn run_live_words(args: [str]) -> u8 needs { RunWorld } {
+    let usage = "usage: live-words [-h] --audio AUDIO --model MODEL [--command COMMAND] [--threads THREADS] [--language LANGUAGE] [--stream-length MS] [--stream-step MS] [--verbose]"
+    if args.to_vec().contains("-h") || args.to_vec().contains("--help") {
+        run_say(usage)
+        return 0
+    }
     let parsed = match move try run_live_args(args) {
         .Ok(parsed) => move parsed,
         .Err(e) => {
-            run_eprint("usage: live-words [-h] --audio AUDIO --model MODEL [--command COMMAND] [--threads THREADS] [--language LANGUAGE] [--stream-length MS] [--stream-step MS] [--verbose]\nlive-words: error: ${e.message}")
+            run_eprint("$usage\nlive-words: error: ${e.message}")
             return 2
         },
     }

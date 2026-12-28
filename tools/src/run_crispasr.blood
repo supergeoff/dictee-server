@@ -175,7 +175,10 @@ fn run_check_progress(wav: [u8]) -> str needs { RunWorld } fails { RunFail } {
     let bodies: Vec<str> = Shared.with_mutex(seen) { mut all => all.clone() }
     Shared.release_mutex(move sink)
     Shared.release_mutex(move seen)
-    let .Ok(answer) = move reply else { fail RunFail { message: "ReadError : la transcription n'a pas abouti" } }
+    let answer = match move reply {
+        .Ok(answer) => move answer,
+        .Err(e) => fail RunFail { message: e.message.clone() },
+    }
     let _ = run_segments(answer)?
     let busy = run_check_readings(bodies.view_of())?
     "${bodies.len()} relevés, busy vu $busy fois (progress de 0 à 100), au repos progress vaut -1"

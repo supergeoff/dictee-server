@@ -32,7 +32,10 @@ pub fn check_concurrency(mut state: RunState) -> str needs { RunWorld } fails { 
         (move short, move long)
     }
     let .Ok(long) = move long else { fail RunFail { message: "ReadError : la longue n'a pas abouti" } }
-    let .Ok(short) = move short else { fail RunFail { message: "ReadError : la courte n'a pas abouti" } }
+    let short = match move short {
+        .Ok(short) => move short,
+        .Err(e) => fail RunFail { message: e.message.clone() },
+    }
     run_expect(short.status == 200 && !short.text.is_empty(), "la courte : HTTP ${short.status} ${short.body}")?
     run_expect(long.0 == 200 && !long.1.is_empty(), "la longue : HTTP ${long.0} ${long.2}")?
     run_expect(long.3 > short.ended_at, "la longue était déjà finie quand la courte a répondu")?
@@ -97,13 +100,21 @@ pub fn run_status_of(head: [u8]) -> Option<u64> {
     (try std.num.parse_u64(text[9..12])).ok()
 }
 
+/// Le statut reçu, ou `None` quand la réponse n'en a pas encore.
+fn run_status_shown(head: [u8]) -> str {
+    match run_status_of(head) {
+        .Some(status) => "$status",
+        .None => "None",
+    }
+}
+
 /// Envoie une transcription synchrone, raccroche après `CUT_SECONDS` et rend la tâche qu'elle a servie, avec le nombre
 /// de lignes du journal avant l'envoi et le début de l'envoi. La tâche se lit dans la ligne de la requête (statut 499).
 fn run_hang_up(state: RunState, wav: [u8]) -> (str, u64, u64) needs { RunWorld } fails { RunFail } {
     let before = state.dictee_lines()?.len()
     let raw = run_raw(state.key, [("model", "dictee"), ("response_format", "json")], wav)?
     let answered = run_read_until(mut raw, "\r\n\r\n", raw.started + CUT_SECONDS * 1_000_000_000)
-    let status = run_status_of(raw.seen.view_of()) ?? 0
+    let status = run_status_shown(raw.seen.view_of())
     let started = raw.started
     let RunRaw { sock, .. } = move raw
     sock.close()
@@ -177,7 +188,7 @@ pub fn check_stream_hangup(mut state: RunState) -> str needs { RunWorld } fails 
     let raw = run_raw(state.key, [("model", "dictee"), ("stream", "true")], wav.view_of())?
     let got_delta = run_read_until(mut raw, "transcript.text.delta", std.sys.Clock.now() + FIRST_DELTA_SECONDS * 1_000_000_000)
     let first_delta = std.sys.Clock.now()
-    let status = run_status_of(raw.seen.view_of()) ?? 0
+    let status = run_status_shown(raw.seen.view_of())
     let finished = run_has(raw.seen.view_of(), "transcript.text.done")
     let started = raw.started
     let sent_at = raw.sent_at
@@ -188,7 +199,7 @@ pub fn check_stream_hangup(mut state: RunState) -> str needs { RunWorld } fails 
         got_delta,
         "aucun delta dans les $FIRST_DELTA_SECONDS s qui suivent l'envoi de l'audio (HTTP $status) : le flux ne progresse pas",
     )?
-    run_expect(status == 200, "le flux a répondu HTTP $status")?
+    run_expect(status == "200", "le flux a répondu HTTP $status")?
     run_expect(!finished, "le flux avait déjà fini au premier delta : le contrôle ne raccroche pas en plein travail")?
     let delay = "premier delta ${fixed((first_delta - sent_at).to_f64() / 1e9, 1)} s après la fin de l'envoi"
     run_info("audio long de ${fixed(LONG_SECONDS / 60.0, 0)} min : $delay (${fixed((first_delta - started).to_f64() / 1e9, 1)} s après le début), socket fermé ${fixed((hung_up - first_delta).to_f64() / 1e6, 0)} ms après")

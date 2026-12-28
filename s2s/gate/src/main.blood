@@ -10,10 +10,15 @@ const KEY_VARIABLE: str = "CONVERSATION_GATE_KEY"
 const SERVICE_HOST: str = "conversation"
 const SERVICE_PORT: u16 = 8765
 /// Les appels servis en même temps ; les suivants attendent leur tour.
-const CONNECTIONS: u64 = 64
+const CONNECTIONS: u64 = 200
 const CONNECT_NS: u64 = 10_000_000_000
-/// Une connexion qui n'envoie pas sa requête se ferme après ce temps.
-const HEAD_NS: u64 = 75_000_000_000
+/// Une connexion qui n'envoie rien se ferme après ce temps.
+const SILENT_NS: u64 = 75_000_000_000
+/// Une requête commencée doit arriver en entier dans ce temps.
+const HEAD_NS: u64 = 10_000_000_000
+const HEALTH_NS: u64 = 5_000_000_000
+/// Le jeton de l'écoute dans la surveillance ; aucun descripteur de connexion ne porte ce numéro.
+const LISTENING: u64 = 1
 
 bundle Network = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup }
 
@@ -32,17 +37,17 @@ pub fn main() -> u8 needs {
 }
 
 /// Vrai si le relais local répond : sans clé, il refuse par un 401.
-fn healthy(port: u16) -> bool needs { std.sys.Net } {
+fn healthy(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let local: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(0x7f000001), port }
-    let limit = std.os.Timespec { sec: 5, nsec: 0 }
+    let limit = std.os.Timespec { sec: (HEALTH_NS / 1_000_000_000).to_i64(), nsec: 0 }
     let opened: Option<std.os.Fd> = try std.sys.Net.connect(local, .Some(limit))
     let .Some(fd) = move opened else { return false }
     defer std.sys.Net.close_quiet(move fd)
-    let request = std.bytes.Bytes.new()
-    request.push_str("GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() { return false }
+    if !send(fd, "GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n") { return false }
     let answer = std.bytes.Bytes.new()
-    if (try std.sys.Net.send_from(fd, request, 0)).is_err() { return false }
-    let _ = try std.sys.Net.recv_upto(fd, mut answer, 1024)
+    let deadline = std.sys.Clock.now() + HEALTH_NS
+    while answer.len() < 12 && receive(fd, mut answer, deadline) {}
     std.bytes.starts_with(answer, std.bytes.of_str("HTTP/1.1 401"))
 }
 
@@ -56,65 +61,136 @@ fn serve(key: str) -> u8 needs { Network, std.sys.Signals, std.tasks.Tasks } {
     defer std.sys.Net.close_quiet(move listener)
     let watched: Option<std.sys.SignalWatcher> = try std.sys.Signals.open([.Term, .Int])
     let .Some(signals) = move watched else { return 1 }
+    let queue = std.sync.Channel.unbounded<std.os.Fd>()
     let ids = std.sync.Atomic.new(0u64)
     scope {
-        let serving = fork { std.tasks.run_workers(CONNECTIONS) { _i => accept_calls(listener, key, ids) } }
-        let _ = try std.sys.Signals.wait(signals, .None)
+        // `run_workers` ne fait tourner que 64 travailleurs à la fois.
+        let serving = fork {
+            std.tasks.run_workers(CONNECTIONS / 50) { _i =>
+                std.tasks.run_workers(50) { _j => work(queue, key, ids) }
+            }
+        }
+        scope {
+            let accepting = fork { accept_all(listener, queue) }
+            let _ = try std.sys.Signals.wait(signals, .None)
+            std.tasks.Task.cancel(move accepting)
+        }
+        std.sync.Channel.close(queue)
         std.tasks.Task.cancel(move serving)
     }
     let _ = try std.sys.Signals.close(move signals)
+    std.sync.Channel.close_drain(move queue) { move fd => std.sys.Net.close_quiet(move fd) }
     let _ = std.sync.Atomic.into_inner(move ids)
     0
 }
 
-fn accept_calls(listener: std.os.Fd, key: str, ids: std.sync.Atomic<u64>) needs { Network, std.tasks.Tasks } {
+/// Accepte les connexions et confie à la file celles qui ont commencé à envoyer. Une connexion muette attend ici sans
+/// prendre de travailleur.
+fn accept_all(listener: std.os.Fd, queue: std.sync.Channel<std.os.Fd>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if (try std.sys.Net.set_nonblocking(listener, true)).is_err() { return }
+    let .Ok(poll) = move try std.sys.Poll.open() else { return }
+    let listening = std.sys.Token { raw: LISTENING }
+    let readable = std.sys.Interest.of(.Readable)
+    let watched = try std.sys.Poll.register_fd(mut poll, listener.borrow(), listening, readable)
+    // Les connexions muettes, avec l'heure de leur fermeture.
+    let silent = Map.new<u64, u64>()
+    let events: Vec<std.sys.PollEvent> = []
+    while watched.is_ok() && !std.tasks.scope_cancelled() {
+        events.clear()
+        let _ = try std.sys.Poll.wait(mut poll, mut events, .Some(1_000_000_000))
+        for e in events {
+            if e.token.raw == LISTENING {
+                accept_ready(listener, mut poll, mut silent)
+            } else if silent.remove(e.token.raw) is .Some(_) {
+                let _ = try std.sys.Poll.deregister(mut poll, e.token.raw.to_i32())
+                match move queue.send(std.os.from_raw(e.token.raw.to_i32())) {
+                    .Ok(_) => {},
+                    .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+                    .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+                }
+            }
+        }
+        let now = std.sys.Clock.now()
+        for raw in silent.keys() {
+            if (silent.lookup(raw) ?? now) <= now { drop_silent(mut silent, raw) }
+        }
+    }
+    for raw in silent.keys() { drop_silent(mut silent, raw) }
+    let _ = try std.sys.Poll.close(mut poll)
+}
+
+fn drop_silent(mut silent: Map<u64, u64>, raw: u64) needs { std.sys.Net } {
+    let _ = silent.remove(raw)
+    // La fermeture retire aussi la connexion de la surveillance.
+    std.sys.Net.close_quiet(std.os.from_raw(raw.to_i32()))
+}
+
+/// Accepte tout ce qui attend, et surveille chaque connexion sous le numéro de son descripteur.
+fn accept_ready(listener: std.os.Fd, mut poll: std.sys.Poller, mut silent: Map<u64, u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     loop {
-        if std.tasks.scope_cancelled() { return }
         match move try std.sys.Net.accept(listener) {
             .Ok(fd) => {
-                converse(fd, key, ids)
-                std.sys.Net.close_quiet(move fd)
+                let raw = std.os.into_raw(move fd)
+                silent.insert(raw.to_u64(), std.sys.Clock.now() + SILENT_NS)
+                let watched = try std.sys.Poll.register(
+                    mut poll, raw, std.sys.Token { raw: raw.to_u64() }, std.sys.Interest.of(.Readable),
+                )
+                if watched.is_err() { drop_silent(mut silent, raw.to_u64()) }
             },
-            .Err(_) => { let _ = try std.tasks.sleep(std.time.millis(20)) },
+            .Err(e) => {
+                // Une connexion déjà partie, ou plus de descripteur libre : on réessaie sans boucler à vide.
+                if !(e.kind is .WouldBlock) { let _ = try std.tasks.sleep(std.time.millis(20)) }
+                return
+            },
         }
     }
 }
 
-/// Lit les requêtes d'une connexion jusqu'à ce qu'elle se ferme ou devienne un appel.
+/// Sert une connexion après l'autre.
+fn work(queue: std.sync.Channel<std.os.Fd>, key: str, ids: std.sync.Atomic<u64>) needs { Network } {
+    loop {
+        match move try queue.recv() {
+            .Ok(fd) => {
+                converse(fd, key, ids)
+                std.sys.Net.close_quiet(move fd)
+            },
+            .Err(_) => return,
+        }
+    }
+}
+
+/// Répond à la requête d'une connexion, puis la ferme, ou la garde pour un appel. Un refus ne garde pas la connexion :
+/// elle ne retient aucun travailleur.
 fn converse(fd: std.os.Fd, key: str, ids: std.sync.Atomic<u64>) needs { Network } {
     let client = Side.new(false)
     if (try std.sys.Net.set_nonblocking(fd, true)).is_err() { return }
-    loop {
-        let scan: u64 = 0
-        let deadline = std.sys.Clock.now() + HEAD_NS
-        let step = http.next_head(client.rx, mut scan)
-        while step is .More {
-            if !receive(fd, mut client.rx, deadline) { return }
-            step = http.next_head(client.rx, mut scan)
-        }
-        let .Whole { head, end } = step else {
-            let _ = send(fd, "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-            return
-        }
-        let headers = std.text.from_utf8_lossy(client.rx.view_span(head.headers))
-        let target = std.text.from_utf8_lossy(client.rx.view_span(head.target))
-        client.rx.consume(end)
-        let status = judge(headers, target, key)
-        if status == 101 {
-            return call(fd, mut client, target, header(headers, "sec-websocket-key") ?? "", ids)
-        }
-        // Un corps que personne ne lit rendrait la suite illisible.
-        let closing = !head.keep_alive || head.content_length > 0 || head.chunked
-        let end_line = if closing { "connection: close\r\n" } else { "" }
-        let headers = if head.method.name() == "HEAD" { "" } else { "content-length: 0\r\n" }
-        let body = ""
-        if status == 404 && target == "*" {
-            body = "404: Not Found"
-            headers = "content-length: 14\r\ncontent-type: text/plain; charset=utf-8\r\n"
-        }
-        let reply = "HTTP/1.1 $status ${http.reason(status)}\r\n$headers$end_line\r\n$body"
-        if !send(fd, reply) || closing { return }
+    let scan: u64 = 0
+    let deadline = std.sys.Clock.now() + HEAD_NS
+    let step = http.next_head(client.rx, mut scan)
+    while step is .More {
+        if !receive(fd, mut client.rx, deadline) { return }
+        step = http.next_head(client.rx, mut scan)
     }
+    let .Whole { head, end } = step else {
+        let _ = send(fd, "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+        return
+    }
+    let headers = std.text.from_utf8_lossy(client.rx.view_span(head.headers))
+    let target = std.text.from_utf8_lossy(client.rx.view_span(head.target))
+    client.rx.consume(end)
+    let status = judge(headers, target, key)
+    if status == 101 {
+        return call(fd, mut client, target, header(headers, "sec-websocket-key") ?? "", ids)
+    }
+    let headers = if head.method.name() == "HEAD" { "" } else { "content-length: 0\r\n" }
+    let body = ""
+    if status == 404 && target == "*" {
+        body = "404: Not Found"
+        headers = "content-length: 14\r\ncontent-type: text/plain; charset=utf-8\r\n"
+    }
+    let _ = send(fd, "HTTP/1.1 $status ${http.reason(status)}\r\n${headers}connection: close\r\n\r\n$body")
 }
 
 /// Le statut de la réponse : 101 pour une ouverture autorisée.

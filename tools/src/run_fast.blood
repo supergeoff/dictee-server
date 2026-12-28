@@ -53,7 +53,8 @@ pub fn check_synthesis(mut state: RunState) -> str needs { RunWorld } fails { Ru
     pcm.append_move(state.phrases[1].clone())
     state.dialogue_pcm = move pcm
     state.dialogue = state.fresh_dialogue()?
-    let _ = try std.sys.Fs.write(".integration/dictee-dialogue.wav", state.dialogue)
+    let written = try std.sys.Fs.write(".integration/dictee-dialogue.wav", state.dialogue)
+    run_expect(written is .Ok(_), "écriture impossible : .integration/dictee-dialogue.wav")?
     "${std.text.join(parts, ", ")}, dialogue de ${fixed(run_duration(state.dialogue_pcm.len(), SPEECH_RATE), 1)} s"
 }
 

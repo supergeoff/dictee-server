@@ -86,12 +86,25 @@ pub fn run_command(program: str, move args: Vec<str>, show: bool) -> RunOutput n
     }
 }
 
-/// Les mots d'une commande écrite en une ligne, séparés par des blancs.
+/// Les blancs que `str.split()` de Python reconnaît.
+fn run_blank(c: u32) -> bool {
+    (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || c == 133 || c == 160 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// Les mots d'un texte, séparés par des blancs.
 pub fn run_split_blanks(text: str) -> Vec<str> {
     let out: Vec<str> = []
-    for part in text.replace("\t", " ").replace("\n", " ").split(" ") {
-        if !part.is_empty() { out.push(part.clone()) }
+    let word = ""
+    for c in text.chars() {
+        if !run_blank(c) {
+            word.push_scalar(c)
+        } else if !word.is_empty() {
+            out.push(word.clone())
+            word = ""
+        }
     }
+    if !word.is_empty() { out.push(word) }
     out
 }
 
@@ -154,11 +167,7 @@ pub fn run_found(expected: [str], text: str) -> u64 {
 
 /// Un texte sans aucun blanc.
 pub fn run_squeeze(text: str) -> str {
-    let out = ""
-    for c in text.chars() {
-        if c != 32 && c != 10 && c != 13 && c != 9 && c != 160 { out.push_scalar(c) }
-    }
-    out
+    std.text.join(run_split_blanks(text), "")
 }
 
 /// Une part écrite en pourcents avec `decimals` chiffres.

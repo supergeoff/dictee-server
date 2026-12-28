@@ -6,6 +6,9 @@ namespace crispasr
 /// Les nouveaux essais après un échec passager.
 const RETRIES: u32 = 3
 const MAX_REDIRECTS: u32 = 50
+/// Comme `curl`, seule la connexion a un délai : ni l'attente des en-têtes ni un silence pendant le corps n'arrêtent un
+/// téléchargement.
+const TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 0, total_ms: 0, idle_ms: 0 }
 
 /// Un téléchargement en échec, avec le code de sortie et le message que `curl -fsSL` donnerait.
 pub struct Failure {
@@ -112,7 +115,7 @@ pub fn download(url: str, path: str) -> str
     let config = http.StreamConfig { allow_http: true, allow_private_ips: true }
     let next = url.clone()
     for _ in 0..=MAX_REDIRECTS {
-        let request = http.ClientRequest.get(next).with_timeout(http.ClientTimeout.streaming())
+        let request = http.ClientRequest.get(next).with_timeout(TIMEOUT)
         let stream = match move try http.HttpStream.open(request, config) {
             .Ok(s) => move s,
             .Err(e) => fail failure_of(e),
@@ -167,7 +170,7 @@ fn save(mut stream: http.HttpStream, path: str) -> str
 fn failure_of(error: http.ClientError) -> Failure {
     match error {
         .Request { kind, .. } => match kind {
-            .Dns { .. } => Failure { code: 6, message: "Could not resolve host" },
+            .Dns { .. } => Failure { code: 6, message: "Could not resolve host", retry: true },
             .Connect { .. } => Failure { code: 7, message: "Failed to connect to host", retry: true },
             .Timeout { .. } => Failure { code: 28, message: "Operation timed out", retry: true },
             .Tls { .. } => Failure { code: 35, message: "TLS connect error" },

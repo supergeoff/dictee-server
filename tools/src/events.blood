@@ -134,8 +134,7 @@ pub fn check_input_pcm(pcm: [u8]) fails { BadAudio } {
 const FRENCH_HINTS: [str; 7] = ["bonjour", "heure", "tokyo", "peux", "quelle", "est", "dire"]
 
 pub fn looks_french(text: str) -> bool {
-    let spaced = text.lower().replace("-", " ").replace("?", " ").replace(",", " ")
-    let words: Vec<str> = [w.trim().clone() for w in spaced.split(" ")]
+    let words = run_split_blanks(text.lower().replace("-", " ").replace("?", " ").replace(",", " "))
     let found: u64 = 0
     for hint in FRENCH_HINTS {
         if words.contains(hint.clone()) { found += 1 }
