@@ -409,7 +409,7 @@ priv fn trx_texts(mut b: Bench)
 }
 
 /// Envoie une transcription dont le moteur est retenu, raccroche, puis laisse la tâche finir.
-priv fn hang_up(mut b: Bench, move w: Wire)
+priv fn transcription_hang_up(mut b: Bench, move w: Wire)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     b.wait_seen("asr", 1)
     w.close()
@@ -426,7 +426,7 @@ priv fn trx_waiting(mut b: Bench)
         b.queue("asr", Answer.held(said("Fini.", []), "moteur"))
         let sound = tone("TRX-15/raccroche", 1510)
         match move b.send(transcribe(ANNA_KEY, [], sound.clone())) {
-            .Some(w) => hang_up(mut b, move w),
+            .Some(w) => transcription_hang_up(mut b, move w),
             .None => {},
         }
         // Le même envoi retrouve la tâche finie sans rappeler le moteur.
