@@ -241,11 +241,6 @@ pub fn WsWriter.text(w: WsWriter, fd: std.os.Fd, message: str) -> bool
     w.frame(fd, 1, std.bytes.of_str(message))
 }
 
-pub fn WsWriter.binary(w: WsWriter, fd: std.os.Fd, message: [u8]) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    w.frame(fd, 2, message)
-}
-
 /// Envoie la fermeture ; sans effet si elle est déjà partie.
 pub fn WsWriter.close(w: WsWriter, fd: std.os.Fd, code: u16, reason: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {

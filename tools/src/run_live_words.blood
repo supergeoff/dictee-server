@@ -196,7 +196,11 @@ fn RunStream.read(mut s: RunStream, wait_ns: u64) needs { std.sys.Clock, std.tas
 
 /// Envoie un morceau à l'instant `instant`, en lisant la sortie en attendant.
 fn RunStream.send_at(mut s: RunStream, instant: u64, chunk: [u8]) needs { std.sys.Clock, std.tasks.Tasks } fails { RunFail } {
-    while std.sys.Clock.now() < instant { s.read(instant - std.sys.Clock.now()) }
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= instant { break }
+        s.read(instant - now)
+    }
     let sent: u64 = 0
     while sent < chunk.len {
         match move try s.child.write_some(chunk[sent..chunk.len]) {

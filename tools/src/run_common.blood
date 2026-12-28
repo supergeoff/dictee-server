@@ -40,7 +40,7 @@ pub fn run_env_in(text: str, name: str) -> Option<str> {
 pub fn run_env_value(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { RunFail } {
     if std.sys.Env.var_non_empty(name) is .Some(value) { return value.clone() }
     if run_env_in(std.sys.Fs.read_text(".env") ?? "", name) is .Some(value) { return value.clone() }
-    fail RunFail { message: "$name absente de l'environnement et de .env (lancer `make integration`)" }
+    fail RunFail { message: "$name absente de l'environnement et de .env (lancer `blood run tools.main -- integration`)" }
 }
 
 /// La clé du `.env` ou de l'environnement ; l'outil s'arrête avec son nom quand elle manque.

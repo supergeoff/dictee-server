@@ -95,9 +95,9 @@ fn run_read_until(mut raw: RunRaw, marker: str, deadline: u64) -> bool needs { s
 }
 
 pub fn run_status_of(head: [u8]) -> Option<u64> {
-    let text = std.text.from_utf8_lossy(head[0..std.num.min(12, head.len)])
-    if !text.starts_with("HTTP/1.") || text.len() < 12 { return .None }
-    (try std.num.parse_u64(text[9..12])).ok()
+    if head.len < 12 || !std.bytes.starts_with(head, b"HTTP/1.") { return .None }
+    let digits = std.text.from_utf8_lossy(head[9..12])
+    (try std.num.parse_u64(digits)).ok()
 }
 
 /// Le statut reçu, ou `None` quand la réponse n'en a pas encore.

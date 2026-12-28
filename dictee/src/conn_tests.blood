@@ -72,3 +72,11 @@ test "la valeur d'un en-tête ne peut pas en commencer un autre" {
     assert one_line("a\r\nSet-Cookie: b\0") == "aSet-Cookie: b"
     assert quote_url("http://h/a\r\nX: é b?c=%0d") == "http://h/a%0D%0AX:%20%C3%A9%20b?c=%0d"
 }
+
+test "le statut d'une réponse se lit sur ses octets, même abîmés" {
+    assert status_of(std.bytes.of_str("HTTP/1.1 200 OK")) == .Some(200)
+    assert status_of(std.bytes.of_str("HTTP/1.1 503")) == .Some(503)
+    for head in ["HTTP/1.1 20é OK", "HTTP/1.1é200 OK", "HTTP/1.1 2", "HTTP/1.1  20 OK", "", "HTTP/2.0 200 OK"] {
+        assert status_of(std.bytes.of_str(head)) is .None
+    }
+}

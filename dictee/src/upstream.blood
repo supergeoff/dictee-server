@@ -186,6 +186,17 @@ fn pull(mut sock: http.Socket, mut rx: std.bytes.Bytes, idle_s: Option<f64>) -> 
     got ?? fail Unreachable { timed_out: std.sys.Clock.now() >= deadline }
 }
 
+/// Le statut d'une tête de réponse, lu sur ses octets : un service défaillant peut y mettre n'importe quoi.
+fn status_of(head: [u8]) -> Option<u16> {
+    if head.len < 12 || !std.bytes.starts_with(head, b"HTTP/1.") || head[8] != ' ' { return .None }
+    let status: u16 = 0
+    for b in head[9..12] {
+        if b < '0' || b > '9' { return .None }
+        status = status * 10 + (b - '0').to_u16()
+    }
+    .Some(status)
+}
+
 fn read_answer(mut sock: http.Socket, call: Call) -> Answer
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Unreachable } {
     let rx = std.bytes.Bytes.new()
@@ -193,10 +204,9 @@ fn read_answer(mut sock: http.Socket, call: Call) -> Answer
     loop {
         let end = std.bytes.find(rx, 0, rx.len(), b"\r\n\r\n")
         if end < rx.len() {
+            answer.status = status_of(rx.view_range(0, end)) ?? fail Unreachable {}
             let text = std.text.from_utf8_lossy(rx.view_range(0, end))
             rx.consume(end + 4)
-            if text.len() < 12 || !text.starts_with("HTTP/1.") { fail Unreachable {} }
-            answer.status = std.num.parse_u16(text[9..12]) ?? 0
             answer.headers = header_lines(text)
             if answer.status >= 200 { break }
         } else if rx.len() > 65536 || pull(mut sock, mut rx, call.idle_s)? == 0 {

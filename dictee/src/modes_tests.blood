@@ -19,7 +19,7 @@ test "le modèle et le format choisissent le traitement" {
     assert mode_of("dictee-diarize", "vtt") == "diarize" && mode_of("gpt-4o-transcribe-diarize", "json") == "diarize"
     assert mode_of("whisper-1", "json") == "raw" && mode_of("gpt-4o-transcribe", "text") == "raw"
     assert mode_of("whisper-1", "diarized_json") == "diarize" && mode_of("dictee-clean", "diarized_json") == "diarize"
-    for format in RESPONSE_FORMATS { assert mode_of("dictee", format) != "refused" }
+    for format in ["json", "text", "srt", "vtt", "verbose_json", "diarized_json"] { assert mode_of("dictee", format) != "refused" }
 }
 
 test "un format inconnu ou d'une autre casse est refusé" {

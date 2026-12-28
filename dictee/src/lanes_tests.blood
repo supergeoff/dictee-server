@@ -1,0 +1,14 @@
+/// Les tests du partage des fils.
+namespace dictee
+
+test "une part épuisée n'entame pas les autres" {
+    provide { std.tasks.PoolTasks } {
+        let lanes = Lanes.new()
+        while lanes.live.take(LIVE_THREADS) {}
+        assert lanes.sessions.take(LIVE_SESSION_THREADS)
+        assert lanes.streams.take(SPEECH_THREADS)
+        lanes.live.give(LIVE_THREADS)
+        assert lanes.live.take(LIVE_THREADS) && !lanes.live.take(LIVE_THREADS)
+        lanes.close()
+    }
+}

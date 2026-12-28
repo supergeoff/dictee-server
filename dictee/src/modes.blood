@@ -3,7 +3,6 @@ namespace dictee
 
 /// Les modèles que l'API publie : texte brut, texte reformulé, personnes marquées.
 pub const MODELS: [str; 3] = ["dictee", "dictee-clean", "dictee-diarize"]
-pub const RESPONSE_FORMATS: [str; 6] = ["json", "text", "srt", "vtt", "verbose_json", "diarized_json"]
 
 /// Erreur 400 d'un format de réponse inconnu, partagée par `resolve_mode` et le rendu.
 pub fn unsupported_format(response_format: str) -> ApiError {

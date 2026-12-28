@@ -193,7 +193,7 @@ priv fn relay(
                     warning("live transcription read stopped error=ValueError")
                     return .Some(.Unavailable)
                 }
-                if n == 0 { return .Some(.Unavailable) }
+                if n == 0 { return broken() }
                 moved = true
             },
             .Err(e) => {
@@ -211,7 +211,7 @@ priv fn relay(
                     pending.consume(n)
                     moved = moved || n > 0
                 },
-                .Err(e) => { if !(e.kind is .WouldBlock) { return .Some(.Unavailable) } },
+                .Err(e) => { if !(e.kind is .WouldBlock) { return broken() } },
             }
         }
 
@@ -219,10 +219,10 @@ priv fn relay(
         if resampled.is_empty() {
             match move try ffmpeg.read_stdout_within(mut resampled, 0) {
                 .Ok(n) => {
-                    if n == 0 { return .Some(.Unavailable) }
+                    if n == 0 { return broken() }
                     moved = true
                 },
-                .Err(e) => { if !(e.kind is .TimedOut) { return .Some(.Unavailable) } },
+                .Err(e) => { if !(e.kind is .TimedOut) { return broken() } },
             }
         }
         if deaf { resampled.clear() }
@@ -239,6 +239,11 @@ priv fn relay(
         busy = moved
         if moved { moved_at = std.sys.Clock.now() }
     }
+}
+
+/// L'échec d'un tube, sauf si la tâche est annulée : l'annulation interrompt les tubes sans que le moteur soit en faute.
+priv fn broken() -> Option<EngineError> {
+    if std.tasks.scope_cancelled() { .None } else { .Some(.Unavailable) }
 }
 
 /// Envoie les événements dans l'ordre. Rend faux quand personne ne les lit plus.

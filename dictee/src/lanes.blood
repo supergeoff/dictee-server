@@ -1,11 +1,11 @@
 /// Le partage des fils d'exécution. Blood les plafonne à environ 250 pour tout le programme, et une tâche qui n'en trouve
-/// pas attend sans prévenir. Chaque usage a donc sa part, et ce qui demande plusieurs fils à la fois les prend ici.
+/// pas attend sans prévenir. Chaque usage a donc sa part : aucun ne peut prendre celle d'un autre.
 namespace dictee
 
 /// Les parts, en 254èmes du plafond : les requêtes servies en même temps, puis les tâches courtes, qui prennent chacune
-/// jusqu'à trois fils. Le programme lui-même en garde 12, et le reste va aux usages lourds.
-const REQUEST_SHARE: u64 = 112
-const SHORT_TASK_SHARE: u64 = 24
+/// jusqu'à trois fils. Le programme lui-même en garde 12.
+const REQUEST_SHARE: u64 = 84
+const SHORT_TASK_SHARE: u64 = 20
 const THREADS_PER_TASK: u64 = 3
 const OWN_THREADS: u64 = 12
 const WHOLE: u64 = 254
@@ -32,40 +32,66 @@ fn share(part: u64) -> u64 needs { std.tasks.Tasks } {
     std.num.min(std.tasks.Tasks.carrier_limit(), WHOLE) * part / WHOLE
 }
 
-/// Les fils libres pour les usages lourds.
-pub struct Lanes {
+/// Une part de fils.
+pub struct Lane {
     free: std.sync.Mutex<u64>
+}
+
+/// Les parts des usages qui demandent plusieurs fils à la fois.
+pub struct Lanes {
+    /// Les connexions de dictée en direct, même muettes.
+    pub live: Lane
+    /// Leurs sessions du moteur : une connexion muette n'en prend pas.
+    pub sessions: Lane
+    /// Les synthèses et les transcriptions rendues au fil de l'eau.
+    pub streams: Lane
 }
 
 pub fn Lanes.new() -> Lanes needs { std.tasks.Tasks } {
     let limit = std.tasks.Tasks.carrier_limit()
     let kept = request_workers() + short_task_workers() * THREADS_PER_TASK + OWN_THREADS
     let left = if limit > kept { limit - kept } else { 0 }
-    Lanes { free: std.sync.Mutex.new(std.num.max(left, LIVE_THREADS + LIVE_SESSION_THREADS)) }
+    Lanes {
+        live: Lane { free: std.sync.Mutex.new(std.num.max(left * 2 / 5, LIVE_THREADS)) },
+        sessions: Lane { free: std.sync.Mutex.new(std.num.max(left / 5, LIVE_SESSION_THREADS)) },
+        streams: Lane { free: std.sync.Mutex.new(std.num.max(left * 2 / 5, SPEECH_THREADS)) },
+    }
 }
 
 pub fn Lanes.close(move lanes: Lanes) {
-    let Lanes { free } = move lanes
+    let Lanes { live, sessions, streams } = move lanes
+    live.close()
+    sessions.close()
+    streams.close()
+}
+
+fn Lane.close(move lane: Lane) {
+    let Lane { free } = move lane
     let _ = std.sync.Mutex.into_inner(move free)
 }
 
 /// Prend `count` fils s'ils sont libres ; ils se rendent par `give`.
-pub fn Lanes.take(lanes: Lanes, count: u64) -> bool {
-    lanes.free.with { mut free =>
+pub fn Lane.take(lane: Lane, count: u64) -> bool {
+    lane.free.with { mut free =>
         if free < count { return false }
         free -= count
         true
     }
 }
 
-pub fn Lanes.give(lanes: Lanes, count: u64) {
-    lanes.free.with { mut free => free += count }
+pub fn Lane.give(lane: Lane, count: u64) {
+    lane.free.with { mut free => free += count }
 }
 
-/// Prend `count` fils, en attendant qu'ils se libèrent. Rend faux si l'appelant est annulé avant.
-pub fn Lanes.wait(lanes: Lanes, count: u64) -> bool needs { std.tasks.Tasks } {
-    while !lanes.take(count) {
-        if (try std.tasks.sleep(std.time.millis(20))).is_err() { return false }
+/// Prend `count` fils, en attendant qu'ils se libèrent. Rend faux si le client `fd` part avant, ou si l'appelant est
+/// annulé.
+pub fn Lane.wait(lane: Lane, count: u64, fd: std.os.Fd) -> bool
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll } {
+    if lane.take(count) { return true }
+    let .Ok(poll) = move try watch(fd) else { return false }
+    defer unwatch(mut poll)
+    while !lane.take(count) {
+        if has_left(mut poll) || (try std.tasks.sleep(std.time.millis(20))).is_err() { return false }
     }
     true
 }

@@ -271,8 +271,8 @@ fn answer_speech(mut c: Conn, r: Request, app: App, mut trace: SpeechTrace) -> S
     }
     let profile = effective_profile(stored, app.settings.default_voice)
 
-    if !app.lanes.wait(SPEECH_THREADS) { fail Gone {} }
-    defer app.lanes.give(SPEECH_THREADS)
+    if !app.lanes.streams.wait(SPEECH_THREADS, c.fd) { fail Gone {} }
+    defer app.lanes.streams.give(SPEECH_THREADS)
     // La première phrase précède le statut : une panne du moteur est alors une réponse d'erreur ordinaire.
     let fd = c.fd.borrow()
     let called = std.sys.Clock.now()

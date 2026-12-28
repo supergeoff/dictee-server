@@ -64,6 +64,17 @@ pub fn write_fd(fd: std.os.Fd, mut poll: std.sys.Poller, bytes: std.bytes.Bytes,
     }
 }
 
+/// Écrit ce que l'autre côté accepte tout de suite et le retire de `tx`. Rend faux s'il a raccroché.
+pub fn write_some(fd: std.os.Fd, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    while !tx.is_empty() {
+        match try std.sys.Net.send_from(fd, tx, 0) {
+            .Ok(sent) => tx.consume(sent),
+            .Err(e) => return e.kind is .WouldBlock,
+        }
+    }
+    true
+}
+
 /// Dit si l'autre côté a raccroché, sans attendre et sans rien lire.
 pub fn has_left(mut poll: std.sys.Poller) -> bool needs { std.sys.Poll } {
     let events: Vec<std.sys.PollEvent> = []

@@ -134,12 +134,6 @@ pub fn realtime(mut c: Conn, r: Request, app: App, limits: LiveLimits) needs { L
             return
         },
     }
-    if !app.lanes.take(LIVE_THREADS) {
-        live_line("-", 0.0, 0, "overloaded")
-        c.send(engine_failure(.Overloaded).reply())?
-        return
-    }
-    defer app.lanes.give(LIVE_THREADS)
     if !c.accept_ws(r, "") { return }
     let link = LiveLink { writer: WsWriter.new(), commands: std.sync.Channel.unbounded<LiveCommand>() }
     let state = LiveState {
@@ -162,13 +156,18 @@ pub fn realtime(mut c: Conn, r: Request, app: App, limits: LiveLimits) needs { L
             .None => .None,
         },
     }
+    if refused is .None && !app.lanes.live.take(LIVE_THREADS) { refused = .Some(engine_broke(.Overloaded)) }
     match move refused {
         .Some(end) => {
             finish_live(c.fd, link, mut state, end)
             live_line(user, state.audio_s, state.turns, end.status)
-            await_close(c.fd, c.rx, link.writer)
+            // La salle d'attente laisse au client le temps de répondre à la fermeture.
+            c.farewell = true
         },
-        .None => converse_live(c.fd, c.rx, link, mut state, app, limits, user),
+        .None => {
+            converse_live(c.fd, c.rx, link, mut state, app, limits, user)
+            app.lanes.live.give(LIVE_THREADS)
+        },
     }
     let LiveLink { writer, commands } = move link
     writer.release()
@@ -244,22 +243,6 @@ fn finish_live(fd: std.os.Fd, link: LiveLink, mut state: LiveState, end: LiveEnd
     if end.close_code is .Some(code) { link.writer.close(fd, code, "") }
 }
 
-/// Attend la fermeture du client, `CLOSE_WAIT_NS` au plus.
-fn await_close(fd: std.os.Fd, rx: std.bytes.Bytes, writer: WsWriter)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let .Ok(opened) = move try WsReader.open(fd, rx) else { return }
-    let reader = move opened
-    defer reader.close()
-    let until = std.sys.Clock.now() + CLOSE_WAIT_NS
-    loop {
-        match reader.next(fd, writer, until) {
-            .Some(.Closed(_)) => return,
-            .Some(_) => {},
-            .None => return,
-        }
-    }
-}
-
 /// Mène la connexion acceptée jusqu'à sa fin. La ligne du journal s'écrit une fois les sessions du moteur fermées.
 fn converse_live(
     fd: std.os.Fd,
@@ -276,7 +259,7 @@ fn converse_live(
         let status = ""
         let closed_by_client = false
         scope {
-            let engine = fork { run_sessions(link.commands, events, app.lanes) }
+            let engine = fork { run_sessions(link.commands, events, app.lanes.sessions) }
             let (end, gone) = drive(fd, link, mut state, events, app, limits)
             closed_by_client = gone
             finish_live(fd, link, mut state, end)
@@ -332,13 +315,13 @@ fn read_client(
 
 /// Mène les sessions du moteur, une après l'autre, et confie leurs réponses à la route. Une session qui n'accepte qu'un
 /// commit se ferme après son `Committed`.
-fn run_sessions(commands: std.sync.Channel<LiveCommand>, events: std.sync.Channel<LiveEvent>, lanes: Lanes)
+fn run_sessions(commands: std.sync.Channel<LiveCommand>, events: std.sync.Channel<LiveEvent>, lane: Lane)
     needs { LiveTranscriber, std.tasks.Tasks } {
     let many = LiveTranscriber.many_commits()
     loop {
         let .Ok(command) = move try commands.recv() else { return }
         let .Open(options) = move command else { continue }
-        if !lanes.take(LIVE_SESSION_THREADS) {
+        if !lane.take(LIVE_SESSION_THREADS) {
             let _ = events.send(.Engine(.Failed(.Overloaded)))
             continue
         }
@@ -355,7 +338,7 @@ fn run_sessions(commands: std.sync.Channel<LiveCommand>, events: std.sync.Channe
             std.tasks.Task.cancel(move pumping)
             std.tasks.Task.cancel(move session)
         }
-        lanes.give(LIVE_SESSION_THREADS)
+        lane.give(LIVE_SESSION_THREADS)
         std.sync.Channel.close_drain(move input) { move _ => {} }
         std.sync.Channel.close_drain(move output) { move _ => {} }
     }

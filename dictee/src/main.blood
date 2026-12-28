@@ -128,21 +128,23 @@ fn serve(app: App) -> u8 needs { World, std.sys.Signals } {
     code
 }
 
-/// Sert une connexion après l'autre. Une connexion qui n'a pas fini d'envoyer sa prochaine requête retourne attendre.
+/// Sert une connexion après l'autre. Une connexion qui attend son client retourne dans la salle d'attente.
 fn work(
     ready: std.sync.Channel<Guest>, back: std.sync.Channel<Guest>, app: App, busy: std.sync.Atomic<u64>,
 ) needs { World } {
     loop {
         match move try ready.recv() {
             .Ok(guest) => {
-                let Guest { raw, rx } = move guest
+                let Guest { raw, rx, .. } = move guest
                 match move Conn.open(std.os.from_raw(raw), move rx) {
                     .Some(c) => {
                         converse(mut c, app, busy)
-                        if c.waiting && !app.stopping.load(.Acquire) {
-                            let _ = back.send(c.release())
-                        } else {
-                            c.close()
+                        if move c.release() is .Some(rest) {
+                            match move back.send(move rest) {
+                                .Ok(_) => {},
+                                .Err(.Closed { item }) => item.dismiss(),
+                                .Err(.Full { item }) => item.dismiss(),
+                            }
                         }
                     },
                     .None => {},
@@ -160,7 +162,9 @@ fn converse(mut c: Conn, app: App, busy: std.sync.Atomic<u64>) needs { World } {
         let _ = busy.fetch_add(1, .AcqRel)
         if app.stopping.load(.Acquire) { c.closing = true }
         let sent = (try answer(mut c, request, app)).is_ok()
+        // À l'arrêt, la salle d'attente ne finit plus les réponses.
+        if app.stopping.load(.Acquire) { c.flush() }
         let _ = busy.fetch_sub(1, .AcqRel)
-        if !sent || c.closing || app.stopping.load(.Acquire) { return }
+        if !sent || c.closing || !c.sent_all() || app.stopping.load(.Acquire) { return }
     }
 }

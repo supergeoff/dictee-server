@@ -437,6 +437,8 @@ test "un moteur qui s'arrête rend la session indisponible et rend sa place" {
             let (command, model, vad, max, threads, extra, ffmpeg) = fake_engine(root, 1)
             provide { CrispasrStream(command, model, vad, max, threads, extra, ffmpeg) } {
                 for _ in 0..2 {
+                    // Le faux moteur attend le numéro du ffmpeg de ce tour, et non celui du précédent.
+                    let _ = try std.sys.Fs.remove("$root/ffmpeg.pid")
                     assert dictate([speech(10), .Commit], 1) == ["opened", "failed:EngineUnavailable", "closed"]
                 }
             }

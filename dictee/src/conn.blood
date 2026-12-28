@@ -4,7 +4,7 @@ namespace dictee
 /// La plus longue tête de requête lue et son nombre d'en-têtes.
 pub const HEAD_LIMITS: http.ConnLimits = http.ConnLimits { max_head: 65_536, max_headers: 1000 }
 /// Un client qui envoie encore après une réponse définitive a ce temps pour finir et la lire.
-const DRAIN_NS: u64 = 10_000_000_000
+pub const DRAIN_NS: u64 = 10_000_000_000
 /// Un travailleur attend ce temps la requête suivante, avant de rendre la connexion à la salle d'attente.
 const LINGER_NS: u64 = 50_000_000
 /// Un client a ce temps pour lire une réponse entière.
@@ -32,6 +32,23 @@ pub linear struct Conn {
     pub closing: bool
     /// Vrai si le client n'a pas encore envoyé toute la tête de sa prochaine requête.
     pub waiting: bool
+    /// La fin d'une réponse que le client n'a pas encore lue.
+    tx: std.bytes.Bytes
+    /// Vrai si la fermeture d'une WebSocket est partie et que celle du client manque.
+    pub farewell: bool
+}
+
+/// Ce qui attend une connexion une fois sa réponse écrite.
+@derive(Copy)
+pub enum After {
+    /// Une autre requête.
+    Next,
+    /// La fermeture, dès que le client a fini d'envoyer le corps que la route n'a pas lu : une fermeture immédiate lui
+    /// ferait perdre la réponse.
+    Drain,
+    /// La fermeture, dès que le client a répondu à celle de la WebSocket.
+    Goodbye,
+    Close,
 }
 
 /// Ouvre la connexion `fd`, dont `rx` porte ce qui est déjà lu.
@@ -48,6 +65,8 @@ pub fn Conn.open(move fd: std.os.Fd, move rx: std.bytes.Bytes) -> Option<Conn> n
             silent: false,
             closing: false,
             waiting: false,
+            tx: std.bytes.Bytes.new(),
+            farewell: false,
         }),
         .Err(_) => {
             std.sys.Net.close_quiet(move fd)
@@ -56,27 +75,48 @@ pub fn Conn.open(move fd: std.os.Fd, move rx: std.bytes.Bytes) -> Option<Conn> n
     }
 }
 
-/// Ferme la connexion. Quand le client envoie encore un corps que la route n'a pas lu, la suite est lue et jetée : une
-/// fermeture immédiate lui ferait perdre la réponse.
-pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if c.answered && (c.left > 0 || c.chunks is .Some(_)) {
-        let _ = try std.sys.Net.shutdown_write(c.fd)
-        let deadline = std.sys.Clock.now() + DRAIN_NS
-        loop {
-            c.rx.clear()
-            if (c.fill(deadline) ?? 0) == 0 { break }
-        }
+/// Ce qui attend la connexion après sa réponse.
+fn Conn.after(c: Conn) -> After {
+    if c.farewell {
+        .Goodbye
+    } else if c.waiting || !c.closing && !c.tx.is_empty() {
+        .Next
+    } else if c.answered && (c.left > 0 || c.chunks is .Some(_)) {
+        .Drain
+    } else {
+        .Close
     }
+}
+
+/// Vrai si le client a pris toute la réponse.
+pub fn Conn.sent_all(c: Conn) -> bool {
+    c.tx.is_empty()
+}
+
+/// Attend que le client prenne le reste de la réponse.
+pub fn Conn.flush(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try write_fd(c.fd, mut c.poll, c.tx, std.sys.Clock.now() + IO_NS)
+    c.tx.clear()
+}
+
+/// Ferme la connexion sans attendre le client.
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
     let Conn { fd, poll, .. } = move c
     unwatch(mut poll)
     std.sys.Net.close_quiet(move fd)
 }
 
-/// Rend la connexion sans la fermer, avec ce qu'elle a déjà envoyé.
-pub fn Conn.release(move c: Conn) -> Guest needs { std.sys.Poll } {
-    let Conn { fd, poll, rx, .. } = move c
+/// Rend la connexion sans la fermer, avec ce qu'elle a déjà envoyé et ce qu'elle attend, ou la ferme si elle n'attend
+/// plus rien.
+pub fn Conn.release(move c: Conn) -> Option<Guest> needs { std.sys.Net, std.sys.Poll } {
+    let after = c.after()
+    if after is .Close && c.tx.is_empty() {
+        c.close()
+        return .None
+    }
+    let Conn { fd, poll, rx, tx, .. } = move c
     unwatch(mut poll)
-    Guest { raw: std.os.into_raw(move fd), rx: move rx }
+    .Some(Guest { raw: std.os.into_raw(move fd), rx: move rx, tx: move tx, after })
 }
 
 fn span_text(rx: std.bytes.Bytes, s: std.bytes.Span) -> str {
@@ -242,13 +282,18 @@ fn Conn.head(mut c: Conn, status: u16, headers: Vec<(str, str)>) -> std.bytes.By
     tx
 }
 
-/// Écrit une réponse entière. Une réponse à HEAD garde sa taille annoncée et perd son corps.
+/// Écrit une réponse entière. Une réponse à HEAD garde sa taille annoncée et perd son corps. Ce que le client ne lit pas
+/// tout de suite reste dans la connexion : la salle d'attente le lui écrira sans retenir de travailleur.
 pub fn Conn.send(mut c: Conn, r: Reply) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
     let tx = c.head(r.status, r.headers)
     if r.status != 204 && r.status != 304 { tx.push_str("content-length: ${r.body.len()}\r\n") }
     tx.push_str("\r\n")
     if !c.silent { tx.push_bytes(r.body) }
-    write_fd(c.fd, mut c.poll, tx, std.sys.Clock.now() + IO_NS)?
+    c.tx = move tx
+    if !write_some(c.fd, mut c.tx) {
+        c.tx.clear()
+        fail Gone {}
+    }
 }
 
 /// Commence une réponse au fil de l'eau, dont la taille n'est pas connue.

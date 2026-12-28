@@ -12,6 +12,8 @@ namespace dictee
 
 /// La durée la plus longue d'un envoi, tous modes confondus, en secondes.
 const MAX_AUDIO_SECONDS: f64 = 7200.0
+/// Un `MAX_UPLOAD_MB` plus grand vaut celui-ci : sa taille en octets doit tenir dans un entier.
+const MAX_UPLOAD_LIMIT_MB: i64 = 1_000_000_000
 
 /// La ligne de journal d'une requête ; un champ resté inconnu s'écrit `-`.
 struct Trace {
@@ -190,7 +192,7 @@ fn handle_upload(mut c: Conn, r: Request, app: App, mut trace: Trace) -> Option<
     defer remove_folder(scratch)
     let source = std.path.join(scratch, "upload")
 
-    let form = Upload.begin(r, std.num.max(app.settings.max_upload_mb, 0).to_u64())?
+    let form = Upload.begin(r, std.num.clamp(app.settings.max_upload_mb, 0, MAX_UPLOAD_LIMIT_MB).to_u64())?
     // Une langue, un format ou des drapeaux refusés le sont dès le début du fichier, avant d'en lire un octet.
     if form.read_fields(mut c)? {
         let _ = parse_params(form, mut trace)?
@@ -402,8 +404,8 @@ fn stream_transcription(
         instructions: profile.instructions.clone(),
         ticket,
     }
-    if !app.lanes.wait(STREAM_THREADS) { fail Gone {} }
-    defer app.lanes.give(STREAM_THREADS)
+    if !app.lanes.streams.wait(STREAM_THREADS, c.fd) { fail Gone {} }
+    defer app.lanes.streams.give(STREAM_THREADS)
     let items = std.sync.Channel.unbounded<StreamItem>()
     let answered: Result<Option<Reply>, Gone> = scope {
         let running = fork { recognize(app, job, items) }

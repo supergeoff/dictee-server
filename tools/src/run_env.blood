@@ -107,7 +107,7 @@ fn run_write_env(text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 /// la donne. Un `.env` déjà présent est gardé.
 pub fn run_integration() -> u8 needs { RunWorld } {
     if std.sys.Env.var_non_empty("CRISPASR_VERSION") is .None {
-        run_eprint("CRISPASR_VERSION est requise : la valeur de CRISPASR_VERSION dans les args du compose dictee de la plateforme (CRISPASR_VERSION=<version> make integration)")
+        run_eprint("CRISPASR_VERSION est requise : la valeur de CRISPASR_VERSION dans les args du compose dictee de la plateforme (CRISPASR_VERSION=<version> blood run tools.main -- integration)")
         return 1
     }
     // Un `.env` présent n'est pas lu ici, et n'est donc jamais écrasé, quel que soit son contenu.
