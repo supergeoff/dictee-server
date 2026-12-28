@@ -1,0 +1,718 @@
+namespace dictee
+
+/// Ce que les tests observent et règlent du faux moteur.
+shareable service RnControl {
+    /// Les réponses des appels suivants.
+    fn says(answers: Vec<str>);
+    /// Tant qu'il est vrai, aucun appel ne répond.
+    fn hold(on: bool);
+    /// La durée de chaque appel, avant sa réponse.
+    fn delay(ms: u64);
+    /// Les réponses suivantes de `ready` ; la dernière se répète.
+    fn ready_answers(answers: Vec<bool>);
+    /// Le nombre d'appels de transcription reçus.
+    fn calls() -> u64;
+}
+
+struct RnScript {
+    /// Le texte de chaque appel, ou son échec : `!unavailable`, `!overloaded` ou `!failed`. Le dernier se répète.
+    answers: Vec<str>
+    ready: Vec<bool>
+    ready_calls: u64 = 0
+    calls: u64 = 0
+    delay_ms: u64 = 0
+    held: bool = false
+}
+
+fn rn_answer(script: std.sync.Mutex<RnScript>) -> Final needs { std.tasks.Tasks } fails { EngineError } {
+    let (answer, delay) = script.with { mut s =>
+        let at = std.num.min(s.calls, s.answers.len() - 1)
+        s.calls += 1
+        (s.answers[at].clone(), s.delay_ms)
+    }
+    if delay > 0 && (try std.tasks.sleep(std.time.millis(delay.to_i64()))).is_err() { fail EngineError.Unavailable }
+    while (script.with { mut s => s.held }) {
+        if (try std.tasks.sleep(std.time.millis(5))).is_err() { fail EngineError.Unavailable }
+    }
+    if answer == "!unavailable" { fail EngineError.Unavailable }
+    if answer == "!overloaded" { fail EngineError.Overloaded }
+    if answer == "!failed" { fail EngineError.Failed }
+    let words: Vec<Word> = [Word { text: answer.clone(), start: 0.5, end: 1.0, speaker: .Some("0") }]
+    Final { text: " $answer ", words }
+}
+
+fn rn_free(move script: std.sync.Mutex<RnScript>) {
+    let _ = std.sync.Mutex.into_inner(move script)
+}
+
+/// Un faux moteur de fichiers qui répond selon son script.
+layer RnFake: FileTranscriber, RnControl needs { std.tasks.Tasks } {
+    let script: std.sync.Mutex<RnScript> = std.sync.Mutex.new(RnScript { answers: ["a"], ready: [true] })
+    defer rn_free(move script)
+
+    fn marks_speakers() -> bool { true }
+
+    fn stream_chunk_s() -> f64 { 15.0 }
+
+    fn transcribe_chunk(wav: [u8], language: str) -> Final fails { EngineError } {
+        rn_answer(script)?
+    }
+
+    fn transcribe_speakers(path: str, language: str) -> Final fails { EngineError } {
+        rn_answer(script)?
+    }
+
+    fn speakers_progress(elapsed: f64, duration: f64) -> f64 {
+        (elapsed * 100.0).min(duration * 0.95)
+    }
+
+    fn ready() -> bool {
+        script.with { mut s =>
+            let at = std.num.min(s.ready_calls, s.ready.len() - 1)
+            s.ready_calls += 1
+            s.ready[at]
+        }
+    }
+
+    fn says(answers: Vec<str>) {
+        script.with { mut s => s.answers = answers.clone() }
+    }
+
+    fn hold(on: bool) {
+        script.with { mut s => s.held = on }
+    }
+
+    fn delay(ms: u64) {
+        script.with { mut s => s.delay_ms = ms }
+    }
+
+    fn ready_answers(answers: Vec<bool>) {
+        script.with { mut s =>
+            s.ready = answers.clone()
+            s.ready_calls = 0
+        }
+    }
+
+    fn calls() -> u64 {
+        script.with { mut s => s.calls }
+    }
+}
+
+bundle RnHost = {
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Dns.Live, http.DnsLookup,
+    std.tasks.PoolTasks,
+}
+
+/// Des réglages dont les audios de plus de 10 s sont longs, et des délais courts.
+fn rn_settings(folder: str) -> Settings fails { BadSettings } {
+    let env = Map.new<str, str>()
+    for name in [
+        "LITELLM_API_KEY", "OPENWEBUI_SERVICE_KEY", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "PUBLIC_URL",
+        "SESSION_SECRET", "CRISPASR_API_KEY",
+    ] { env.insert(name.clone(), "x") }
+    env.insert("LITELLM_URL", "http://127.0.0.1:1")
+    env.insert("LONG_AUDIO_SECONDS", "10")
+    env.insert("DB_PATH", std.path.join(folder, "d.db"))
+    read_settings(env)?
+}
+
+fn rn_tuning() -> Tuning {
+    Tuning {
+        retry_delays_ms: [5, 10, 15], ready_poll_ms: 5, ready_wait_ms: 100, progress_every_ms: 30,
+        cleanup_every_ms: 30, short_workers: 4,
+    }
+}
+
+/// Une tâche en file de `seconds` secondes, avec son audio silencieux et ses coupes à 30 s.
+fn rn_task(r: Runner, id: str, seconds: f64, mode: Mode = .Raw, created: i64 = 100) -> Task
+    needs { Tasks, std.sys.Fs } fails { StoreError } {
+    let folder = task_dir(r.settings, id)
+    let _ = try std.sys.Fs.make_dir_all(folder)
+    let size = (seconds * 32000.0).to_u64()
+    let wav = wav_header(size)
+    for _ in 0..size { wav.push(0u8) }
+    let _ = try std.sys.Fs.write(task_audio(r.settings, id), wav)
+    let task = Tasks.create(NewTask {
+        id: id.clone(), owner: .Some(1), model: "dictee",
+        params: TaskParams { language: "fr", mode, glossary: [], instructions: .None },
+        response_format: "json", granularities: [], upload_sha256: "ab", duration: seconds,
+    }, created)?
+    if seconds > 40.0 { Tasks.set_cuts(id, [30.0])? }
+    let found = Tasks.find(task.id)?
+    found.unwrap_or(move task)
+}
+
+fn rn_status(id: str) -> str needs { Tasks } fails { StoreError } {
+    let found = Tasks.find(id)?
+    match found {
+        .Some(t) => "${t.status.name()}:${t.error_code ?? "-"}",
+        .None => "?",
+    }
+}
+
+fn rn_audio_left(r: Runner, id: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(task_dir(r.settings, id)) ?? false
+}
+
+/// Attend, cinq secondes au plus, que le moteur ait reçu `count` appels.
+fn rn_until_calls(count: u64) needs { RnControl, std.tasks.Tasks } {
+    for _ in 0..1000 {
+        if RnControl.calls() >= count { return }
+        let _ = try std.tasks.sleep(std.time.millis(5))
+    }
+    assert RnControl.calls() >= count
+}
+
+fn rn_waited(r: Runner, id: str) -> str needs { Tasks, std.tasks.Tasks } {
+    let found: Option<Option<Task>> = try r.wait(id)
+    match found {
+        .Some(.Some(t)) => "${t.status.name()}:${t.error_code ?? "-"}",
+        _ => "?",
+    }
+}
+
+/// La fin d'une tâche, cinq secondes au plus : son statut et son code.
+fn rn_end(r: Runner, id: str) -> str needs { Tasks, std.tasks.Tasks } {
+    race {
+        rn_waited(r, id),
+        {
+            let _ = try std.tasks.sleep(std.time.millis(5000))
+            "timeout"
+        },
+    }
+}
+
+/// Les réglages d'un dossier neuf, avec sa base préparée.
+fn rn_prepare(folder: str, max_queued: i64 = 3) -> Settings needs { std.sys.Fs } fails { BadSettings, StoreError } {
+    let settings = rn_settings(folder)?
+    settings.max_queued_long = max_queued
+    prepare_store(settings.db_path)?
+    settings
+}
+
+/// Laisse au lanceur le temps de faire, ou de ne pas faire, ce que le test regarde ensuite.
+fn rn_pause(ms: i64) needs { std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.millis(ms))
+}
+
+test "EXE-07 : la file accepte une longue en cours et les suivantes en attente" {
+    provide { std.sys.SystemEnv } {
+        let .Ok(settings) = try rn_settings("/nowhere") else {
+            assert false
+            return
+        }
+        let r = Runner.new(settings)
+        let tickets: Vec<u64> = []
+        for _ in 0..4 {
+            let .Some(t) = r.reserve() else {
+            assert false
+            return
+        }
+            tickets.push(t)
+        }
+        assert r.reserve() is .None
+        r.release(tickets[0])
+        r.release(tickets[0])
+        assert r.reserve() is .Some(_) && r.reserve() is .None
+        assert !r.is_long(10.0) && r.is_long(10.1)
+        assert long_audio_busy().status == 429 && long_audio_busy().code == .Some("long_audio_busy")
+        r.close()
+    }
+}
+
+test "EXE-07 : les longues passent une à une dans l'ordre, les courtes à côté" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-runner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            RnControl.says(["a"])
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    RnControl.hold(true)
+                    let first = rn_task(r, "l1", 20.0)?
+                    r.submit(first, .None)
+                    r.submit(rn_task(r, "l2", 20.0)?, r.reserve())
+                    rn_until_calls(1)
+                    r.submit(rn_task(r, "s1", 3.0)?, r.reserve())
+                    // Soumise deux fois, une tâche ne part qu'une.
+                    r.submit(first, .None)
+                    rn_until_calls(2)
+                    assert rn_status("l1")? == "in_progress:-" && rn_status("s1")? == "in_progress:-"
+                    assert rn_status("l2")? == "queued:-"
+                    RnControl.hold(false)
+                    assert rn_end(r, "l2") == "completed:-" && rn_end(r, "l1") == "completed:-"
+                    assert rn_end(r, "s1") == "completed:-" && RnControl.calls() == 3
+                    assert !rn_audio_left(r, "l1") && !rn_audio_left(r, "l2")
+                    // Les places sont toutes rendues.
+                    for _ in 0..4 { assert r.reserve() is .Some(_) }
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "EXE-07 : un flux prend son tour derrière la tâche longue et avant les suivantes" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-runner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            RnControl.says(["a"])
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    RnControl.hold(true)
+                    r.submit(rn_task(r, "l1", 20.0)?, .None)
+                    rn_until_calls(1)
+                    let .Some(stream) = r.reserve() else {
+                    assert false
+                    return
+                }
+                    let second = rn_task(r, "l2", 20.0)?
+                    scope {
+                        let turn = fork { r.wait_turn(stream) }
+                        rn_pause(60)
+                        r.submit(second, .None)
+                        RnControl.hold(false)
+                        assert std.tasks.Task.join_ok(move turn)
+                    }
+                    rn_pause(100)
+                    assert rn_status("l1")? == "completed:-" && rn_status("l2")? == "queued:-" && RnControl.calls() == 1
+                    r.release(stream)
+                    assert rn_end(r, "l2") == "completed:-"
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "EXE-08 et TSK-08 : annuler en file, puis pendant le moteur" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-runner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path(), 1)?
+        provide { Store.File(settings.db_path), RnFake } {
+            RnControl.says(["a"])
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    RnControl.hold(true)
+                    r.submit(rn_task(r, "l1", 20.0)?, .None)
+                    r.submit(rn_task(r, "l2", 20.0)?, .None)
+                    rn_until_calls(1)
+                    assert r.reserve() is .None
+                    // En file : la place se libère et la tâche ne part jamais.
+                    let gone = r.cancel("l2")?
+                    assert gone is .Some(_) && rn_status("l2")? == "cancelled:-" && !rn_audio_left(r, "l2")
+                    assert r.reserve() is .Some(_)
+                    r.submit(rn_task(r, "l3", 20.0)?, .None)
+                    // Pendant le moteur : la suivante part aussitôt.
+                    let _ = r.cancel("l1")?
+                    assert rn_status("l1")? == "cancelled:-" && !rn_audio_left(r, "l1")
+                    rn_until_calls(2)
+                    assert rn_status("l3")? == "in_progress:-"
+                    RnControl.hold(false)
+                    assert rn_end(r, "l3") == "completed:-"
+                    let again = r.cancel("l1")?
+                    assert again is .Some(_) && rn_status("l1")? == "cancelled:-"
+                    let unknown = r.cancel("nope")?
+                    assert unknown is .None
+                    assert rn_end(r, "nope") == "?"
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "TSK-10 : deux clients sur la même tâche la voient finir, et l'annulation les réveille" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-runner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            RnControl.says(["a"])
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    RnControl.hold(true)
+                    let task = rn_task(r, "t1", 3.0)?
+                    r.submit(task, .None)
+                    let joined = r.identical(.Some(1), "ab", task.params)?
+                    assert joined is .Some(_)
+                    let other = r.identical(.Some(2), "ab", task.params)?
+                    assert other is .None
+                    rn_until_calls(1)
+                    scope {
+                        let one = fork { rn_end(r, "t1") }
+                        let two = fork { rn_end(r, "t1") }
+                        let _ = try r.cancel("t1")
+                        assert std.tasks.Task.join_ok(move one) == "cancelled:-"
+                        assert std.tasks.Task.join_ok(move two) == "cancelled:-"
+                    }
+                    assert RnControl.calls() == 1
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "EXE-11 : arrêt puis redémarrage" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-runner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            RnControl.says(["a", "b", "b"])
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    r.submit(rn_task(r, "l1", 65.0)?, .None)
+                    r.submit(rn_task(r, "l2", 20.0, .Raw, 101)?, .None)
+                    rn_until_calls(1)
+                    RnControl.hold(true)
+                    rn_until_calls(2)
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+            assert rn_status("l1")? == "in_progress:-" && rn_status("l2")? == "queued:-"
+            assert rn_audio_left(r, "l1") && rn_audio_left(r, "l2")
+            // Après l'arrêt, une tâche soumise reste en file et rend sa place.
+            let .Some(ticket) = r.reserve() else {
+            assert false
+            return
+        }
+            r.submit(rn_task(r, "l3", 20.0, .Raw, 102)?, .Some(ticket))
+            assert rn_status("l3")? == "queued:-"
+
+            RnControl.hold(false)
+            let next = Runner.new(settings, rn_tuning())
+            defer next.close()
+            next.settings.max_queued_long = 0
+            let resumed = (try next.resume()).is_ok()
+            assert resumed
+            scope {
+                let serving = fork { next.serve() }
+                assert rn_end(next, "l1") == "completed:-" && rn_end(next, "l2") == "completed:-"
+                assert rn_end(next, "l3") == "completed:-"
+                next.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+            // Deux appels avant l'arrêt, puis le morceau manquant de la première et les deux autres tâches.
+            assert RnControl.calls() == 5
+            let found = Tasks.find("l1")?
+            let .Some(first) = found else {
+            assert false
+            return
+        }
+            let .Some(result) = first.result else {
+            assert false
+            return
+        }
+            assert result.text == "a b" && first.attempts == 2
+            assert result.words[0].start == 0.5 && result.words[1].start == 30.5
+        }
+    }
+}
+
+test "EXE-10 : une tâche partie trois fois échoue avec interrupted au démarrage" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-runner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            RnControl.says(["a"])
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    let task = rn_task(r, "t1", 20.0)?
+                    for _ in 0..3 { let _ = Tasks.start("t1", 100)? }
+                    let resumed = (try r.resume()).is_ok()
+                    assert resumed
+                    assert rn_status("t1")? == "failed:interrupted" && !rn_audio_left(r, "t1") && RnControl.calls() == 0
+                    let found = Tasks.find(task.id)?
+                    let .Some(failed) = found else {
+                    assert false
+                    return
+                }
+                    assert failed.error_message == .Some("The transcription was interrupted several times.")
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "EXE-05 : trois reprises, puis l'échec du moteur saturé" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-runner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            RnControl.says(["!overloaded"])
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    r.submit(rn_task(r, "t1", 3.0)?, .None)
+                    assert rn_end(r, "t1") == "failed:overloaded" && RnControl.calls() == 4 && !rn_audio_left(r, "t1")
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "EXE-06 : ni reprise d'une requête refusée, ni reprise sans moteur prêt, ni annulation pendant l'attente" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-runner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            RnControl.says(["!failed", "!unavailable"])
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    r.submit(rn_task(r, "t1", 3.0)?, .None)
+                    assert rn_end(r, "t1") == "failed:upstream_error" && RnControl.calls() == 1
+                    RnControl.ready_answers([false])
+                    r.submit(rn_task(r, "t2", 3.0)?, .None)
+                    assert rn_end(r, "t2") == "failed:upstream_error" && RnControl.calls() == 2
+                    // Le moteur jamais prêt n'empêche pas d'annuler.
+                        r.submit(rn_task(r, "t3", 3.0)?, .None)
+                    rn_until_calls(3)
+                    let _ = r.cancel("t3")?
+                    assert rn_status("t3")? == "cancelled:-" && !rn_audio_left(r, "t3")
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "EXE-06 : un audio illisible donne server_error" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-runner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            RnControl.says(["a"])
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    let task = rn_task(r, "t1", 3.0)?
+                    let _ = try std.sys.Fs.remove(task_audio(r.settings, "t1"))
+                    r.submit(task, .None)
+                    assert rn_end(r, "t1") == "failed:server_error" && RnControl.calls() == 0
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "EXE-02 et EXE-13 : l'avancement d'une réunion monte, ne recule pas et survit à une reprise" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-runner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            RnControl.says(["!unavailable", "bonjour"])
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    RnControl.delay(100)
+                    let task = rn_task(r, "m1", 5.0, .Diarize)?
+                    let _ = Tasks.set_progress("m1", 0.5)?
+                    r.submit(task, .None)
+                    rn_until_calls(1)
+                    let seen = 0.0
+                    for _ in 0..1000 {
+                        let found = Tasks.find("m1")?
+                        let .Some(now) = found else {
+                    assert false
+                    return
+                }
+                        assert now.progress >= 0.5 && now.progress >= seen
+                        seen = now.progress
+                        if now.status.is_final() { break }
+                        rn_pause(5)
+                    }
+                    assert rn_end(r, "m1") == "completed:-" && RnControl.calls() == 2
+                    let found = Tasks.find("m1")?
+                    let .Some(done) = found else {
+                    assert false
+                    return
+                }
+                    let .Some(result) = done.result else {
+                    assert false
+                    return
+                }
+                    let .Some(segments) = result.segments else {
+                    assert false
+                    return
+                }
+                    assert result.text == "bonjour" && result.words[0].speaker == .Some("A") && segments[0].speaker == "A"
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "une tâche reformulée sans LLM garde le texte brut" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-runner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            RnControl.says(["un deux trois quatre"])
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    r.submit(rn_task(r, "c1", 3.0, .Clean)?, .None)
+                    assert rn_end(r, "c1") == "completed:-"
+                    let found = Tasks.find("c1")?
+                    let .Some(done) = found else {
+                    assert false
+                    return
+                }
+                    let .Some(result) = done.result else {
+                    assert false
+                    return
+                }
+                    assert result.decision == .Some("llm_failed") && result.cleaned == .Some("un deux trois quatre")
+                    assert result.language == "fr"
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "EXE-12 : le ménage efface les tâches expirées et les vieux dossiers orphelins, à sa période" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-runner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            RnControl.says(["a"])
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    let _ = rn_task(r, "old", 1.0)?
+                    let _ = Tasks.cancel("old", 100, 200)?
+                    let orphan = task_dir(r.settings, "orphan")
+                    let _ = try std.sys.Fs.make_dir_all(orphan)
+                    for _ in 0..200 {
+                        if rn_status("old")? == "?" { break }
+                        rn_pause(5)
+                    }
+                    assert rn_status("old")? == "?"
+                    // Un dossier récent reste : son audio est peut-être en cours de décodage.
+                    assert rn_audio_left(r, "orphan")
+                    let harsh = Runner.new(settings, Tuning { orphan_age_s: -1.0 })
+                    let cleaned = (try harsh.cleanup()).is_ok()
+                    harsh.close()
+                    assert cleaned && !rn_audio_left(r, "orphan")
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "la ligne de journal d'une tâche ne porte aucun texte" {
+    let task = Task {
+        id: "trn_x", owner: .None, model: "dictee",
+        params: TaskParams { language: "fr", mode: .Clean, glossary: [], instructions: .None },
+        response_format: "json", granularities: [], upload_sha256: "ab", status: .Failed,
+        error_code: .Some("upstream_error"), error_message: .Some("secret"), duration: 65.0, progress: 0.0,
+        cuts: .None, result: .None, attempts: 2, created_at: 1, started_at: .None, completed_at: .None,
+        expires_at: .None,
+    }
+    assert task_line(task, RunStats {}) == "task=trn_x user=default mode=clean audio_s=65.0 chunks=- starts=2 retries=0 engine_ms=0 llm_ms=- status=failed error=upstream_error"
+    assert task_line(task, RunStats { chunks: .Some(2), retries: 1, engine_ms: 1200, llm_ms: .Some(300) }).contains("chunks=2 starts=2 retries=1 engine_ms=1200 llm_ms=300")
+}
+
+test "CSP-08 : le flux découpe le fichier et rend chaque morceau corrigé, aux instants du fichier" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-runner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            RnControl.says(["nemo", "salut"])
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    let _ = rn_task(r, "f1", 20.0)?
+                    let glossary: Vec<GlossaryEntry> = [GlossaryEntry { term: "Némo", heard_as: ["nemo"] }]
+                    let heard: Vec<str> = []
+                    let done: Option<()> = try transcribe_stream<Gone>(task_audio(r.settings, "f1"), 20.0, "fr", glossary.view_of(), false) { raw, final =>
+                        heard.push("$raw|${final.text}|${py_fixed(final.words[0].start, 1)}")
+                    }
+                    assert done is .Some(_) && RnControl.calls() == 2
+                    assert heard == ["nemo| Némo |0.5", "salut| salut |10.5"]
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}

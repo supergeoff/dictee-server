@@ -1,0 +1,445 @@
+/// L'exécution des tâches de transcription : la file des audios longs, les travailleurs, l'annulation, la reprise au
+/// démarrage et le ménage.
+///
+/// Une tâche courte part dès qu'un travailleur est libre. Les audios longs passent un à un, dans l'ordre d'arrivée, et
+/// les flux longs prennent leur place dans la même file. L'état d'une tâche se lit toujours dans la base : le lanceur
+/// ne garde en mémoire que les tâches confiées et les places de la file.
+///
+/// Une tâche annulée est d'abord écrite `cancelled`, puis son travail est arrêté. L'arrêt de dictee arrête le travail
+/// sans rien écrire : la tâche reste en file ou en cours, audio en place, pour le prochain démarrage. Rien n'est
+/// journalisé ici qui vienne du contenu.
+namespace dictee
+
+/// Une tâche en cours dont le nombre de démarrages atteint cette borne n'est plus reprise.
+const MAX_TASK_STARTS: i64 = 3
+/// Le rythme auquel les attentes relisent l'état du lanceur.
+const POLL_MS: i64 = 20
+
+const INTERRUPTED_MESSAGE: str = "The transcription was interrupted several times."
+
+/// Une tâche confiée au lanceur. `ticket` est sa place dans la file des audios longs.
+@derive(Copy)
+struct Job {
+    ticket: Option<u64>
+    running: bool = false
+    cancelled: bool = false
+}
+
+struct Board {
+    jobs: Map<str, Job>
+    /// Les places prises dans la file des audios longs, réservées ou en attente de leur tour.
+    places: Vec<u64>
+    /// Les places qui ont demandé leur tour, dans l'ordre : la première a le tour.
+    line: Vec<u64>
+    next_ticket: u64 = 0
+    stopping: bool = false
+}
+
+/// Le lanceur des tâches, que les requêtes et les travailleurs se partagent.
+pub struct Runner {
+    board: std.sync.Mutex<Board>
+    short: std.sync.Channel<str>
+    long: std.sync.Channel<str>
+    pub settings: Settings
+    pub tuning: Tuning
+}
+
+pub fn Runner.new(settings: Settings, tuning: Tuning = Tuning {}) -> Runner {
+    Runner {
+        board: std.sync.Mutex.new(Board { jobs: Map.new<str, Job>(), places: [], line: [] }),
+        short: std.sync.Channel.unbounded<str>(),
+        long: std.sync.Channel.unbounded<str>(),
+        settings: settings.clone(),
+        tuning,
+    }
+}
+
+pub fn Runner.close(move r: Runner) {
+    let Runner { board, short, long, .. } = move r
+    let _ = std.sync.Mutex.into_inner(move board)
+    std.sync.Channel.release(move short)
+    std.sync.Channel.release(move long)
+}
+
+/// Vrai pour un audio de plus de `LONG_AUDIO_SECONDS` secondes.
+pub fn Runner.is_long(r: Runner, duration: f64) -> bool {
+    duration > r.settings.long_audio_seconds
+}
+
+/// L'erreur 429 d'un audio long refusé parce que la place et la file d'attente sont prises.
+pub fn long_audio_busy() -> ApiError {
+    ApiError {
+        status: 429,
+        message: "Another long transcription is already waiting, try again later.",
+        kind: "rate_limit_error",
+        code: .Some("long_audio_busy"),
+    }
+}
+
+/// Réserve une place dans la file des audios longs, ou `None` si elle est pleine. La place se rend par `release`, ou
+/// passe au lanceur avec `submit`.
+pub fn Runner.reserve(r: Runner) -> Option<u64> {
+    let limit = 1 + std.num.max(r.settings.max_queued_long, 0).to_u64()
+    r.board.with { mut b =>
+        if b.places.len() >= limit {
+            .None
+        } else {
+            .Some(take_place(mut b))
+        }
+    }
+}
+
+fn take_place(mut b: Board) -> u64 {
+    b.next_ticket += 1
+    b.places.push(b.next_ticket)
+    b.next_ticket
+}
+
+fn drop_place(mut b: Board, ticket: u64) {
+    b.places.retain { t => t != ticket }
+    b.line.retain { t => t != ticket }
+}
+
+/// Rend une place ; sans effet si elle est déjà rendue.
+pub fn Runner.release(r: Runner, ticket: u64) {
+    r.board.with { mut b => drop_place(mut b, ticket) }
+}
+
+/// Demande le tour pour une place réservée, derrière ceux qui l'ont demandé avant, et l'attend. Le tour dure jusqu'à
+/// `release`. Rend faux si l'appelant est annulé avant.
+pub fn Runner.wait_turn(r: Runner, ticket: u64) -> bool needs { std.tasks.Tasks } {
+    r.board.with { mut b =>
+        if !b.line.contains(ticket) { b.line.push(ticket) }
+    }
+    loop {
+        let mine = r.board.with { mut b => !b.line.is_empty() && b.line[0] == ticket }
+        if mine { return true }
+        if (try std.tasks.sleep(std.time.millis(POLL_MS))).is_err() { return false }
+    }
+}
+
+/// La tâche qu'un envoi identique rejoint, avec le même propriétaire, les mêmes octets et les mêmes réglages.
+pub fn Runner.identical(_r: Runner, owner: Option<i64>, upload_sha256: str, params: TaskParams) -> Option<Task>
+    needs { Tasks, std.sys.Clock } fails { StoreError } {
+    Tasks.find_identical(owner, upload_sha256, params.digest(), now_unix())?
+}
+
+/// Confie une tâche enregistrée au lanceur, qui prend la charge de `ticket`, la place d'un audio long. Un audio long
+/// sans place, une reprise, en prend une même dans une file pleine. Une tâche déjà confiée ne part pas deux fois, et
+/// rien ne part après `stop` : la tâche reste en file.
+pub fn Runner.submit(r: Runner, task: Task, ticket: Option<u64>) {
+    let long = r.is_long(task.duration)
+    let id: str = task.id.clone()
+    let accepted = r.board.with { mut b =>
+        let refused = b.stopping || b.jobs.contains(id)
+        if refused || !long {
+            if ticket is .Some(spare) { drop_place(mut b, spare) }
+        }
+        if refused {
+            false
+        } else {
+            let place: Option<u64> = if !long {
+                .None
+            } else if ticket is .Some(kept) {
+                .Some(kept)
+            } else {
+                .Some(take_place(mut b))
+            }
+            if place is .Some(p) { b.line.push(p) }
+            b.jobs.insert(id.clone(), Job { ticket: place })
+            true
+        }
+    }
+    if accepted {
+        // Une file fermée garde la tâche pour le prochain démarrage.
+        if long {
+            let _ = r.long.send(move id)
+        } else {
+            let _ = r.short.send(move id)
+        }
+    }
+}
+
+/// Attend la fin d'une tâche et la rend telle que la base la garde, une fois son audio effacé. Rend `None` pour une
+/// tâche inconnue ou effacée, et quand l'appelant est annulé : une tâche laissée par l'arrêt ne finit jamais.
+pub fn Runner.wait(r: Runner, id: str) -> Option<Task> needs { Tasks, std.tasks.Tasks } fails { StoreError } {
+    loop {
+        if !has_job(r, id) {
+            let found = Tasks.find(id)?
+            let .Some(task) = move found else { return .None }
+            if task.status.is_final() { return .Some(task) }
+        }
+        if (try std.tasks.sleep(std.time.millis(POLL_MS))).is_err() { return .None }
+    }
+}
+
+fn has_job(r: Runner, id: str) -> bool {
+    r.board.with { mut b => b.jobs.contains(id) }
+}
+
+fn expiry(r: Runner, now: i64) -> i64 {
+    (now.to_f64() + r.settings.retention_s()).to_i64()
+}
+
+/// Qui doit terminer une tâche annulée.
+@derive(Copy)
+enum Holder {
+    /// Le travailleur qui la fait tourner.
+    Worker,
+    Canceller,
+}
+
+/// Annule la tâche et rend son état, ou `None` pour une tâche inconnue. Une tâche finie reste telle quelle. Au retour,
+/// le travail est arrêté, l'audio effacé et la place rendue.
+pub fn Runner.cancel(r: Runner, id: str) -> Option<Task> needs { World } fails { StoreError } {
+    let found = Tasks.find(id)?
+    let .Some(before) = move found else { return .None }
+    let now = now_unix()
+    let record = Tasks.cancel(id, now, expiry(r, now))?
+    if before.status.is_final() { return record }
+    let holder: Holder = r.board.with { mut b =>
+        match b.jobs.lookup(id) {
+            .Some(job) => {
+                if job.running {
+                    b.jobs.insert(id.clone(), Job { ticket: job.ticket, running: true, cancelled: true })
+                    .Worker
+                } else {
+                    if job.ticket is .Some(place) { drop_place(mut b, place) }
+                    // Marquée en cours, elle n'est plus prise par un travailleur.
+                    b.jobs.insert(id.clone(), Job { ticket: .None, running: true, cancelled: true })
+                    .Canceller
+                }
+            },
+            .None => .Canceller,
+        }
+    }
+    match holder {
+        .Canceller => conclude(r, id, record, RunStats {}),
+        .Worker => {
+            while has_job(r, id) {
+                if (try std.tasks.sleep(std.time.millis(POLL_MS))).is_err() { break }
+            }
+        },
+    }
+    record
+}
+
+/// Ce que la fin d'une tâche laisse à faire : effacer son audio, écrire sa ligne, puis la rendre à ceux qui l'attendent.
+fn conclude(r: Runner, id: str, task: Option<Task>, stats: RunStats)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    remove_folder(task_dir(r.settings, id))
+    if task is .Some(ended) { info(task_line(ended, stats)) }
+    forget(r, id)
+}
+
+fn forget(r: Runner, id: str) {
+    r.board.with { mut b =>
+        if b.jobs.remove(id) is .Some(job) {
+            if job.ticket is .Some(place) { drop_place(mut b, place) }
+        }
+    }
+}
+
+/// La ligne de la fin d'une tâche : qui, quoi, combien de temps et comment elle s'est terminée. Un champ inconnu s'écrit
+/// `-`, et le compte par défaut `default`.
+pub fn task_line(task: Task, stats: RunStats) -> str {
+    let user: str = match task.owner {
+        .Some(n) => "$n",
+        .None => "default",
+    }
+    let chunks: str = match stats.chunks {
+        .Some(n) => "$n",
+        .None => "-",
+    }
+    let llm: str = match stats.llm_ms {
+        .Some(n) => "$n",
+        .None => "-",
+    }
+    let error: str = task.error_code ?? "-"
+    "task=${task.id} user=$user mode=${task.params.mode.name()} audio_s=${py_fixed(task.duration, 1)} chunks=$chunks starts=${task.attempts} retries=${stats.retries} engine_ms=${stats.engine_ms} llm_ms=$llm status=${task.status.name()} error=$error"
+}
+
+/// Efface un dossier et ce qu'il contient ; un reste qui résiste est repris par le ménage.
+fn remove_folder(path: str) needs { std.sys.Fs } {
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(path)
+    let .Some(entries) = listed else { return }
+    for entry in entries {
+        let child = std.path.join(path, entry.name)
+        if entry.kind == .Dir {
+            remove_folder(child)
+        } else {
+            let _ = try std.sys.Fs.remove(child)
+        }
+    }
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Efface les tâches expirées, puis les dossiers de tâches qui n'en ont plus. Un dossier récent sans tâche reste : il
+/// peut être celui d'un audio en cours de décodage.
+pub fn Runner.cleanup(r: Runner) needs { Tasks, std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let now = now_seconds()
+    let _ = Tasks.delete_expired(now.to_i64())?
+    let known = Set.new<str>()
+    for id in Tasks.known_ids()? { let _ = known.insert(id.clone()) }
+    let folder = r.settings.tasks_dir()
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    let .Some(entries) = listed else { return }
+    for entry in entries {
+        if known.contains(entry.name) || entry.kind != .Dir { continue }
+        let path = std.path.join(folder, entry.name)
+        let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+        // Le dossier a pu disparaître depuis le parcours.
+        let .Some(found) = stat else { continue }
+        if now - found.modified.ns.to_f64() / 1e9 > r.tuning.orphan_age_s { remove_folder(path) }
+    }
+}
+
+/// Le ménage, tout de suite puis à sa période ; un échec ne l'arrête pas.
+fn clean_forever(r: Runner) needs { World } {
+    loop {
+        if (try r.cleanup()).is_err() { let _ = unexpected_error("OperationalError") }
+        if (try std.tasks.sleep(std.time.millis(r.tuning.cleanup_every_ms.to_i64()))).is_err() { return }
+    }
+}
+
+/// Reprend les tâches en file ou en cours, de la plus ancienne à la plus récente. Une tâche trouvée en cours après
+/// `MAX_TASK_STARTS` démarrages échoue avec `interrupted`.
+pub fn Runner.resume(r: Runner) needs { World } fails { StoreError } {
+    for task in Tasks.unfinished()? {
+        if task.status == .InProgress && task.attempts >= MAX_TASK_STARTS {
+            let now = now_unix()
+            let failed = Tasks.mark_failed(task.id, "interrupted", INTERRUPTED_MESSAGE, now, expiry(r, now))?
+            conclude(r, task.id, failed, RunStats {})
+        } else {
+            r.submit(task, .None)
+        }
+    }
+}
+
+/// Fait tourner les tâches et le ménage, jusqu'à ce que la tâche qui l'appelle soit annulée.
+pub fn Runner.serve(r: Runner) needs { World } {
+    scope {
+        let long = fork { run_queue(r, r.long) }
+        let cleaner = fork { clean_forever(r) }
+        let _ = std.tasks.run_workers(r.tuning.short_workers) { _i => run_queue(r, r.short) }
+        std.tasks.Task.join_ok(move long)
+        std.tasks.Task.join_ok(move cleaner)
+    }
+}
+
+/// Plus rien ne part ensuite. Le travail en cours s'arrête quand l'appelant annule la tâche de `serve`.
+pub fn Runner.stop(r: Runner) {
+    r.board.with { mut b => b.stopping = true }
+}
+
+fn run_queue(r: Runner, queue: std.sync.Channel<str>) needs { World } {
+    loop {
+        match move try queue.recv() {
+            .Ok(id) => {
+                if std.tasks.scope_cancelled() { return }
+                run_job(r, id)
+            },
+            .Err(_) => return,
+        }
+    }
+}
+
+/// Fait le travail d'une tâche, que son annulation arrête, puis règle sa fin.
+fn run_job(r: Runner, id: str) needs { World } {
+    let claimed: Option<Job> = r.board.with { mut b =>
+        match b.jobs.lookup(id) {
+            .Some(job) => {
+                if job.running || b.stopping {
+                    .None
+                } else {
+                    b.jobs.insert(id.clone(), Job { ticket: job.ticket, running: true })
+                    .Some(job)
+                }
+            },
+            .None => .None,
+        }
+    }
+    let .Some(job) = claimed else { return }
+    let stats = std.sync.Mutex.new(RunStats {})
+    race {
+        run_passage(r, id, job.ticket, stats),
+        watch_cancel(r, id),
+    }
+    let measured = std.sync.Mutex.into_inner(move stats)
+    if job.ticket is .Some(place) { r.release(place) }
+    // Une tâche encore en file ou en cours est laissée par l'arrêt, ou par une base en panne.
+    match try Tasks.find(id) {
+        .Ok(found) => {
+            let ended = match found {
+                .Some(task) => task.status.is_final(),
+                .None => true,
+            }
+            if ended { conclude(r, id, found.clone(), measured) } else { forget(r, id) }
+        },
+        .Err(_) => {
+            let _ = unexpected_error("OperationalError")
+            forget(r, id)
+        },
+    }
+}
+
+/// Rend la main quand la tâche est annulée.
+fn watch_cancel(r: Runner, id: str) needs { std.tasks.Tasks } {
+    loop {
+        let cancelled = r.board.with { mut b =>
+            match b.jobs.lookup(id) {
+                .Some(job) => job.cancelled,
+                .None => false,
+            }
+        }
+        if cancelled { return }
+        if (try std.tasks.sleep(std.time.millis(POLL_MS))).is_err() { return }
+    }
+}
+
+/// Le passage d'une tâche : son tour, son démarrage, son traitement, puis son résultat ou son échec. Un passage annulé
+/// n'écrit rien.
+fn run_passage(r: Runner, id: str, ticket: Option<u64>, stats: std.sync.Mutex<RunStats>) needs { World } {
+    if ticket is .Some(place) {
+        if !r.wait_turn(place) { return }
+    }
+    let failure: Option<(str, str)> = try {
+        let found = Tasks.start(id, now_unix())?
+        let .Some(task) = move found else { return }
+        if task.status.is_final() { return }
+        let result = process_task(task, r.settings, r.tuning, stats)?
+        if std.tasks.scope_cancelled() { return }
+        let now = now_unix()
+        let _ = Tasks.complete(id, result, now, expiry(r, now))?
+        .None
+    } catch {
+        EngineError.Unavailable => .Some(engine_failed(.Unavailable)),
+        EngineError.Overloaded => .Some(engine_failed(.Overloaded)),
+        EngineError.Failed => .Some(engine_failed(.Failed)),
+        MediaError.Unreadable(_) => .Some(broke("AudioDecodeError")),
+        MediaError.TooLong(_) | MediaError.Broken(_) => .Some(broke("OSError")),
+        MediaError.Refused | MediaError.Cancelled => .Some(broke("OSError")),
+        StoreError { .. } => .Some(broke("OperationalError")),
+        ApiError { .. } => .Some(broke("ApiError")),
+    }
+    let .Some(found) = failure else { return }
+    if std.tasks.scope_cancelled() { return }
+    let now = now_unix()
+    if (try Tasks.mark_failed(id, found.0, found.1, now, expiry(r, now))).is_err() {
+        let _ = unexpected_error("OperationalError")
+    }
+}
+
+/// Le code et le message d'échec d'une tâche dont le moteur n'a pas rendu le texte.
+fn engine_failed(e: EngineError) -> (str, str) {
+    let error = engine_failure(e)
+    (error.code ?? "server_error", error.message.clone())
+}
+
+/// Le code et le message d'une panne imprévue, journalisée par le seul nom de sa classe.
+fn broke(class_name: str) -> (str, str) needs { std.sys.Stdio, std.sys.Clock } {
+    // Un passage annulé échoue sur l'annulation elle-même, qui n'est pas une panne.
+    if std.tasks.scope_cancelled() { return ("server_error", "") }
+    let error = unexpected_error(class_name)
+    (error.kind.clone(), error.message.clone())
+}

@@ -1,0 +1,273 @@
+/// Ce que le moteur de fichiers fait d'un audio : une tâche par morceaux de 30 s ou en réunion, et la transcription au
+/// fil de l'eau d'un flux, qui n'est pas enregistrée.
+///
+/// Un fichier entier passe par le moteur un morceau à la fois, et chaque morceau fini est gardé en base : une reprise ne
+/// renvoie que ceux qui manquent. Une réunion passe par le moteur en une seule transcription avec les personnes, qui
+/// recommence au début si elle est perdue. Un morceau ou une réunion que le moteur ne traite pas (indisponible ou
+/// saturé) est renvoyé, après le retour du moteur, trois fois au plus. Rien n'est journalisé ici.
+namespace dictee
+
+/// Les délais et les bornes de l'exécution des tâches. Les tests les raccourcissent.
+@derive(Copy)
+pub struct Tuning {
+    /// La pause avant chaque reprise d'un morceau ou d'une réunion, dont le nombre borne les reprises.
+    pub retry_delays_ms: [u64; 3] = [2000, 5000, 10000]
+    /// Le moteur est interrogé à ce rythme jusqu'à ce qu'il soit prêt, pendant `ready_wait_ms` au plus.
+    pub ready_poll_ms: u64 = 2000
+    pub ready_wait_ms: u64 = 300000
+    /// L'avancement d'une réunion s'écrit en base à ce rythme, en temps réel.
+    pub progress_every_ms: u64 = 5000
+    /// La période du ménage, et l'âge à partir duquel un dossier sans tâche est effacé.
+    pub cleanup_every_ms: u64 = 600000
+    pub orphan_age_s: f64 = 3600.0
+    /// Les tâches courtes qui tournent en même temps.
+    pub short_workers: u64 = 32
+}
+
+/// Ce qu'une tâche a mesuré, pour sa ligne de journal. `chunks` manque pour une réunion, `llm_ms` sans reformulation.
+/// `engine_ms` compte les appels de transcription, essais manqués compris, sans les pauses.
+@derive(Copy)
+pub struct RunStats {
+    pub chunks: Option<u64> = .None
+    pub retries: u64 = 0
+    pub engine_ms: i64 = 0
+    pub llm_ms: Option<i64> = .None
+}
+
+/// Le dossier d'une tâche, où son audio attend le traitement.
+pub fn task_dir(settings: Settings, task_id: str) -> str {
+    std.path.join(settings.tasks_dir(), task_id)
+}
+
+/// Le WAV 16 kHz mono d'une tâche.
+pub fn task_audio(settings: Settings, task_id: str) -> str {
+    std.path.join(task_dir(settings, task_id), "audio.wav")
+}
+
+/// Attend que le moteur réponde prêt. Échoue par `Unavailable` s'il ne l'est toujours pas après `ready_wait_ms`, ou si
+/// l'appelant est annulé.
+pub fn wait_ready(tuning: Tuning) needs { FileTranscriber, std.sys.Clock, std.tasks.Tasks } fails { EngineError } {
+    let deadline = std.sys.Clock.now() + tuning.ready_wait_ms * 1_000_000
+    while !FileTranscriber.ready() {
+        if std.sys.Clock.now() >= deadline { fail EngineError.Unavailable }
+        if (try std.tasks.sleep(std.time.millis(tuning.ready_poll_ms.to_i64()))).is_err() { fail EngineError.Unavailable }
+    }
+}
+
+/// Après l'échec d'un essai : relève l'échec s'il ne se réessaie pas, sinon attend le moteur puis la pause du rang.
+fn before_retry(e: EngineError, retry: u64, tuning: Tuning, stats: std.sync.Mutex<RunStats>)
+    needs { FileTranscriber, std.sys.Clock, std.tasks.Tasks } fails { EngineError } {
+    let delays = tuning.retry_delays_ms
+    if e == .Failed || retry >= 3 { fail e }
+    wait_ready(tuning)?
+    if (try std.tasks.sleep(std.time.millis(delays[retry].to_i64()))).is_err() { fail e }
+    stats.with { mut s => s.retries += 1 }
+}
+
+fn count_engine_time(started: u64, stats: std.sync.Mutex<RunStats>) needs { std.sys.Clock } {
+    let spent = elapsed_ms(started)
+    stats.with { mut s => s.engine_ms += spent }
+}
+
+/// Les coupes d'un audio pour des morceaux de `max_s` secondes au plus : aucune pour un audio d'un seul morceau, sinon
+/// celles que ses silences donnent.
+fn cuts_of(wav: str, duration: f64, max_s: f64) -> Vec<f64>
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { MediaError } {
+    if duration <= max_s { return [] }
+    let silences = detect_silences(wav, duration)?
+    plan_cuts(duration, silences.view_of(), max_s)
+}
+
+/// Le texte d'un morceau, de `start` à `end` secondes, par le moteur, puis corrigé. Ses mots sont aux instants du
+/// fichier entier.
+fn shifted(move final: Final, start: f64) -> Final {
+    let words: Vec<Word> = []
+    for w in final.words {
+        words.push(Word { text: w.text.clone(), start: w.start + start, end: w.end + start, speaker: w.speaker.clone() })
+    }
+    Final { text: final.text.clone(), words }
+}
+
+/// Le morceau `index` de l'audio d'une tâche, passé par le moteur sous les reprises.
+fn transcribe_one(
+    task: Task, index: u64, start: f64, end: f64, settings: Settings, tuning: Tuning, stats: std.sync.Mutex<RunStats>,
+) -> Chunk needs { FileTranscriber, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { EngineError, MediaError } {
+    let wav = read_wav_slice(task_audio(settings, task.id), start, end)?
+    let retry: u64 = 0
+    loop {
+        let started = std.sys.Clock.now()
+        let answer = try FileTranscriber.transcribe_chunk(wav.view_of(), task.params.language)
+        count_engine_time(started, stats)
+        match move answer {
+            .Ok(heard) => {
+                let final = shifted(correct_final(move heard, task.params.glossary.view_of()), start)
+                return Chunk {
+                    idx: index.to_i64(), start, end, text: py_strip(final.text), words: final.words.clone(),
+                }
+            },
+            .Err(e) => before_retry(e, retry, tuning, stats)?,
+        }
+        retry += 1
+    }
+}
+
+/// Le texte et les mots du fichier entier, morceau par morceau ; ceux déjà en base ne repartent pas.
+///
+/// Les coupes sont celles de la tâche, ou celles qu'elle n'avait pas encore et que la base garde pour une reprise.
+/// L'avancement vaut la part des morceaux faits.
+fn by_chunks(task: Task, settings: Settings, tuning: Tuning, stats: std.sync.Mutex<RunStats>) -> (str, Vec<Word>)
+    needs {
+        FileTranscriber, Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks
+    } fails { EngineError, MediaError, StoreError } {
+    let cuts: Vec<f64> = match task.cuts {
+        .Some(kept) => kept.clone(),
+        .None => {
+            let found = cuts_of(task_audio(settings, task.id), task.duration, MAX_CHUNK_S)?
+            Tasks.set_cuts(task.id, found.clone())?
+            found
+        },
+    }
+    let bounds = chunk_bounds(task.duration, cuts.view_of())
+    let count = bounds.len()
+    stats.with { mut s => s.chunks = .Some(count) }
+    let done = Map.new<i64, Chunk>()
+    for chunk in Tasks.chunks(task.id)? { done.insert(chunk.idx, chunk.clone()) }
+    let texts: Vec<str> = []
+    let words: Vec<Word> = []
+    for index in 0..count {
+        let (start, end) = bounds[index]
+        if !done.contains(index.to_i64()) {
+            let chunk = transcribe_one(task, index, start, end, settings, tuning, stats)?
+            Tasks.save_chunk(task.id, chunk.clone())?
+            done.insert(chunk.idx, move chunk)
+            Tasks.set_progress(task.id, done.len().to_f64() / count.to_f64())?
+        }
+        let .Some(chunk) = done.lookup(index.to_i64()) else { continue }
+        let text = py_strip(chunk.text)
+        if !text.is_empty() { texts.push(text) }
+        for w in chunk.words { words.push(w.clone()) }
+    }
+    (std.text.join(texts, " "), words)
+}
+
+/// Écrit toutes les `progress_every_ms` l'avancement estimé d'une réunion, qui ne recule jamais. Ne finit que lorsque
+/// l'appelant l'annule.
+fn follow_meeting(task: Task, tuning: Tuning) needs { FileTranscriber, Tasks, std.sys.Clock, std.tasks.Tasks } {
+    let started = std.sys.Clock.now()
+    loop {
+        if (try std.tasks.sleep(std.time.millis(tuning.progress_every_ms.to_i64()))).is_err() { return }
+        let elapsed = (std.sys.Clock.now() - started).to_f64() / 1e9
+        let share = (FileTranscriber.speakers_progress(elapsed, task.duration) / task.duration).min(1.0)
+        // Une base qui ne répond pas laisse l'avancement en l'état : la fin de la tâche dira la panne.
+        let found: Option<Option<Task>> = try Tasks.find(task.id)
+        if found is .Some(.Some(now)) {
+            let _ = try Tasks.set_progress(task.id, now.progress.max(share))
+        }
+    }
+}
+
+/// La réunion par une passe du moteur avec les personnes, pendant que son avancement s'écrit.
+fn whole_pass(task: Task, settings: Settings, tuning: Tuning) -> std.Result<Final, EngineError>
+    needs { FileTranscriber, Tasks, std.sys.Clock, std.tasks.Tasks } {
+    let path = task_audio(settings, task.id)
+    race {
+        try FileTranscriber.transcribe_speakers(path, task.params.language),
+        {
+            follow_meeting(task, tuning)
+            .Err(EngineError.Unavailable)
+        },
+    }
+}
+
+/// Le texte, les mots avec leur personne et les segments d'une réunion.
+fn meeting_pass(task: Task, settings: Settings, tuning: Tuning, stats: std.sync.Mutex<RunStats>)
+    -> (str, Vec<Word>, Vec<Segment>)
+    needs { FileTranscriber, Tasks, std.sys.Clock, std.tasks.Tasks } fails { EngineError } {
+    let retry: u64 = 0
+    loop {
+        let started = std.sys.Clock.now()
+        let answer = whole_pass(task, settings, tuning)
+        count_engine_time(started, stats)
+        match move answer {
+            .Ok(heard) => {
+                let final = correct_final(move heard, task.params.glossary.view_of())
+                let words = label_speakers(final.words.view_of())
+                // `label_speakers` donne une personne à chaque mot.
+                let segments: Vec<Segment> = build_segments(words.view_of()) ?? []
+                return (py_strip(final.text), words, segments)
+            },
+            .Err(e) => before_retry(e, retry, tuning, stats)?,
+        }
+        retry += 1
+    }
+}
+
+/// Traite la tâche et rend son résultat, sans l'enregistrer.
+///
+/// Un échec laisse en base les morceaux déjà faits.
+pub fn process_task(task: Task, settings: Settings, tuning: Tuning, stats: std.sync.Mutex<RunStats>) -> TaskResult
+    needs { World } fails { EngineError, MediaError, StoreError, ApiError } {
+    let text = ""
+    let words: Vec<Word> = []
+    let segments: Option<Vec<Segment>> = .None
+    if task.params.mode == .Diarize {
+        let (heard, labelled, found) = meeting_pass(task, settings, tuning, stats)?
+        text = heard.clone()
+        words = labelled.clone()
+        segments = .Some(found.clone())
+    } else {
+        let (heard, timed) = by_chunks(task, settings, tuning, stats)?
+        text = heard.clone()
+        words = timed.clone()
+    }
+    let cleaned: Option<str> = .None
+    let decision: Option<str> = .None
+    if task.params.mode == .Clean {
+        let started = std.sys.Clock.now()
+        let instructions: str = task.params.instructions ?? ""
+        let result = clean(text, instructions, glossary_prompt(task.params.glossary.view_of()), settings)
+        let spent = elapsed_ms(started)
+        stats.with { mut s => s.llm_ms = .Some(spent) }
+        cleaned = .Some(result.text.clone())
+        decision = .Some(result.decision.clone())
+    }
+    TaskResult {
+        text,
+        words,
+        segments,
+        duration: task.duration,
+        language: to_iso_language(.Some(task.params.language.clone()))?,
+        cleaned,
+        decision,
+    }
+}
+
+/// La transcription au fil de l'eau du WAV `wav`, sans tâche : `on_final` reçoit, pour chaque phrase finale, son texte
+/// tel que le moteur le rend et la même phrase corrigée par le glossaire.
+///
+/// Avec `speakers`, le fichier part en une fois. Sinon il est coupé aux silences en morceaux que le moteur fixe, dont
+/// les mots portent les instants du fichier.
+pub fn transcribe_stream<E>(
+    wav: str,
+    duration: f64,
+    language: str,
+    glossary: [GlossaryEntry],
+    speakers: bool,
+    on_final: (str, Final) -> () fails E,
+) needs { FileTranscriber, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { EngineError, MediaError, E } {
+    if speakers {
+        let heard = FileTranscriber.transcribe_speakers(wav, language)?
+        let raw = py_strip(heard.text)
+        on_final(raw, correct_final(move heard, glossary))?
+        return
+    }
+    let cuts = cuts_of(wav, duration, FileTranscriber.stream_chunk_s())?
+    for bound in chunk_bounds(duration, cuts.view_of()) {
+        let (start, end) = bound
+        let slice = read_wav_slice(wav, start, end)?
+        let heard = FileTranscriber.transcribe_chunk(slice.view_of(), language)?
+        let raw = py_strip(heard.text)
+        on_final(raw, shifted(correct_final(move heard, glossary), start))?
+    }
+}

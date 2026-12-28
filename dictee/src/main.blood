@@ -28,7 +28,24 @@ pub fn main() -> u8 needs {
         std.sys.Stdio.eprintln("startup error: the database folder is not writable")
         return 1
     }
-    provide { std.tasks.PoolTasks, http.DnsLookup, Store.File(settings.db_path) } { serve(settings) }
+    provide {
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        Store.File(settings.db_path),
+        Crispasr(settings.crispasr_url, settings.crispasr_api_key, settings.diar_method),
+    } {
+        let app = App { settings: settings.clone(), runner: Runner.new(settings.clone()) }
+        // La reprise passe avant la première requête.
+        let code: u8 = if (try app.runner.resume()).is_ok() {
+            serve(app)
+        } else {
+            std.sys.Stdio.eprintln("startup error: the database cannot be read")
+            1
+        }
+        let App { runner, .. } = move app
+        runner.close()
+        code
+    }
 }
 
 /// Vrai si le serveur local répond 200.
@@ -45,37 +62,57 @@ pub fn healthy(url: str) -> bool
 
 /// Écoute jusqu'à SIGTERM ou SIGINT, puis laisse finir les requêtes en cours. Rend le code de sortie d'un processus
 /// arrêté par ce signal.
-fn serve(settings: Settings) -> u8 needs { World, std.sys.Signals } {
+fn serve(app: App) -> u8 needs { World, std.sys.Signals } {
     let address: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(0), port: PORT }
     let opened: Option<std.os.Fd> = try std.sys.Net.listen(address, .{ backlog: 2048 })
     let .Some(listener) = move opened else {
         std.sys.Stdio.eprintln("startup error: port $PORT is not available")
         return 1
     }
-    defer std.sys.Net.close_quiet(move listener)
     let watched: Option<std.sys.SignalWatcher> = try std.sys.Signals.open([.Term, .Int])
-    let .Some(signals) = move watched else { return 1 }
-    let app = App { settings: settings.clone() }
+    let .Some(signals) = move watched else {
+        std.sys.Net.close_quiet(move listener)
+        return 1
+    }
     let queue = std.sync.Channel.unbounded<std.os.Fd>()
     let busy = std.sync.Atomic.new(0u64)
     let stopping = std.sync.Atomic.new(false)
+    // `Task.cancel` annule toute la portée de sa tâche : les connexions, le lanceur et l'écoute ont chacun la leur.
     let code: u8 = scope {
-        let accepting = fork { accept_all(listener, queue) }
-        let serving = fork { std.tasks.run_workers(CONNECTIONS) { _i => work(queue, app, busy, stopping) } }
-        let caught: Option<Option<std.sys.Signal>> = try std.sys.Signals.wait(signals, .None)
-        stopping.store(true, .Release)
-        std.tasks.Task.cancel(move accepting)
-        let until = std.sys.Clock.now() + GRACE_NS
-        while busy.load(.Acquire) > 0 && std.sys.Clock.now() < until { let _ = try std.tasks.sleep(std.time.millis(20)) }
+        // `run_workers` ne fait tourner que 64 travailleurs à la fois.
+        let serving = fork {
+            std.tasks.run_workers(CONNECTIONS / 50) { _i =>
+                std.tasks.run_workers(50) { _j => work(queue, app, busy, stopping) }
+            }
+        }
+        let code: u8 = scope {
+            let running = fork { app.runner.serve() }
+            let caught: Option<Option<std.sys.Signal>> = scope {
+                let accepting = fork { accept_all(listener, queue) }
+                let caught: Option<Option<std.sys.Signal>> = try std.sys.Signals.wait(signals, .None)
+                stopping.store(true, .Release)
+                std.tasks.Task.cancel(move accepting)
+                caught
+            }
+            // Une connexion qui arrive pendant l'arrêt est refusée tout de suite.
+            std.sys.Net.close_quiet(move listener)
+            let until = std.sys.Clock.now() + GRACE_NS
+            while busy.load(.Acquire) > 0 && std.sys.Clock.now() < until {
+                let _ = try std.tasks.sleep(std.time.millis(20))
+            }
+            // Le travail en cours s'arrête sans finir ses tâches, que le prochain démarrage reprend.
+            app.runner.stop()
+            std.tasks.Task.cancel(move running)
+            if caught is .Some(.Some(.Int)) { 130 } else { 143 }
+        }
         std.sync.Channel.close(queue)
         std.tasks.Task.cancel(move serving)
-        if caught is .Some(.Some(.Int)) { 130 } else { 143 }
+        code
     }
     let _ = try std.sys.Signals.close(move signals)
     std.sync.Channel.close_drain(move queue) { move fd => std.sys.Net.close_quiet(move fd) }
     let _ = std.sync.Atomic.into_inner(move busy)
     let _ = std.sync.Atomic.into_inner(move stopping)
-    let App { .. } = move app
     code
 }
 
