@@ -1,0 +1,381 @@
+/// Ce que les contrôles d'intégration partagent : les appels à dictee, l'audio d'essai, les tâches et les conteneurs.
+namespace tools
+
+const RUN_HOST: str = "127.0.0.1"
+const RUN_PORT: u16 = 18000
+const RUN_URL: str = "http://127.0.0.1:18000"
+const TRANSCRIPTIONS: str = "/v1/audio/transcriptions"
+/// La fréquence de tous les formats de sortie de la synthèse de dictee.
+const SPEECH_RATE: u64 = 24000
+const MIN_WORDS_FOUND: f64 = 0.6
+/// Le délai d'un appel à dictee, en secondes.
+const CALL_SECONDS: u64 = 900
+const POLL_MS: u64 = 500
+const TASK_SECONDS: u64 = 900
+const LOG_SECONDS: u64 = 15
+/// Le dossier des WAV des tâches dans le conteneur dictee.
+const TASKS_DIR: str = "/data/tasks"
+/// Un audio court qui dure assez pour qu'on raccroche pendant sa tâche, et un audio au-delà du seuil des audios longs.
+const MEDIUM_SECONDS: f64 = 120.0
+const LONG_SECONDS: f64 = 660.0
+
+pub struct RunState {
+    pub key: str
+    pub engine: str = "crispasr"
+    pub engine_container: str
+    pub dictee: str
+    /// Les services relevés, puis les relevés de mémoire lus : service, instant et octets.
+    pub services: Vec<str> = []
+    pub memory: Shared<Mutex<Vec<(u64, u64, f64)>>>
+    pub phrases: Vec<Vec<u8>> = []
+    pub dialogue_pcm: Vec<u8> = []
+    /// Le dialogue avec la marque de ce lancement : ses envois partagent leurs tâches.
+    pub dialogue: Vec<u8> = []
+    pub rest_text: str = ""
+    pub rest_seconds: f64 = 0.0
+    pub long_pcm: Vec<u8> = []
+}
+
+pub fn run_silence(seconds: f64, rate: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..(rate.to_f64() * seconds).to_u64() * 2 { out.push(0) }
+    out
+}
+
+pub fn run_duration(bytes: u64, rate: u64) -> f64 {
+    bytes.to_f64() / (rate * 2).to_f64()
+}
+
+/// `pcm` suivi d'une marque inaudible et unique : un dixième de seconde de silence, puis 64 échantillons à 0 ou 1.
+pub fn run_mark(pcm: [u8]) -> Vec<u8> needs { std.sys.Random } {
+    let out: Vec<u8> = []
+    out.append_move(pcm.to_vec())
+    out.append_move(run_silence(0.1, SPEECH_RATE))
+    let bits = std.sys.Random.bytes(8) ?? []
+    for index in 0..64u64 {
+        let byte = if index / 8 < bits.len() { bits[index / 8] } else { 0 }
+        out.push(if (byte.to_u64() >> (index % 8)) % 2 == 1 { 1 } else { 0 })
+        out.push(0)
+    }
+    out
+}
+
+/// Le nombre de répétitions d'un PCM de `bytes` octets, séparées par une seconde de silence, pour durer `seconds`.
+pub fn run_repeats(bytes: u64, seconds: f64) -> u64 {
+    let unit = bytes + SPEECH_RATE * 2
+    let wanted = (seconds * (SPEECH_RATE * 2).to_f64()).to_u64()
+    (wanted + unit - 1) / unit
+}
+
+pub fn run_repeat_pcm(pcm: [u8], seconds: f64) -> Vec<u8> {
+    let gap = run_silence(1.0, SPEECH_RATE)
+    let out: Vec<u8> = []
+    for _ in 0..run_repeats(pcm.len, seconds) {
+        out.append_move(pcm.to_vec())
+        out.append_move(gap.clone())
+    }
+    out
+}
+
+pub fn run_wav(pcm: [u8]) -> Vec<u8> fails { RunFail } {
+    match move try pcm_to_wav(pcm, SPEECH_RATE) {
+        .Ok(wav) => move wav,
+        .Err(e) => fail RunFail { message: "ValueError : ${e.message}" },
+    }
+}
+
+/// La fréquence et le PCM16 mono d'un WAV.
+pub fn run_parse_wav(data: [u8]) -> (u64, Vec<u8>) fails { RunFail } {
+    if data.len < 12 || !run_at(data, 0, "RIFF") || !run_at(data, 8, "WAVE") {
+        fail RunFail { message: "réponse qui n'est pas un WAV" }
+    }
+    let rate: u64 = 0
+    let channels: u64 = 0
+    let bits: u64 = 0
+    let pos: u64 = 12
+    while pos + 8 <= data.len {
+        let size = run_le(data, pos + 4, 4)
+        let body = pos + 8
+        if run_at(data, pos, "fmt ") {
+            if body + 16 > data.len { fail RunFail { message: "chunk fmt tronqué" } }
+            channels = run_le(data, body + 2, 2)
+            rate = run_le(data, body + 4, 4)
+            bits = run_le(data, body + 14, 2)
+        } else if run_at(data, pos, "data") {
+            if channels != 1 || bits != 16 {
+                fail RunFail { message: "WAV attendu en mono PCM16, reçu $channels canaux, $bits bits" }
+            }
+            let end = if size < data.len - body { body + size } else { data.len }
+            return (rate, data[body..end].to_vec())
+        }
+        pos = body + size + size % 2
+    }
+    fail RunFail { message: "WAV sans bloc data" }
+}
+
+fn run_at(data: [u8], at: u64, tag: str) -> bool {
+    std.bytes.find(data, at, at + 4, std.bytes.of_str(tag)) == at
+}
+
+fn run_le(data: [u8], at: u64, len: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..len { n += data[at + i].to_u64() << (8 * i) }
+    n
+}
+
+pub fn run_auth(key: str) -> Vec<(str, str)> {
+    [("Authorization", "Bearer $key")]
+}
+
+fn run_boundary() -> str needs { std.sys.Random } {
+    "dictee-integration-${std.enc.hex_str(std.sys.Random.bytes(8) ?? [])}"
+}
+
+/// L'envoi d'un fichier à transcrire, avec ses champs, et la réponse entière.
+pub fn run_transcribe(key: str, fields: [(str, str)], filename: str, wav: [u8], marker: str) -> RunReply
+    needs { RunCall } fails { RunFail } {
+    let boundary = run_boundary()
+    let headers = run_auth(key)
+    headers.push(("Content-Type", "multipart/form-data; boundary=$boundary"))
+    let body = multipart(boundary, fields, filename, "audio/wav", wav)
+    run_request("$RUN_URL$TRANSCRIPTIONS", headers, .Some(body), CALL_SECONDS, marker)?
+}
+
+pub fn RunState.send(state: RunState, model: str, response_format: str, wav: [u8]) -> RunReply
+    needs { RunWorld } fails { RunFail } {
+    run_transcribe(state.key, [("model", model.clone()), ("response_format", response_format.clone())], "audio.wav", wav, "")?
+}
+
+/// La réponse d'une transcription : statut, texte (vide hors 200), durée et instant de fin.
+pub struct RunResult {
+    pub status: u16
+    pub text: str
+    pub seconds: f64
+    pub ended_at: u64
+    pub body: str
+}
+
+pub fn run_result(key: str, model: str, wav: [u8]) -> RunResult needs { RunCall } fails { RunFail } {
+    let start = std.sys.Clock.now()
+    let reply = run_transcribe(key, [("model", model.clone()), ("response_format", "json")], "audio.wav", wav, "")?
+    let ended_at = std.sys.Clock.now()
+    let seconds = run_since(start)
+    if reply.status != 200 {
+        return RunResult { status: reply.status, text: "", seconds, ended_at, body: reply.excerpt() }
+    }
+    let text = text_field(reply.json()?, "text") ?? ""
+    RunResult { status: 200, text, seconds, ended_at, body: "" }
+}
+
+/// Une synthèse réussie ; `speed` est la vitesse écrite en JSON, ou un texte vide.
+pub fn RunState.speak(state: RunState, text: str, voice: str, format: str, speed: str) -> RunReply
+    needs { RunWorld } fails { RunFail } {
+    let extra = if speed.is_empty() { "" } else { ",\"speed\":$speed" }
+    let body = "{\"input\":${std.json.encode(text)},\"voice\":${std.json.encode(voice)},\"response_format\":${std.json.encode(format)}$extra}"
+    let headers = run_auth(state.key)
+    headers.push(("Content-Type", "application/json"))
+    let reply = run_request("$RUN_URL/v1/audio/speech", headers, .Some(std.bytes.of_str(body)), CALL_SECONDS, "")?
+    run_expect(reply.status == 200, "synthèse $format : HTTP ${reply.status} ${reply.excerpt()}")?
+    run_expect(!reply.body.is_empty(), "synthèse $format : réponse vide")?
+    reply
+}
+
+/// Le dialogue avec une marque neuve : son envoi crée une tâche à lui.
+pub fn RunState.fresh_dialogue(state: RunState) -> Vec<u8> needs { std.sys.Random } fails { RunFail } {
+    run_wav(run_mark(state.dialogue_pcm.view_of()).view_of())?
+}
+
+pub fn RunState.medium_wav(state: RunState) -> Vec<u8> needs { std.sys.Random } fails { RunFail } {
+    let pcm = run_repeat_pcm(state.dialogue_pcm.view_of(), MEDIUM_SECONDS)
+    run_wav(run_mark(pcm.view_of()).view_of())?
+}
+
+/// Le dialogue répété assez longtemps pour passer par la place des transcriptions longues, avec une marque neuve.
+pub fn RunState.long_wav(mut state: RunState) -> Vec<u8> needs { std.sys.Random } fails { RunFail } {
+    if state.long_pcm.is_empty() { state.long_pcm = run_repeat_pcm(state.dialogue_pcm.view_of(), LONG_SECONDS) }
+    run_wav(run_mark(state.long_pcm.view_of()).view_of())?
+}
+
+const PHRASE_1: str = "Bonjour, je teste la transcription de Nemotron et de Sortformer ce matin."
+const PHRASE_2: str = "Très bien, parlons maintenant de la synthèse vocale en français."
+
+pub fn run_dialogue_words() -> Vec<str> {
+    run_words("$PHRASE_1 $PHRASE_2")
+}
+
+pub fn run_medium_words(state: RunState) -> Vec<str> {
+    let out: Vec<str> = []
+    for _ in 0..run_repeats(state.dialogue_pcm.len(), MEDIUM_SECONDS) { out.append_move(run_dialogue_words()) }
+    out
+}
+
+/// Le détail des mots retrouvés, et l'échec quand leur part est sous le seuil.
+pub fn run_check_words(expected: [str], text: str) -> str fails { RunFail } {
+    let found = run_found(expected, text)
+    let share = found.to_f64() / expected.len.to_f64()
+    let detail = "$found mots attendus sur ${expected.len} retrouvés (${run_percent(share, 0)}, minimum ${run_percent(MIN_WORDS_FOUND, 0)})"
+    run_expect(share >= MIN_WORDS_FOUND, detail.clone())?
+    detail
+}
+
+/// L'objet d'une tâche, tel que dictee le rend.
+pub struct RunTask {
+    pub id: str
+    pub status: str
+    pub progress: f64
+    pub value: std.json.Value
+}
+
+pub fn run_task_of(value: std.json.Value) -> RunTask {
+    RunTask {
+        id: text_field(value, "id") ?? "",
+        status: text_field(value, "status") ?? "",
+        progress: run_number(sub(value, "progress")) ?? 0.0,
+        value: value.clone(),
+    }
+}
+
+pub fn run_terminal(status: str) -> bool {
+    status == "completed" || status == "failed" || status == "cancelled"
+}
+
+/// La valeur JSON d'un champ, écrite pour un message.
+pub fn RunTask.shown(task: RunTask, key: str) -> str {
+    match sub(task.value, key) {
+        .Null => "None",
+        .Str { value } => value.clone(),
+        other => py_dumps(other),
+    }
+}
+
+/// Lance une tâche avec `background=true` ; la réponse porte l'objet de la tâche, ou l'erreur d'un refus.
+pub fn RunState.background(state: RunState, wav: [u8], response_format: str) -> RunReply
+    needs { RunWorld } fails { RunFail } {
+    let fields: [(str, str); 3] = [("model", "dictee"), ("response_format", response_format.clone()), ("background", "true")]
+    run_transcribe(state.key, fields, "audio.wav", wav, "")?
+}
+
+pub fn RunState.created_task(state: RunState, wav: [u8], response_format: str) -> RunTask
+    needs { RunWorld } fails { RunFail } {
+    let reply = state.background(wav, response_format)?
+    run_expect(reply.status == 200, "background=true : HTTP ${reply.status} ${reply.excerpt()}")?
+    let value = reply.json()?
+    let task = run_task_of(value)
+    run_expect(
+        text_field(value, "object") == .Some("audio.transcription.task") && task.id.starts_with("trn_"),
+        "background=true ne rend pas un objet tâche",
+    )?
+    task
+}
+
+pub fn RunState.task(state: RunState, id: str) -> RunTask needs { RunWorld } fails { RunFail } {
+    let reply = run_request("$RUN_URL$TRANSCRIPTIONS/$id", run_auth(state.key), .None, 30, "")?
+    run_expect(reply.status == 200, "GET $id : HTTP ${reply.status} ${reply.excerpt()}")?
+    run_task_of(reply.json()?)
+}
+
+/// Lit la tâche jusqu'à sa fin ; rend son objet et le nombre de lectures.
+pub fn RunState.wait_task(state: RunState, id: str) -> (RunTask, u64) needs { RunWorld } fails { RunFail } {
+    let deadline = std.sys.Clock.now() + TASK_SECONDS * 1_000_000_000
+    let reads: u64 = 0
+    loop {
+        let task = state.task(id)?
+        reads += 1
+        if run_terminal(task.status) { return (task, reads) }
+        run_expect(
+            std.sys.Clock.now() < deadline,
+            "la tâche $id n'a pas fini en $TASK_SECONDS s (${task.status}, avancement ${task.progress})",
+        )?
+        run_pause(POLL_MS)
+    }
+}
+
+/// Annule celles des tâches qui ne sont pas finies : le ménage d'un contrôle, quelle que soit son issue.
+pub fn RunState.cancel_unfinished(state: RunState, ids: [str]) needs { RunWorld } {
+    for id in ids {
+        let failed = match move try state.task(id) {
+            .Ok(task) => !run_terminal(task.status) && (try run_request("$RUN_URL$TRANSCRIPTIONS/$id/cancel", run_auth(state.key), .Some([]), 30, "")) is .Err(_),
+            .Err(_) => true,
+        }
+        if failed { run_note("ménage : la tâche $id n'a pas pu être relue ni annulée") }
+    }
+}
+
+pub fn run_note(text: str) needs { std.sys.Stdio } {
+    run_say("   $text")
+}
+
+pub fn run_info(text: str) needs { std.sys.Stdio } {
+    run_say("INFO $text")
+}
+
+/// Les lignes du journal `dictee` du conteneur, dans l'ordre, sans celles du serveur HTTP.
+pub fn RunState.dictee_lines(state: RunState) -> Vec<str> needs { RunWorld } fails { RunFail } {
+    let logs = run_command("docker", ["logs", state.dictee.clone()], false)
+    run_expect(logs.code == 0, "docker logs ne rend pas le journal de dictee")?
+    let out: Vec<str> = []
+    for line in "${logs.out}${logs.err}".lines() {
+        if line.contains(" INFO dictee ") { out.push(line.clone()) }
+    }
+    out
+}
+
+/// La valeur du champ `name=` d'une ligne de journal.
+pub fn run_field(line: str, name: str) -> Option<str> {
+    for word in run_split_blanks(line) {
+        if word.starts_with("$name=") && word.len() > name.len() + 1 { return .Some(word[name.len() + 1..].clone()) }
+    }
+    .None
+}
+
+pub fn run_field_or_none(line: str, name: str) -> str {
+    run_field(line, name) ?? "None"
+}
+
+/// Les lignes des requêtes de transcription, une par requête, écrites après la ligne `after`.
+pub fn run_request_lines(lines: [str], after: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in after..lines.len {
+        if lines[i].contains("route=transcriptions") { out.push(lines[i].clone()) }
+    }
+    out
+}
+
+pub fn run_task_lines(lines: [str], after: u64, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in after..lines.len {
+        if lines[i].contains(" task=$id user=") { out.push(lines[i].clone()) }
+    }
+    out
+}
+
+/// La ligne de fin de la tâche, écrite juste après sa fin ; une tâche n'en a qu'une.
+pub fn RunState.task_line(state: RunState, id: str, after: u64) -> str needs { RunWorld } fails { RunFail } {
+    let deadline = std.sys.Clock.now() + LOG_SECONDS * 1_000_000_000
+    loop {
+        let lines = run_task_lines(state.dictee_lines()?.view_of(), after, id)
+        run_expect(lines.len() <= 1, "${lines.len()} lignes de fin pour la tâche $id au lieu d'une")?
+        if lines.len() == 1 { return lines[0].clone() }
+        run_expect(std.sys.Clock.now() < deadline, "aucune ligne de fin pour la tâche $id en $LOG_SECONDS s")?
+        run_pause(POLL_MS)
+    }
+}
+
+/// Vérifie que les dossiers de ces tâches finies ont disparu du conteneur dictee. Une lecture qui échoue fait échouer
+/// le contrôle, pour qu'il ne passe jamais faute d'avoir pu lire le dossier.
+pub fn RunState.expect_folders_gone(state: RunState, ids: [str]) needs { RunWorld } fails { RunFail } {
+    let deadline = std.sys.Clock.now() + LOG_SECONDS * 1_000_000_000
+    loop {
+        let listing = run_command("docker", ["exec", state.dictee.clone(), "ls", "-1", TASKS_DIR], false)
+        run_expect(listing.code == 0, "lecture du dossier des tâches impossible (code ${listing.code})")?
+        let present = run_split_blanks(listing.out)
+        let left: Vec<str> = []
+        for id in ids {
+            if present.contains(id) { left.push(id.clone()) }
+        }
+        if left.is_empty() { return }
+        left.sort()
+        run_expect(std.sys.Clock.now() < deadline, "dossiers de tâche encore présents : ${run_list_repr(left.view_of())}")?
+        run_pause(POLL_MS)
+    }
+}

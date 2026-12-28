@@ -3,7 +3,7 @@
 # reprend les services et les limites de mémoire. La version de CrispASR n'y est pas écrite : elle vient de la variable
 # CRISPASR_VERSION, que `make integration` exige (CRISPASR_VERSION=<version> make integration, avec la valeur du compose
 # de la plateforme). `make integration` demande donc CRISPASR_VERSION, PTTS_MODEL et HF_TOKEN : les deux dernières vont dans
-# le .env que fabrique integration/make-env.sh.
+# le .env que fabrique `make integration` (sous-commande `make-env` de tools).
 
 # La version de CrispASR vient de CRISPASR_VERSION (voir plus haut) : CRISPASR_VERSION=<version> make integration.
 x-crispasr-build: &crispasr-build
@@ -83,7 +83,7 @@ services:
       phonon:
         condition: service_started
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      test: ["CMD", "dictee", "healthcheck"]
       interval: 30s
       timeout: 10s
       retries: 3

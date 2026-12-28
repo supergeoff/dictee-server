@@ -1,0 +1,280 @@
+/// Les contrôles rapides.
+namespace tools
+
+const DIALOGUE_VOICES: [str; 2] = ["Lucien", "Hélène"]
+/// La durée minimale de l'audio du contrôle `stream` : assez long, avec des silences, pour plusieurs morceaux.
+const STREAM_SECONDS: f64 = 30.0
+const SPEED_TOLERANCE: f64 = 0.10
+
+pub fn check_health(state: RunState) -> str needs { RunWorld } fails { RunFail } {
+    let reply = run_request("$RUN_URL/health", run_auth(state.key), .None, 10, "")?
+    run_expect(reply.status == 200, "HTTP ${reply.status}")?
+    "200"
+}
+
+/// La voix du réglage `DEFAULT_VOICE` rend un WAV à 24000 Hz qui dure plus d'une seconde.
+pub fn check_voice(state: RunState) -> str needs { RunWorld } fails { RunFail } {
+    let voice = run_env_value("DEFAULT_VOICE")?
+    let speech = state.speak(PHRASE_1, voice, "wav", "")?
+    let (rate, pcm) = match move try run_parse_wav(speech.body.view_of()) {
+        .Ok(parsed) => move parsed,
+        .Err(e) => fail RunFail { message: "WAV illisible, ${e.message}" },
+    }
+    run_expect(rate == SPEECH_RATE, "$rate Hz au lieu de $SPEECH_RATE Hz")?
+    let seconds = run_duration(pcm.len(), SPEECH_RATE)
+    run_expect(seconds > 1.0, "${fixed(seconds, 1)} s d'audio seulement, il en faut plus d'une seconde")?
+    "WAV à $rate Hz, ${fixed(seconds, 1)} s d'audio, réponse entière en ${fixed(speech.elapsed_s, 1)} s"
+}
+
+/// Synthétise les deux phrases en wav, puis assemble le dialogue avec une seconde de silence et la marque du lancement.
+pub fn check_synthesis(mut state: RunState) -> str needs { RunWorld } fails { RunFail } {
+    let parts: Vec<str> = []
+    state.phrases = []
+    for i in 0..2u64 {
+        let index = i + 1
+        let voice: str = DIALOGUE_VOICES[i].clone()
+        let speech = state.speak(if i == 0 { PHRASE_1 } else { PHRASE_2 }, voice, "wav", "")?
+        run_expect(run_has(speech.body[0..std.num.min(4, speech.body.len())], "RIFF"), "phrase $index ($voice) : la réponse ne commence pas par RIFF")?
+        let (rate, pcm) = match move try run_parse_wav(speech.body.view_of()) {
+            .Ok(parsed) => move parsed,
+            .Err(e) => fail RunFail { message: "phrase $index ($voice) : WAV illisible, ${e.message}" },
+        }
+        run_expect(rate == SPEECH_RATE, "phrase $index ($voice) : $rate Hz au lieu de $SPEECH_RATE Hz")?
+        let seconds = run_duration(pcm.len(), SPEECH_RATE)
+        run_expect(seconds > 1.0, "phrase $index ($voice) : ${fixed(seconds, 1)} s d'audio seulement")?
+        state.phrases.push(move pcm)
+        parts.push("$voice ${fixed(seconds, 1)} s d'audio, RIFF à $rate Hz")
+        if i == 0 {
+            run_info("première phrase : premier octet après ${fixed(speech.first_s ?? 0.0, 1)} s, réponse entière en ${fixed(speech.elapsed_s, 1)} s (critère de la spec : moins de 2 s sur le VPS, ici une indication)")
+        }
+    }
+    let pcm: Vec<u8> = state.phrases[0].clone()
+    pcm.append_move(run_silence(1.0, SPEECH_RATE))
+    pcm.append_move(state.phrases[1].clone())
+    state.dialogue_pcm = move pcm
+    state.dialogue = state.fresh_dialogue()?
+    let _ = try std.sys.Fs.write(".integration/dictee-dialogue.wav", state.dialogue)
+    "${std.text.join(parts, ", ")}, dialogue de ${fixed(run_duration(state.dialogue_pcm.len(), SPEECH_RATE), 1)} s"
+}
+
+fn run_refused(status: u16, body: str) -> RunFail {
+    let kind = match status {
+        400 => "BadRequestError",
+        401 => "AuthenticationError",
+        403 => "PermissionDeniedError",
+        404 => "NotFoundError",
+        429 => "RateLimitError",
+        _ => if status >= 500 { "InternalServerError" } else { "APIStatusError" },
+    }
+    RunFail { message: "$kind : Error code: $status - $body" }
+}
+
+pub fn check_transcription(mut state: RunState) -> str needs { RunWorld } fails { RunFail } {
+    let fields: [(str, str); 2] = [("model", "dictee"), ("response_format", "json")]
+    let reply = run_transcribe(state.key, fields, "dialogue.wav", state.dialogue.view_of(), "")?
+    if reply.status != 200 { fail run_refused(reply.status, reply.text()) }
+    state.rest_seconds = reply.elapsed_s
+    state.rest_text = text_field(reply.json()?, "text") ?? ""
+    run_note("transcription : ${state.rest_text}")
+    let detail = run_check_words(run_dialogue_words().view_of(), state.rest_text)?
+    "$detail, ${fixed(state.rest_seconds, 1)} s"
+}
+
+/// La langue rendue est celle de la requête, `und` sans langue, et les mots attendus s'y trouvent dans les deux cas.
+pub fn check_language(state: RunState) -> str needs { RunWorld } fails { RunFail } {
+    let parts: Vec<str> = []
+    let expected = run_dialogue_words()
+    for pair in [("sans langue", "und"), ("language=fr", "fr")] {
+        let label: str = pair.0.clone()
+        let language: str = pair.1.clone()
+        let fields: Vec<(str, str)> = [("model", "dictee"), ("response_format", "verbose_json")]
+        if language == "fr" { fields.push(("language", "fr")) }
+        let reply = run_transcribe(state.key, fields.view_of(), "audio.wav", state.fresh_dialogue()?.view_of(), "")?
+        run_expect(reply.status == 200, "$label : HTTP ${reply.status} ${reply.excerpt()}")?
+        let body = reply.json()?
+        let got = match text_field(body, "language") {
+            .Some(value) => py_repr(value),
+            .None => "None",
+        }
+        run_expect(got == py_repr(language), "$label : langue $got au lieu de ${py_repr(language)}")?
+        let found = run_found(expected.view_of(), text_field(body, "text") ?? "")
+        let share = found.to_f64() / expected.len().to_f64()
+        run_expect(share >= MIN_WORDS_FOUND, "$label : $found mots attendus sur ${expected.len()} (${run_percent(share, 0)})")?
+        parts.push("$label : $language, $found mots sur ${expected.len()}")
+    }
+    std.text.join(parts, ", ")
+}
+
+/// Les personnes d'un dialogue à deux voix, dans trois formats. Les trois requêtes envoient le même audio : la première
+/// crée la tâche, les deux autres la rejoignent, et la tâche passe en une seule requête au moteur (`chunks=-`).
+pub fn check_diarize(state: RunState) -> str needs { RunWorld } fails { RunFail } {
+    let wav = state.fresh_dialogue()?
+    let before = state.dictee_lines()?.len()
+    let reply = state.send("dictee-diarize", "diarized_json", wav.view_of())?
+    run_expect(reply.status == 200, "diarized_json : HTTP ${reply.status} ${reply.excerpt()}")?
+    let segments = run_list(sub(reply.json()?, "segments"))
+    let speakers: Vec<str> = []
+    for segment in segments {
+        let speaker = text_field(segment, "speaker") ?? ""
+        if !speakers.contains(speaker) { speakers.push(speaker) }
+    }
+    speakers.sort()
+    run_expect(
+        speakers.len() == 2 && speakers[0] == "A" && speakers[1] == "B",
+        "locuteurs ${run_list_repr(speakers.view_of())} sur ${segments.len()} segments au lieu de ['A', 'B']",
+    )?
+    let vtt = state.send("dictee-diarize", "vtt", wav.view_of())?
+    run_expect(vtt.status == 200, "vtt : HTTP ${vtt.status} ${vtt.excerpt()}")?
+    run_expect(vtt.text().contains("<v A>") && vtt.text().contains("<v B>"), "le VTT ne porte pas les balises <v A> et <v B>")?
+    let srt = state.send("dictee-diarize", "srt", wav.view_of())?
+    run_expect(srt.status == 200, "srt : HTTP ${srt.status} ${srt.excerpt()}")?
+    run_expect(srt.text().starts_with("1\n"), "le SRT commence par ${py_repr(chars_prefix(srt.text(), 10))} au lieu de '1\\n'")?
+    let requests = run_request_lines(state.dictee_lines()?.view_of(), before)
+    let served: Vec<str> = []
+    for line in requests { served.push(run_field_or_none(line, "task")) }
+    run_expect(
+        served.len() == 3 && served[0] == served[1] && served[0] == served[2] && served[0] != "-",
+        "les trois requêtes ont servi les tâches ${run_list_repr(served.view_of())} au lieu d'une seule",
+    )?
+    let line = state.task_line(served[0], before)?
+    let mode = run_field_or_none(line, "mode")
+    let chunks = run_field_or_none(line, "chunks")
+    run_expect(
+        mode == "diarize" && chunks == "-",
+        "la tâche porte mode=$mode chunks=$chunks au lieu de mode=diarize chunks=- (une seule requête au moteur)",
+    )?
+    "${segments.len()} segments, locuteurs A et B, VTT avec <v A> et <v B>, SRT qui commence par 1 ; une seule tâche pour les trois formats, en une requête au moteur (chunks=-)"
+}
+
+/// Ce qu'un flux `stream=true` a rendu : les deltas, le texte de `done` et les délais depuis la requête.
+pub struct RunStreamed {
+    pub deltas: Vec<str>
+    pub done: Option<str>
+    pub first_delta: f64
+    pub seconds: f64
+}
+
+/// Les événements d'un flux de transcription.
+pub fn run_stream_events(body: str) -> (Vec<str>, Option<str>) {
+    let deltas: Vec<str> = []
+    let done: Option<str> = .None
+    for line in body.lines() {
+        if !line.starts_with("data:") { continue }
+        let .Some(event) = parse_json(line[5..].trim()) else { continue }
+        match kind_of(event) {
+            "transcript.text.delta" => deltas.push(text_field(event, "delta") ?? ""),
+            "transcript.text.done" => done = text_field(event, "text"),
+            _ => {},
+        }
+    }
+    (deltas, done)
+}
+
+pub fn run_stream(key: str, filename: str, wav: [u8]) -> RunStreamed needs { RunWorld } fails { RunFail } {
+    let fields: [(str, str); 3] = [("model", "dictee"), ("response_format", "json"), ("stream", "true")]
+    let reply = run_transcribe(key, fields, filename, wav, "transcript.text.delta")?
+    if reply.status != 200 { fail run_refused(reply.status, reply.text()) }
+    let (deltas, done) = run_stream_events(reply.text())
+    RunStreamed { deltas, done, first_delta: reply.marked_s ?? 0.0, seconds: reply.elapsed_s }
+}
+
+/// Un fichier de plus de 30 s avec des silences rend plusieurs deltas, dont la concaténation redonne le texte final.
+pub fn check_stream(state: RunState) -> str needs { RunWorld } fails { RunFail } {
+    let pcm = run_repeat_pcm(state.dialogue_pcm.view_of(), STREAM_SECONDS)
+    let seconds = run_duration(pcm.len(), SPEECH_RATE)
+    run_expect(seconds > 30.0, "audio de ${fixed(seconds, 1)} s seulement")?
+    let streamed = run_stream(state.key, "stream.wav", run_wav(run_mark(pcm.view_of()).view_of())?.view_of())?
+    let .Some(done) = streamed.done else { fail RunFail { message: "aucun événement transcript.text.done" } }
+    run_expect(!streamed.deltas.is_empty(), "aucun événement transcript.text.delta")?
+    let count = streamed.deltas.len()
+    run_expect(count >= 2, "$count delta seulement pour ${fixed(seconds, 0)} s d'audio")?
+    let joined = std.text.join(streamed.deltas.clone(), "")
+    run_expect(
+        run_squeeze(joined) == run_squeeze(done),
+        "les deltas mis bout à bout ${py_repr(joined)} diffèrent du texte final ${py_repr(done)}",
+    )?
+    "$count deltas pour ${fixed(seconds, 0)} s d'audio, dont la concaténation égale le texte de transcript.text.done aux espaces près ; premier delta après ${fixed(streamed.first_delta, 1)} s, fin après ${fixed(streamed.seconds, 1)} s"
+}
+
+pub fn check_clean(state: RunState) -> str needs { RunWorld } fails { RunFail } {
+    let result = run_result(state.key, "dictee-clean", state.dialogue.view_of())?
+    run_expect(result.status == 200, "HTTP ${result.status} ${result.body}")?
+    run_expect(
+        result.text == state.rest_text,
+        "${py_repr(result.text)} au lieu du texte de `dictee` ${py_repr(state.rest_text)}",
+    )?
+    "200 et le même texte que dictee, en ${fixed(result.seconds, 1)} s"
+}
+
+/// Le début de chaque format de synthèse ; le `pcm` n'a pas de signature.
+pub fn run_signatures(format: str) -> Vec<Vec<u8>> {
+    match format {
+        "mp3" => [[73, 68, 51], [255, 251], [255, 243]],
+        "opus" => [[79, 103, 103, 83]],
+        "aac" => [[255, 241], [255, 249]],
+        _ => [[102, 76, 97, 67]],
+    }
+}
+
+pub fn run_signed(data: [u8], format: str) -> bool fails { RunFail } {
+    let magics = run_signatures(format)
+    for magic in magics {
+        if data.len >= magic.len() && std.bytes.find(data, 0, magic.len(), magic.view_of()) == 0 { return true }
+    }
+    let shown: Vec<str> = []
+    for magic in magics { shown.push(run_bytes_repr(magic.view_of())) }
+    let tuple = if shown.len() == 1 { "(${shown[0]},)" } else { "(${std.text.join(shown, ", ")})" }
+    let head = data[0..std.num.min(4, data.len)]
+    fail RunFail { message: "$format : commence par ${run_bytes_repr(head)}, attendu l'un de $tuple" }
+}
+
+pub fn check_formats(state: RunState) -> str needs { RunWorld } fails { RunFail } {
+    let voice: str = DIALOGUE_VOICES[0].clone()
+    for format in ["mp3", "opus", "aac", "flac"] {
+        let speech = state.speak(PHRASE_2, voice, format, "")?
+        let _ = run_signed(speech.body.view_of(), format)?
+    }
+    // Deux phrases pour la comparaison des vitesses : la durée d'une synthèse varie d'un appel à l'autre.
+    let both = "$PHRASE_1 $PHRASE_2"
+    let normal = state.speak(both, voice, "pcm", "")?.body.len()
+    let fast = state.speak(both, voice, "pcm", "2.0")?.body.len()
+    run_expect(normal > 0 && normal % 2 == 0, "pcm : $normal octets")?
+    let half = normal.to_f64() / 2.0
+    let apart = fast.to_f64() - half
+    let gap = (if apart < 0.0 { 0.0 - apart } else { apart }) / half
+    let detail = "à vitesse 2 le pcm fait $fast octets pour ${fixed(half, 0)} attendus (${run_percent(gap, 1)} d'écart, tolérance ${run_percent(SPEED_TOLERANCE, 0)})"
+    run_expect(gap <= SPEED_TOLERANCE, detail.clone())?
+    "signatures mp3, opus, aac et flac conformes, pcm de $normal octets ; $detail"
+}
+
+/// Un réglage de dictee lu dans l'environnement ou le `.env`, ou sa valeur par défaut.
+pub fn run_setting(name: str, default: f64) -> f64 needs { std.sys.Env, std.sys.Fs } fails { RunFail } {
+    let text = match move try run_env_value(name) {
+        .Ok(value) => value.clone(),
+        .Err(_) => return default,
+    }
+    let .Ok(value) = try std.num.parse_f64(text) else { fail RunFail { message: "ValueError : $name illisible" } }
+    value
+}
+
+/// Une tâche lancée avec `background=true`, lue par `GET` jusqu'à `completed`, puis son `output` en SRT.
+pub fn check_background(state: RunState) -> str needs { RunWorld } fails { RunFail } {
+    let created = state.created_task(state.fresh_dialogue()?.view_of(), "srt")?
+    let ids: [str; 1] = [created.id.clone()]
+    defer state.cancel_unfinished(ids)
+    run_expect(
+        (created.status == "queued" || created.status == "in_progress") && sub(created.value, "output") is .Null,
+        "la réponse de background=true porte le statut ${created.status} et un output ${created.shown("output")}",
+    )?
+    let (task, reads) = state.wait_task(created.id)?
+    run_expect(task.status == "completed", "la tâche finit en ${task.status} : ${task.shown("error")}")?
+    let output = text_field(task.value, "output") ?? ""
+    run_expect(output.starts_with("1\n"), "output en SRT attendu, reçu ${py_repr(chars_prefix(task.shown("output"), 40))}")?
+    let detail = run_check_words(run_dialogue_words().view_of(), output)?
+    run_expect(task.progress == 1.0, "avancement final ${task.shown("progress")} au lieu de 1")?
+    let retention = run_setting("TASK_RETENTION_HOURS", 24.0)? * 3600.0
+    let kept = (run_number(sub(task.value, "expires_at")) ?? 0.0) - (run_number(sub(task.value, "completed_at")) ?? 0.0)
+    run_expect(kept == retention, "le résultat expire ${fixed(kept, 0)} s après la fin au lieu de ${fixed(retention, 0)} s")?
+    state.expect_folders_gone(ids)?
+    "réponse immédiate en ${created.status}, $reads lectures par GET jusqu'à completed, output en SRT ($detail), résultat gardé ${fixed(kept / 3600.0, 0)} h, dossier de l'audio effacé"
+}

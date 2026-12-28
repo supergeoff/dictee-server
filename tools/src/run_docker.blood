@@ -1,0 +1,106 @@
+/// La mémoire et le CPU des conteneurs, lus par `docker stats`.
+namespace tools
+
+const BUSY_CPU: f64 = 50.0
+const IDLE_CPU: f64 = 10.0
+
+/// Une taille de `docker stats` (`1.2GiB`, `512MiB`) en octets.
+pub fn run_parse_size(text: str) -> Option<f64> {
+    let trimmed: str = text.trim()
+    let digits: u64 = 0
+    while digits < trimmed.len() && ((trimmed.byte(digits) >= '0' && trimmed.byte(digits) <= '9') || trimmed.byte(digits) == '.') {
+        digits += 1
+    }
+    let .Ok(number) = try std.num.parse_f64(trimmed[0..digits]) else { return .None }
+    let unit = std.text.ascii_lower_str(trimmed[digits..].trim())
+    let factor: f64 = match unit {
+        "b" => 1.0,
+        "kb" => 1e3,
+        "mb" => 1e6,
+        "gb" => 1e9,
+        "tb" => 1e12,
+        "kib" => 1024.0,
+        "mib" => 1048576.0,
+        "gib" => 1073741824.0,
+        "tib" => 1099511627776.0,
+        _ => return .None,
+    }
+    .Some(number * factor)
+}
+
+/// Relève toutes les 2 s la mémoire des conteneurs, jusqu'à l'annulation de la tâche.
+pub fn run_sample(containers: Vec<str>, memory: Shared<Mutex<Vec<(u64, u64, f64)>>>)
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        let started = std.sys.Clock.now()
+        for i in 0..containers.len() {
+            let stats = run_command("docker", ["stats", "--no-stream", "--format", "{{.MemUsage}}", containers[i].clone()], false)
+            let used: str = stats.out[0..stats.out.find("/") ?? stats.out.len()].clone()
+            if stats.code == 0 && run_parse_size(used) is .Some(size) {
+                Shared.with_mutex(memory) { mut all => all.push((i, started, size)) }
+            }
+        }
+        let spent = (std.sys.Clock.now() - started) / 1_000_000
+        if spent < 2000 { run_pause(2000 - spent) }
+    }
+}
+
+pub fn run_memory_limit(service: str) -> f64 {
+    if service == "phonon" { 768.0 * 1048576.0 } else { 3.0 * 1073741824.0 }
+}
+
+/// Le pic en octets des relevés du service numéro `index` depuis l'instant `since`, ou `None` sans relevé.
+pub fn run_peak_of(samples: [(u64, u64, f64)], index: u64, since: u64) -> Option<f64> {
+    let best: Option<f64> = .None
+    for sample in samples {
+        if sample.0 == index && sample.1 >= since && (best is .None || sample.2 > (best ?? 0.0)) { best = .Some(sample.2) }
+    }
+    best
+}
+
+pub fn RunState.peak(state: RunState, service: str, since: u64) -> Option<f64> {
+    let index = state.services.len()
+    for i in 0..state.services.len() {
+        if state.services[i] == service { index = i }
+    }
+    Shared.with_mutex(state.memory) { mut all => run_peak_of(all.view_of(), index, since) }
+}
+
+pub fn run_peaks(state: RunState) -> str {
+    let parts: Vec<str> = []
+    for i in 0..state.services.len() {
+        let service = state.services[i].clone()
+        let text = match state.peak(service, 0) {
+            .Some(peak) => "${fixed(peak / 1048576.0, 0)} Mio",
+            .None => "inconnu",
+        }
+        parts.push("$service $text (limite ${fixed(run_memory_limit(service) / 1048576.0, 0)} Mio)")
+    }
+    "pic de mémoire sur tout le script : ${std.text.join(parts, ", ")}"
+}
+
+/// Le CPU d'un conteneur en pourcents d'un cœur.
+pub fn run_cpu(container: str) -> f64 needs { std.sys.Process } fails { RunFail } {
+    let stats = run_command("docker", ["stats", "--no-stream", "--format", "{{.CPUPerc}}", container.clone()], false)
+    let text: str = stats.out.trim().replace("%", "")
+    let .Ok(value) = try std.num.parse_f64(text) else { fail RunFail { message: "docker stats ne rend pas le CPU" } }
+    run_expect(stats.code == 0, "docker stats ne rend pas le CPU")?
+    value
+}
+
+/// Attend que le CPU du moteur de transcription retombe deux relevés de suite : un contrôle qui part sur un moteur
+/// encore occupé mesurerait autre chose que ce qu'il dit.
+pub fn run_wait_idle(state: RunState) needs { RunWorld } fails { RunFail } {
+    let started = std.sys.Clock.now()
+    let calm: u64 = 0
+    let last: f64 = 0.0
+    while run_since(started) < 90.0 {
+        last = run_cpu(state.engine_container)?
+        calm = if last < IDLE_CPU { calm + 1 } else { 0 }
+        if calm == 2 { return }
+    }
+    fail RunFail {
+        message: "${state.engine} ne retombe pas sous ${fixed(IDLE_CPU, 0)} % de CPU en 90 s (dernier relevé ${fixed(last, 0)} %)",
+    }
+}

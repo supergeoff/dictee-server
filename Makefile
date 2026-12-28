@@ -1,17 +1,7 @@
 # `docker compose` (plugin) ou `docker-compose` (binaire seul) selon ce que la machine fournit.
 COMPOSE ?= $(shell docker compose version >/dev/null 2>&1 && echo "docker compose" || echo "docker-compose")
-COMPOSE_FILES = -f compose.integration.yaml
 
-.PHONY: check-crispasr-version check-s2s-version down integration s2s-check test
-
-.env:
-	sh integration/make-env.sh > .env
-
-# La version de CrispASR n'est écrite nulle part dans ce dépôt : elle vient du compose de la plateforme, seule source.
-# On la donne à chaque lancement qui construit l'image : CRISPASR_VERSION=<version> make integration.
-# Le contrôle teste la variable d'environnement, celle que compose reçoit.
-check-crispasr-version:
-	@test -n "$$CRISPASR_VERSION" || { echo "CRISPASR_VERSION est requise : la valeur de CRISPASR_VERSION dans les args du compose dictee de la plateforme (CRISPASR_VERSION=<version> make integration)" >&2; exit 1; }
+.PHONY: check-s2s-version down integration s2s-check test
 
 check-s2s-version:
 	@test -n "$(S2S_REF)" || { echo "S2S_REF est requise : la valeur de S2S_REF dans les args du compose dictee de la plateforme (S2S_REF=<ref> make s2s-check)" >&2; exit 1; }
@@ -30,7 +20,7 @@ s2s-check: check-s2s-version
 	docker run --rm conversation-gate-check
 
 down:
-	$(COMPOSE) $(COMPOSE_FILES) down
+	COMPOSE="$(COMPOSE)" blood run tools.main -- down
 
 # Lance pytest dans l'image Docker : ffmpeg n'est pas installé sur le Mac et la CI utilise les mêmes commandes.
 # ARGS est passé à pytest, avec des chemins relatifs à dictee/ : make test ARGS="tests/test_audio.py::test_name".
@@ -39,17 +29,9 @@ test:
 	docker build --target test -t dictee-test dictee
 	docker run --rm dictee-test uv run --frozen pytest -q $(ARGS)
 
-# Demande CRISPASR_VERSION, PTTS_MODEL (hf://gradium/phonon-40m-fr@<commit>) et HF_TOKEN : les deux dernières
-# sont lues par integration/make-env.sh, qui fabrique le .env, et l'échec de cette cible .env arrête tout avant le démarrage.
-# Lance la stack complète avec les vrais modèles, attend /health (300 s au plus), puis joue integration/run.py.
-# La stack reste démarrée à la fin : `make down` l'arrête. Le script reçoit le binaire compose du Makefile.
-# Pour rejouer un seul contrôle sur la stack démarrée : uv run --script integration/run.py --only hangup (--help).
-integration: check-crispasr-version .env
-	$(COMPOSE) $(COMPOSE_FILES) up -d --build
-	@echo "Attente de dictee sur /health (300 s au plus)..."
-	@waited=0; \
-	until curl -fs -o /dev/null http://127.0.0.1:18000/health; do \
-		if [ $$waited -ge 300 ]; then echo "dictee ne répond pas sur /health après 300 s" >&2; exit 1; fi; \
-		sleep 2; waited=$$((waited + 2)); \
-	done
-	COMPOSE="$(COMPOSE)" uv run --script integration/run.py
+# Demande CRISPASR_VERSION, la valeur du compose de la plateforme (CRISPASR_VERSION=<version> make integration), et, sans .env,
+# PTTS_MODEL (hf://gradium/phonon-40m-fr@<commit>) et HF_TOKEN. Lance la stack complète avec les vrais modèles, attend
+# /health (300 s au plus), puis joue les contrôles. La stack reste démarrée à la fin : `make down` l'arrête.
+# Pour rejouer un seul contrôle sur la stack démarrée : blood run tools.main -- run --only hangup (--help).
+integration:
+	COMPOSE="$(COMPOSE)" blood run tools.main -- integration

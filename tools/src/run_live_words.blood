@@ -1,0 +1,414 @@
+/// Mesure combien de mots la dictée en direct de CrispASR rend par rapport à une transcription hors direct.
+///
+/// `live-words --audio extrait.wav --model parakeet.gguf [--command "docker run --rm -i … crispasr"] [--threads 4]
+/// [--language fr] [--stream-length MS] [--stream-step MS] [--verbose]` lance CrispASR par la commande donnée. Le dossier
+/// de l'audio doit être monté au même chemin dans le conteneur.
+///
+/// La passe en direct envoie le PCM16 16 kHz par morceaux de 100 ms cadencés sur l'horloge : du silence au rythme réel
+/// précède l'audio jusqu'au premier événement de CrispASR, et 2 s de silence le suivent. La sortie est faite de lignes
+/// `clé=valeur` sans texte transcrit. Le code vaut 0 quand `ratio` atteint 0,95, 1 sinon, et 2 quand une commande échoue.
+namespace tools
+
+const ENOUGH: f64 = 0.95
+const CHUNK_NS: u64 = 100_000_000
+const CHUNK_BYTES: u64 = 3200
+pub const LOAD_SECONDS: f64 = 120.0
+const TAIL_CHUNKS: u64 = 20
+
+/// Les arguments de `live-words`.
+pub struct RunLiveArgs {
+    pub audio: str = ""
+    pub model: str = ""
+    pub command: str = "crispasr"
+    pub threads: str = "4"
+    pub language: str = "fr"
+    pub length: str = ""
+    pub step: str = ""
+    pub verbose: bool = false
+}
+
+pub fn run_live_args(args: [str]) -> RunLiveArgs fails { RunFail } {
+    let out = RunLiveArgs {}
+    let i: u64 = 0
+    while i < args.len {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "--verbose" {
+            out.verbose = true
+            continue
+        }
+        let cut = arg.find("=") ?? arg.len()
+        let name: str = arg[0..cut].clone()
+        let known: Vec<str> = ["--audio", "--model", "--command", "--threads", "--language", "--stream-length", "--stream-step"]
+        if !known.contains(name) {
+            fail RunFail { message: "unrecognized arguments: $arg" }
+        }
+        let value = ""
+        if cut < arg.len() {
+            value = arg[cut + 1..].clone()
+        } else {
+            run_expect(i < args.len, "argument $name: expected one argument")?
+            value = args[i].clone()
+            i += 1
+        }
+        if name == "--threads" || name == "--stream-length" || name == "--stream-step" {
+            let parsed: Option<i64> = try std.num.parse_i64(value.trim())
+            let .Some(number) = parsed else {
+                fail RunFail { message: "argument $name: invalid int value: ${py_repr(value)}" }
+            }
+            value = "$number"
+        }
+        match name {
+            "--audio" => out.audio = value,
+            "--model" => out.model = value,
+            "--command" => out.command = value,
+            "--threads" => out.threads = value,
+            "--language" => out.language = value,
+            "--stream-length" => out.length = value,
+            _ => out.step = value,
+        }
+    }
+    let missing: Vec<str> = []
+    if out.audio.is_empty() { missing.push("--audio") }
+    if out.model.is_empty() { missing.push("--model") }
+    run_expect(missing.is_empty(), "the following arguments are required: ${std.text.join(missing, ", ")}")?
+    out
+}
+
+/// Découpe une ligne de commande en mots, avec les guillemets et les échappements d'un shell.
+pub fn run_shell_split(text: str) -> Vec<str> fails { RunFail } {
+    let out: Vec<str> = []
+    let word = ""
+    let open = false
+    let quote: u32 = 0
+    let escaped = false
+    for c: u32 in text.chars() {
+        if escaped {
+            // Entre guillemets, la barre oblique n'échappe que le guillemet et elle-même.
+            if quote == 34 && c != 34 && c != 92 { word.push_scalar(92) }
+            word.push_scalar(c)
+            escaped = false
+        } else if c == 92 && quote != 39 {
+            escaped = true
+            open = true
+        } else if quote != 0 {
+            if c == quote { quote = 0 } else { word.push_scalar(c) }
+        } else if c == 34 || c == 39 {
+            quote = c
+            open = true
+        } else if c == 32 || c == 9 || c == 10 || c == 13 {
+            if open { out.push(word.clone()) }
+            word = ""
+            open = false
+        } else {
+            word.push_scalar(c)
+            open = true
+        }
+    }
+    run_expect(quote == 0, "No closing quotation")?
+    run_expect(!escaped, "No escaped character")?
+    if open { out.push(word) }
+    out
+}
+
+/// Le percentile par interpolation linéaire ; 0 pour une liste vide.
+pub fn run_percentile(values: [f64], fraction: f64) -> f64 {
+    if values.len == 0 { return 0.0 }
+    let ordered: Vec<f64> = []
+    for value in values {
+        let at: u64 = 0
+        while at < ordered.len() && ordered[at] <= value { at += 1 }
+        let _ = try ordered.insert(at, value)
+    }
+    let position = (ordered.len() - 1).to_f64() * fraction
+    let low = position.to_u64()
+    let high = std.num.min(low + 1, ordered.len() - 1)
+    ordered[low] + (ordered[high] - ordered[low]) * (position - low.to_f64())
+}
+
+/// Ce que la passe en direct rassemble des événements de CrispASR.
+pub struct RunHeard {
+    /// Les mots du dernier texte final de chaque prise de parole.
+    pub finals: Vec<(str, u64)> = []
+    pub partial_delays: Vec<f64> = []
+    pub final_delays: Vec<f64> = []
+}
+
+/// L'objet d'une ligne d'événement, ou `None` si ce n'est pas un objet JSON avec un type texte.
+pub fn run_parse_event(line: str) -> Option<std.json.Value> {
+    let .Some(event) = parse_json(line) else { return .None }
+    if text_field(event, "type") is .None { return .None }
+    .Some(move event)
+}
+
+/// Range un événement arrivé `arrival` secondes après le début de l'audio. Son délai est son arrivée moins l'instant
+/// d'audio `t1` qu'il couvre, silence d'amorce de durée `lead_in` retranché ; sans `t1` après l'amorce, il est ignoré.
+pub fn RunHeard.take(mut heard: RunHeard, event: std.json.Value, arrival: f64, lead_in: f64) {
+    let .Some(t1) = run_number(sub(event, "t1")) else { return }
+    if t1 <= lead_in { return }
+    let delay = arrival - (t1 - lead_in)
+    let kind = kind_of(event)
+    if kind == "partial" { heard.partial_delays.push(delay) }
+    if kind != "final" { return }
+    let position = heard.final_delays.len()
+    heard.final_delays.push(delay)
+    let key = match field(event, "utterance_id") {
+        .Some(id) => py_dumps(id),
+        .None => "sans-id-$position",
+    }
+    let count = run_split_blanks(text_field(event, "text") ?? "").len()
+    for i in 0..heard.finals.len() {
+        if heard.finals[i].0 == key {
+            heard.finals[i] = (key, count)
+            return
+        }
+    }
+    heard.finals.push((key, count))
+}
+
+struct RunStream {
+    child: std.sys.IoChild
+    lines: std.bytes.Bytes
+    events: Vec<(u64, std.json.Value)> = []
+    ended: bool = false
+}
+
+/// Lit la sortie de CrispASR pendant `wait_ns` au plus et date les événements complets.
+fn RunStream.read(mut s: RunStream, wait_ns: u64) needs { std.sys.Clock, std.tasks.Tasks } {
+    if s.ended {
+        run_pause(wait_ns / 1_000_000)
+        return
+    }
+    match move try s.child.read_stdout_within(mut s.lines, wait_ns) {
+        .Ok(n) => s.ended = n == 0,
+        .Err(e) => { if !(e.kind is .TimedOut) { s.ended = true } },
+    }
+    let now = std.sys.Clock.now()
+    loop {
+        let size = s.lines.len()
+        let at = std.bytes.find(s.lines.view_of(), 0, size, b"\n")
+        if at >= size && (!s.ended || size == 0) { break }
+        let text = std.text.from_utf8_lossy(s.lines.view_range(0, std.num.min(at, size)))
+        s.lines.consume(std.num.min(at + 1, size))
+        if run_parse_event(text) is .Some(event) { s.events.push((now, event.clone())) }
+    }
+}
+
+/// Envoie un morceau à l'instant `instant`, en lisant la sortie en attendant.
+fn RunStream.send_at(mut s: RunStream, instant: u64, chunk: [u8]) needs { std.sys.Clock, std.tasks.Tasks } fails { RunFail } {
+    while std.sys.Clock.now() < instant { s.read(instant - std.sys.Clock.now()) }
+    let sent: u64 = 0
+    while sent < chunk.len {
+        match move try s.child.write_some(chunk[sent..chunk.len]) {
+            .Ok(n) => sent += n,
+            .Err(e) => {
+                run_expect(e.kind is .WouldBlock, "CrispASR a fermé son entrée avant la fin de l'envoi")?
+                s.read(10_000_000)
+            },
+        }
+    }
+}
+
+fn run_exit_code(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "$code",
+        .Signal { number } => "-$number",
+        .Unknown => "?",
+    }
+}
+
+/// La durée de l'envoi et celle de l'amorce, en secondes.
+struct RunTimes {
+    wall: f64
+    lead_in: f64
+}
+
+/// Envoie l'amorce, l'audio et la queue de silence, puis lit la sortie jusqu'à sa fin.
+fn RunStream.play(mut s: RunStream, pcm: [u8], mut heard: RunHeard, load_seconds: f64) -> RunTimes
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { RunFail } {
+    let silence: Vec<u8> = run_silence(0.1, 16000)
+    let origin = std.sys.Clock.now()
+    let sent: u64 = 0
+    // Le premier événement prouve que le modèle est chargé.
+    while s.events.is_empty() {
+        let exited = s.child.try_wait() ?? .None
+        if exited is .Some(exit) {
+            fail RunFail { message: "CrispASR s'est arrêté avant son premier événement (${run_exit_code(exit)})" }
+        }
+        run_expect(
+            run_since(origin) <= load_seconds,
+            "aucun événement de CrispASR en ${fixed(load_seconds, 0)} s : le modèle ne se charge pas",
+        )?
+        s.send_at(origin + sent * CHUNK_NS, silence.view_of())?
+        sent += 1
+    }
+    let lead_in = sent.to_f64() / 10.0
+    let start = std.sys.Clock.now()
+    let index: u64 = 0
+    let at: u64 = 0
+    while at < pcm.len {
+        let end = std.num.min(pcm.len, at + CHUNK_BYTES)
+        s.send_at(start + index * CHUNK_NS, pcm[at..end])?
+        at = end
+        index += 1
+    }
+    for _ in 0..TAIL_CHUNKS {
+        s.send_at(start + index * CHUNK_NS, silence.view_of())?
+        index += 1
+    }
+    s.child.close_stdin()
+    while !s.ended { s.read(1_000_000_000) }
+    let wall = run_since(start)
+    for event in s.events {
+        let arrival = (event.0.to_f64() - start.to_f64()) / 1e9
+        heard.take(event.1, arrival, lead_in)
+    }
+    RunTimes { wall, lead_in }
+}
+
+fn run_crispasr_command(words: [str], move more: Vec<str>) -> std.sys.Command fails { RunFail } {
+    run_expect(words.len > 0, "la commande de CrispASR est vide")?
+    let cmd = std.sys.command(words[0])
+    let all: Vec<str> = []
+    for i in 1..words.len { all.push(words[i].clone()) }
+    all.append_move(move more)
+    cmd.args = move all
+    cmd
+}
+
+fn run_stream_pass(args: RunLiveArgs, words: [str], mut heard: RunHeard) -> RunTimes
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { RunFail } {
+    let converted = run_ffmpeg(args.audio)?
+    let more: Vec<str> = [
+        "--stream", "--stream-json", "--vad", "-m", args.model.clone(), "-l", args.language.clone(), "-t", args.threads.clone(),
+    ]
+    if !args.length.is_empty() {
+        more.push("--stream-length")
+        more.push(args.length.clone())
+    }
+    if !args.step.is_empty() {
+        more.push("--stream-step")
+        more.push(args.step.clone())
+    }
+    let cmd = run_crispasr_command(words, move more)?
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: if args.verbose { .Inherit } else { .Null }, own_group: false,
+        reset_sigpipe: true,
+    }
+    let spawned = try std.sys.spawn_io(cmd, options)
+    let .Ok(child) = move spawned else { fail RunFail { message: "commande introuvable : ${words[0]}" } }
+    let stream = RunStream { child, lines: std.bytes.Bytes.new() }
+    let played = try stream.play(converted.view_of(), mut heard, LOAD_SECONDS)
+    let RunStream { child: process, .. } = move stream
+    let times = match move played {
+        .Ok(t) => move t,
+        .Err(e) => {
+            std.sys.IoChild.abort(move process)
+            fail RunFail { message: e.message.clone() }
+        },
+    }
+    let exit = std.sys.IoChild.wait(move process) ?? .Unknown
+    run_expect(exit == .Code { code: 0 }, "la passe en direct a échoué (CrispASR : ${run_exit_code(exit)})")?
+    times
+}
+
+/// L'audio converti en PCM16 mono 16 kHz. La sortie de ffmpeg passe par un fichier temporaire, car elle n'est pas du
+/// texte.
+fn run_ffmpeg(audio: str) -> Vec<u8> needs { std.sys.Process } fails { RunFail } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-loglevel", "error", "-i", audio.clone(), "-f", "s16le", "-ar", "16000", "-ac", "1", "-"]
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true,
+    }
+    let spawned = try std.sys.spawn_io(cmd, options)
+    let .Ok(started) = move spawned else { fail RunFail { message: "la conversion de l'audio a échoué (ffmpeg introuvable)" } }
+    let child = move started
+    let out = std.bytes.Bytes.new()
+    loop {
+        match move try child.read_stdout_some(mut out) {
+            .Ok(n) => { if n == 0 { break } },
+            .Err(_) => break,
+        }
+    }
+    let exit = std.sys.IoChild.wait(move child) ?? .Unknown
+    run_expect(exit == .Code { code: 0 }, "la conversion de l'audio a échoué (ffmpeg : ${run_exit_code(exit)})")?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Le texte est transcrit hors direct dans un fichier voisin de l'audio, effacé ensuite. Rend son nombre de mots.
+fn run_offline_pass(args: RunLiveArgs, words: [str]) -> u64
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { RunFail } {
+    let cut: u64 = 0
+    for i in 0..args.audio.len() {
+        if args.audio.byte(i) == '/' { cut = i }
+    }
+    let prefix = "${args.audio[0..cut]}/.live_words_${std.enc.hex_str(std.sys.Random.bytes(16) ?? [])}"
+    let path = "$prefix.txt"
+    let more: Vec<str> = [
+        "--backend", "parakeet", "-m", args.model.clone(), "-f", args.audio.clone(), "-l", args.language.clone(),
+        "-t", args.threads.clone(), "-otxt", "-of", prefix,
+    ]
+    let cmd = run_crispasr_command(words, move more)?
+    let options = std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Null, stderr: if args.verbose { .Inherit } else { .Null }, own_group: false,
+        reset_sigpipe: true,
+    }
+    let spawned = try std.sys.spawn_io(cmd, options)
+    let .Ok(child) = move spawned else { fail RunFail { message: "commande introuvable : ${words[0]}" } }
+    let exit = std.sys.IoChild.wait(move child) ?? .Unknown
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    if (try std.sys.Fs.remove(path)) is .Err(e) {
+        if !(e.kind is .NotFound) { run_eprint("avertissement : le fichier texte temporaire n'a pas pu être effacé ($e)") }
+    }
+    run_expect(exit == .Code { code: 0 }, "la passe hors direct a échoué (CrispASR : ${run_exit_code(exit)})")?
+    let .Some(written) = text else { fail RunFail { message: "la passe hors direct n'a produit aucun fichier texte" } }
+    run_split_blanks(written).len()
+}
+
+fn run_measure(args: RunLiveArgs) -> u8
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { RunFail } {
+    let words = run_shell_split(args.command)?
+    let heard = RunHeard {}
+    let times = run_stream_pass(args, words.view_of(), mut heard)?
+    let offline = run_offline_pass(args, words.view_of())?
+    let final_words: u64 = 0
+    for entry in heard.finals { final_words += entry.1 }
+    let ratio = if offline > 0 { final_words.to_f64() / offline.to_f64() } else { 0.0 }
+    let lines: [str; 12] = [
+        "final_words=$final_words",
+        "offline_words=$offline",
+        "ratio=${fixed(ratio, 3)}",
+        "partial_events=${heard.partial_delays.len()}",
+        "final_events=${heard.final_delays.len()}",
+        "final_utterances=${heard.finals.len()}",
+        "partial_delay_median_s=${fixed(run_percentile(heard.partial_delays.view_of(), 0.5), 2)}",
+        "partial_delay_p90_s=${fixed(run_percentile(heard.partial_delays.view_of(), 0.9), 2)}",
+        "final_delay_median_s=${fixed(run_percentile(heard.final_delays.view_of(), 0.5), 2)}",
+        "final_delay_p90_s=${fixed(run_percentile(heard.final_delays.view_of(), 0.9), 2)}",
+        "stream_wall_s=${fixed(times.wall, 1)}",
+        "lead_in_s=${fixed(times.lead_in, 1)}",
+    ]
+    for line in lines { run_say(line) }
+    if ratio >= ENOUGH { 0 } else { 1 }
+}
+
+/// La sous-commande `live-words`.
+pub fn run_live_words(args: [str]) -> u8 needs { RunWorld } {
+    let parsed = match move try run_live_args(args) {
+        .Ok(parsed) => move parsed,
+        .Err(e) => {
+            run_eprint("usage: live-words [-h] --audio AUDIO --model MODEL [--command COMMAND] [--threads THREADS] [--language LANGUAGE] [--stream-length MS] [--stream-step MS] [--verbose]\nlive-words: error: ${e.message}")
+            return 2
+        },
+    }
+    if !parsed.audio.starts_with("/") {
+        parsed.audio = "${std.sys.Fs.resolve(".") ?? "."}/${parsed.audio}"
+    }
+    match move try run_measure(parsed) {
+        .Ok(code) => code,
+        .Err(e) => {
+            run_eprint("erreur : ${e.message}")
+            2
+        },
+    }
+}

@@ -1,0 +1,278 @@
+/// Les tests des outils d'intégration : ce que les contrôles décident, sans stack ni réseau.
+namespace tools
+
+fn run_joined(items: [str]) -> str {
+    std.text.join(items.to_vec(), ",")
+}
+
+fn run_value(text: str) -> std.json.Value {
+    parse_json(text) ?? .Null
+}
+
+fn run_failure_of(result: Result<u64, RunFail>) -> str {
+    match result {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "the eighteen checks run in order, restart last" {
+    let keys: Vec<str> = []
+    for check in run_checks() { keys.push(check.key.clone()) }
+    assert run_joined(keys.view_of()) == "health,voice,synthesis,transcription,language,diarize,stream,clean,formats,background,live,concurrency,rejoin,hangup,streamhangup,longstream,queued,restart"
+}
+
+test "a selection pulls the checks it depends on" {
+    let none: Vec<str> = []
+    assert run_select(none.view_of()).len() == 18
+    let restart: Vec<str> = ["restart"]
+    assert run_joined(run_select(restart.view_of()).view_of()) == "health,synthesis,restart"
+    let two: Vec<str> = ["streamhangup", "voice"]
+    assert run_joined(run_select(two.view_of()).view_of()) == "health,voice,synthesis,transcription,streamhangup"
+    let clean: Vec<str> = ["clean"]
+    assert run_joined(run_select(clean.view_of()).view_of()) == "health,synthesis,transcription,clean"
+}
+
+test "the journal tells which task each request served" {
+    let journal: Vec<str> = [
+        "x INFO dictee route=transcriptions status=499 task=trn_1",
+        "x INFO dictee task=trn_1 user=a status=completed mode=diarize chunks=- starts=1",
+        "x INFO dictee route=transcriptions status=200 task=trn_1",
+        "x INFO dictee task=trn_2 user=a status=failed",
+    ]
+    assert run_request_lines(journal.view_of(), 0).len() == 2
+    assert run_request_lines(journal.view_of(), 1).len() == 1
+    let ended = run_task_lines(journal.view_of(), 0, "trn_1")
+    assert ended.len() == 1
+    assert run_field_or_none(ended[0], "mode") == "diarize"
+    assert run_field_or_none(ended[0], "chunks") == "-"
+    assert run_field_or_none(journal[0], "status") == "499"
+    assert run_field_or_none(journal[0], "absent") == "None"
+    assert run_field_or_none("mode= x", "mode") == "None"
+    assert run_task_lines(journal.view_of(), 2, "trn_1").len() == 0
+    assert run_ends_task(journal[1])
+    assert !run_ends_task(journal[0])
+}
+
+test "a task object and its final states" {
+    let task = run_task_of(run_value("{\"id\":\"trn_a\",\"status\":\"in_progress\",\"progress\":0.25,\"output\":null}"))
+    assert task.id == "trn_a"
+    assert task.progress == 0.25
+    assert task.shown("output") == "None"
+    assert !run_terminal(task.status)
+    assert run_terminal("completed") && run_terminal("failed") && run_terminal("cancelled")
+}
+
+test "the status of a cut request comes from the first line" {
+    assert run_status_of(b"HTTP/1.1 200 OK\r\n") == .Some(200)
+    assert run_status_of(b"HTTP/1.1 20") == .None
+    assert run_status_of(b"") == .None
+}
+
+test "the first differing character of two texts" {
+    assert run_first_difference("été là", "été la") == 5
+    assert run_first_difference("abc", "abcd") == 3
+}
+
+test "a stream gives its deltas and its final text" {
+    let (deltas, done) = run_stream_events("data: {\"type\":\"transcript.text.delta\",\"delta\":\"a \"}\n\ndata: {\"type\":\"transcript.text.done\",\"text\":\"a\"}\n\ndata: [DONE]\n\n")
+    assert run_joined(deltas.view_of()) == "a "
+    assert (done ?? "") == "a"
+}
+
+test "memory sizes and peaks" {
+    assert (run_parse_size("512MiB") ?? 0.0) == 536870912.0
+    assert (run_parse_size(" 1.5GiB ") ?? 0.0) == 1610612736.0
+    assert (run_parse_size("2 kB") ?? 0.0) == 2000.0
+    assert run_parse_size("beaucoup") is .None
+    let samples: Vec<(u64, u64, f64)> = [(0, 1, 9.0), (0, 5, 3.0), (1, 6, 50.0), (0, 7, 4.0)]
+    assert (run_peak_of(samples.view_of(), 0, 0) ?? 0.0) == 9.0
+    assert (run_peak_of(samples.view_of(), 0, 5) ?? 0.0) == 4.0
+    assert run_peak_of(samples.view_of(), 2, 0) is .None
+    assert run_memory_limit("phonon") == 805306368.0
+    assert run_memory_limit("dictee") == 3221225472.0
+}
+
+test "words are lowercased and counted as often as expected" {
+    assert run_joined(run_words("L'été, ÇA va_1 ?").view_of()) == "l,été,ça,va_1"
+    let expected: Vec<str> = ["de", "de", "la"]
+    assert run_found(expected.view_of(), "De là, la") == 2
+    assert run_squeeze(" a \n b\t") == "ab"
+}
+
+test "audio repeats and marks" {
+    assert run_repeats(48000 * 4, 30.0) == 6
+    assert run_repeats(48000 * 4 + 2, 30.0) == 6
+    let pcm: Vec<u8> = [1, 2]
+    assert run_repeat_pcm(pcm.view_of(), 2.0).len() == 2 * 48002
+    provide { std.sys.Random.Live } {
+        let marked = run_mark(pcm.view_of())
+        assert marked.len() == 2 + 4800 + 128
+        for i in 4802..marked.len() { assert(marked[i] <= 1) }
+    }
+}
+
+test "a wav gives its rate and its samples" {
+    let pcm: Vec<u8> = [1, 0, 2, 0]
+    let wav = try run_wav(pcm.view_of())
+    let .Ok(bytes) = move wav else {  assert false
+        return }
+    let read = try run_parse_wav(bytes.view_of())
+    let .Ok(found) = move read else {  assert false
+        return }
+    assert found.0 == 24000
+    assert found.1.len() == 4
+    assert (try run_parse_wav(b"not a wav at all")) is .Err(_)
+    assert (try run_parse_wav(bytes[0..36])) is .Err(_)
+}
+
+test "resampling rounds half to even like the reference" {
+    let pcm: Vec<u8> = [0, 0, 232, 3, 24, 252, 3, 0, 0, 128, 255, 127]
+    let out = run_resample(pcm.view_of(), 24000, 16000)
+    let wanted: Vec<u8> = [0, 0, 0, 0, 3, 0, 0, 0]
+    assert out.len() == wanted.len()
+    for i in 0..wanted.len() { assert out[i] == wanted[i] }
+    assert run_round(2.5) == 2
+    assert run_round(-1.5) == -2
+}
+
+test "synthesis signatures are reported as bytes" {
+    let aac: Vec<u8> = [255, 241, 0]
+    assert (try run_signed(aac.view_of(), "aac")) is .Ok(_)
+    assert !run_is_mp3(aac.view_of())
+    assert run_is_mp3(b"ID3x")
+    let bad: Vec<u8> = [120, 39, 0, 255, 1]
+    let message = match try run_signed(bad.view_of(), "opus") {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+    assert message == "opus : commence par b\"x'\\x00\\xff\", attendu l'un de (b'OggS',)"
+}
+
+test "values of the env file" {
+    assert (run_env_in("A=1\n B = deux = 2 \n", "B") ?? "") == "deux = 2"
+    assert run_env_in("AB=1\n", "A") is .None
+}
+
+test "the test env file carries the given values and one engine key twice" {
+    let text = run_env_file("jeton", "hf://m@c", "cle", "service", "secret")
+    assert (run_env_in(text, "CRISPASR_API_KEY") ?? "") == "cle"
+    assert (run_env_in(text, "CRISPASR_API_KEYS") ?? "") == "cle"
+    assert (run_env_in(text, "OPENWEBUI_SERVICE_KEY") ?? "") == "service"
+    assert (run_env_in(text, "HF_TOKEN") ?? "") == "jeton"
+    assert (run_env_in(text, "PTTS_MODEL") ?? "") == "hf://m@c"
+    assert text.ends_with("ggml-silero-v6.2.0.bin\n")
+    let lines: u64 = 0
+    for _ in text.lines() { lines += 1 }
+    assert lines == 31
+}
+
+test "a command line splits like a shell" {
+    let words = try run_shell_split("docker run -v \"/a b:/c\" img 'x y' e\\ f \"q\\\"r\\n\" \"\"")
+    let .Ok(got) = move words else {  assert false
+        return }
+    let wanted: Vec<str> = ["docker", "run", "-v", "/a b:/c", "img", "x y", "e f", "q\"r\\n", ""]
+    assert got == wanted
+    assert (try run_shell_split("a 'b")) is .Err(_)
+}
+
+test "percentiles interpolate" {
+    let values: Vec<f64> = [3.0, 1.0, 2.0, 10.0]
+    assert fixed(run_percentile(values.view_of(), 0.9), 3) == "7.900"
+    let two: Vec<f64> = [4.0, 1.0]
+    assert run_percentile(two.view_of(), 0.5) == 2.5
+    let none: Vec<f64> = []
+    assert run_percentile(none.view_of(), 0.5) == 0.0
+}
+
+test "events are dated against their audio and the last final of an utterance counts" {
+    assert run_parse_event("pas du json") is .None
+    assert run_parse_event("[1]") is .None
+    assert run_parse_event("{\"type\": 3}") is .None
+    let heard = RunHeard {}
+    heard.take(run_value("{\"type\":\"partial\",\"t1\":3.0}"), 2.5, 1.0)
+    heard.take(run_value("{\"type\":\"partial\",\"t1\":0.5}"), 2.5, 1.0)
+    heard.take(run_value("{\"type\":\"partial\"}"), 2.5, 1.0)
+    heard.take(run_value("{\"type\":\"final\",\"t1\":2,\"utterance_id\":1,\"text\":\"un deux\"}"), 2.0, 1.0)
+    heard.take(run_value("{\"type\":\"final\",\"t1\":2,\"utterance_id\":1,\"text\":\"un deux trois\"}"), 2.0, 1.0)
+    heard.take(run_value("{\"type\":\"final\",\"t1\":4,\"text\":\"quatre\"}"), 4.0, 1.0)
+    assert heard.partial_delays.len() == 1
+    assert heard.partial_delays[0] == 0.5
+    assert heard.final_delays.len() == 3
+    assert heard.finals.len() == 2
+    assert heard.finals[0].1 + heard.finals[1].1 == 4
+}
+
+test "live-words requires audio and model" {
+    let args: Vec<str> = ["--model=m", "--threads", " 2 "]
+    let message = match move try run_live_args(args.view_of()) {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+    assert message == "the following arguments are required: --audio"
+    let bad: Vec<str> = ["--stream-step", "x"]
+    assert (try run_live_args(bad.view_of())) is .Err(_)
+}
+
+/// Joue la passe en direct avec un moteur `sh -c script` et rend son échec.
+fn run_silent_engine(script: str, load_seconds: f64) -> str
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", script.clone()]
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+    }
+    let spawned = try std.sys.spawn_io(cmd, options)
+    let .Ok(child) = move spawned else { return "lancement impossible" }
+    let stream = RunStream { child, lines: std.bytes.Bytes.new() }
+    let heard = RunHeard {}
+    let pcm: Vec<u8> = []
+    let played = try stream.play(pcm.view_of(), mut heard, load_seconds)
+    let RunStream { child: process, .. } = move stream
+    std.sys.IoChild.abort(move process)
+    match move played {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "an engine that stops before its first event is reported" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let message = run_silent_engine("exit 3", 30.0)
+        // Selon la course, l'arrêt se voit à l'envoi ou à l'attente.
+        let seen = message == "CrispASR s'est arrêté avant son premier événement (3)"
+            || message == "CrispASR a fermé son entrée avant la fin de l'envoi"
+        assert seen
+        assert run_silent_engine("exec sleep 30", 0.3) == "aucun événement de CrispASR en 0 s : le modèle ne se charge pas"
+    }
+}
+
+test "the loading delay is two minutes" {
+    assert LOAD_SECONDS == 120.0
+}
+
+test "word timings must be present, ordered and inside the audio" {
+    let good = run_list(run_value("[{\"words\":[{\"start\":0.0,\"end\":1.0}]},{\"words\":[{\"start\":1,\"end\":2}]}]"))
+    let count = try run_check_timing(good.view_of(), 2.0)
+    let .Ok(n) = move count else {  assert false
+        return }
+    assert n == 2
+    let late = run_list(run_value("[{\"words\":[{\"start\":0.0,\"end\":9.0}]}]"))
+    assert run_failure_of(try run_check_timing(late.view_of(), 2.0)) == "fin du dernier mot (9.0 s) après l'audio"
+    let unordered = run_list(run_value("[{\"words\":[{\"start\":1,\"end\":2},{\"start\":0.5,\"end\":2}]}]"))
+    assert run_failure_of(try run_check_timing(unordered.view_of(), 2.0)) == "les mots ne sont pas dans l'ordre du temps"
+}
+
+test "speakers and progress readings" {
+    let segments = run_list(run_value("[{\"speaker\":\"1\"},{\"speaker\":\"0\"},{\"speaker\":\"1\"}]"))
+    let found = try run_speakers(segments.view_of())
+    let .Ok(speakers) = move found else {  assert false
+        return }
+    assert run_joined(speakers.view_of()) == "'0','1'"
+    let readings: Vec<str> = ["{\"busy\":true,\"progress\":40}", "{\"busy\":false,\"progress\":-1}"]
+    assert run_failure_of(try run_check_readings(readings.view_of())) == ""
+    let odd: Vec<str> = ["{\"busy\":false,\"progress\":40}"]
+    assert run_failure_of(try run_check_readings(odd.view_of())) == "relevé incohérent : busy=False progress=40"
+    let none: Vec<str> = []
+    assert run_failure_of(try run_check_readings(none.view_of())) == "/progress n'a jamais répondu 200"
+}
