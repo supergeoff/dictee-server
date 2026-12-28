@@ -1,6 +1,7 @@
 Package {
     name: "crispasr"
     entry: "crispasr.main"
+    ffi: .Some { value: Ffi { symbols: ["execve"] } }
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
