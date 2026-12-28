@@ -1,0 +1,238 @@
+namespace tools
+
+fn parsed(text: str) -> std.json.Value {
+    parse_json(text) ?? .Str { value: "" }
+}
+
+fn at(value: std.json.Value, path: [str]) -> std.json.Value {
+    let current = value.clone()
+    for key in path { current = sub(current, key) }
+    current
+}
+
+fn string(value: std.json.Value, path: [str]) -> str {
+    match at(value, path) {
+        .Str { value } => value.clone(),
+        other => py_dumps(other),
+    }
+}
+
+fn first(value: std.json.Value, position: u64) -> std.json.Value {
+    match try std.json.Value.at(value.clone(), position) {
+        .Ok(item) => item,
+        .Err(_) => .Str { value: "" },
+    }
+}
+
+fn says(value: str) -> std.json.Value {
+    parsed("{\"type\":\"conversation.item.input_audio_transcription.completed\",\"transcript\":$value}")
+}
+
+/// Parole factice : une alternance à ±3000, bien au-dessus du seuil de silence.
+fn voiced() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..2000u64 {
+        out.push(184u8)
+        out.push(11u8)
+        out.push(72u8)
+        out.push(244u8)
+    }
+    out
+}
+
+fn joined(head: [u8], tail: Vec<u8>) -> Vec<u8> {
+    let out = head.to_vec()
+    out.append_copy(tail)
+    out
+}
+
+/// 20 ms de silence dont le premier échantillon vaut `peak`.
+fn block(peak: u64) -> Vec<u8> {
+    let out = silence(0.02)
+    out[0] = (peak % 256).to_u8()
+    out[1] = (peak / 256).to_u8()
+    out
+}
+
+test "le session.update est celui du bridge" {
+    let event = parsed(session_update(DIRECT_INSTRUCTIONS, "fr-FR-Marc:MAI-Voice-2.1-Flash"))
+    assert kind_of(event) == "session.update"
+    assert string(event, ["session", "type"]) == "realtime"
+    assert string(event, ["session", "output_modalities"]) == "[\"audio\"]"
+    assert string(event, ["session", "audio", "output", "format", "type"]) == "audio/pcm"
+    assert string(event, ["session", "audio", "output", "format", "rate"]) == "24000"
+    assert string(event, ["session", "audio", "output", "voice"]) == "fr-FR-Marc:MAI-Voice-2.1-Flash"
+    assert string(event, ["session", "audio", "input", "format", "rate"]) == "24000"
+    assert string(event, ["session", "audio", "input", "transcription", "model"]) == "transcribe"
+    assert string(event, ["session", "audio", "input", "turn_detection", "type"]) == "server_vad"
+    assert string(event, ["session", "audio", "input", "turn_detection", "create_response"]) == "false"
+    assert string(event, ["session", "audio", "input", "turn_detection", "interrupt_response"]) == "false"
+    assert string(event, ["session", "tool_choice"]) == "auto"
+    let chat = first(at(event, ["session", "tools"]), 0)
+    assert string(chat, ["type"]) == "function"
+    assert string(chat, ["name"]) == "generate_chat_completion"
+    assert string(chat, ["parameters", "required"]) == "[\"request\"]"
+    assert string(chat, ["parameters", "additionalProperties"]) == "false"
+    let animation = first(at(event, ["session", "tools"]), 1)
+    assert string(animation, ["name"]) == "play_animation"
+    assert string(animation, ["parameters", "properties", "name", "enum"]) == "[\"wave\", \"nod\"]"
+    assert string(animation, ["parameters", "required"]) == "[\"name\"]"
+}
+
+test "le session.update reçoit ses consignes et sa voix" {
+    let event = parsed(session_update("Bonjour", "autre"))
+    assert string(event, ["session", "instructions"]) == "Bonjour"
+    assert string(event, ["session", "audio", "output", "voice"]) == "autre"
+}
+
+test "une réponse hors conversation n'a ni entrée ni outil" {
+    let event = parsed(out_of_band_status("working"))
+    assert kind_of(event) == "response.create"
+    assert string(event, ["response", "conversation"]) == "none"
+    assert string(event, ["response", "input"]) == "[]"
+    assert string(event, ["response", "tools"]) == "[]"
+    assert string(event, ["response", "tool_choice"]) == "none"
+    assert string(event, ["response", "metadata", "status"]) == "working"
+    assert string(event, ["response", "instructions"]).contains("I am working on your request.")
+}
+
+test "la réponse à une entrée et au résultat d'un outil portent leurs identifiants" {
+    assert respond_to_input("item_1") == "{\"type\":\"response.create\",\"response\":{\"metadata\":{\"input_item_id\":\"item_1\"}}}"
+    let out = parsed(function_call_output("call_1", "completed", "Il est 21 heures."))
+    assert kind_of(out) == "conversation.item.create"
+    assert string(out, ["item", "type"]) == "function_call_output"
+    assert string(out, ["item", "call_id"]) == "call_1"
+    let inner = parsed(string(out, ["item", "output"]))
+    assert string(inner, ["status"]) == "completed"
+    assert string(inner, ["answer"]) == "Il est 21 heures."
+    let event = parsed(respond_to_result("call_1"))
+    assert kind_of(event) == "response.create"
+    assert string(event, ["response", "metadata", "call_id"]) == "call_1"
+    assert string(event, ["response", "tool_choice"]) == "auto"
+    assert string(first(at(event, ["response", "tools"]), 0), ["name"]) == "play_animation"
+}
+
+test "la coupure du micro n'envoie que son type" {
+    assert input_audio_buffer_clear() == "{\"type\":\"input_audio_buffer.clear\"}"
+}
+
+test "le point 10 est celui du micro coupé, sans dépendance" {
+    let point = point_of(10)
+    assert point.label.contains("micro coupé")
+    assert point.needs_points.is_empty()
+}
+
+test "une transcription vide ou nulle ne compte pas" {
+    assert is_transcript_done(says("\"Bonjour\""))
+    assert !is_transcript_done(says("\"\""))
+    assert !is_transcript_done(says("\"   \""))
+    assert !is_transcript_done(says("null"))
+    assert !is_transcript_done(parsed("{\"type\":\"conversation.item.input_audio_transcription.completed\"}"))
+    assert !is_transcript_done(parsed("{\"type\":\"response.done\",\"transcript\":\"Bonjour\"}"))
+}
+
+test "les événements qui prouvent une fermeture du tour" {
+    for kind in ["input_audio_buffer.speech_stopped", "input_audio_buffer.committed", "conversation.item.input_audio_transcription.completed"] {
+        assert closes_turn(parsed("{\"type\":\"$kind\"}"))
+    }
+    for kind in ["input_audio_buffer.speech_started", "conversation.item.input_audio_transcription.delta", "response.done"] {
+        assert !closes_turn(parsed("{\"type\":\"$kind\"}"))
+    }
+    assert !closes_turn(parsed("{}"))
+}
+
+test "le premier instantané de contexte ne supprime rien, le suivant supprime le précédent" {
+    let events = context_events(0, [("user", "Salut")])
+    assert events.len() == 1
+    let created = parsed(events[0])
+    assert kind_of(created) == "conversation.item.create"
+    assert string(created, ["item", "id"]) == "chat_context_1"
+    assert string(created, ["item", "type"]) == "message"
+    assert string(created, ["item", "role"]) == "system"
+    let content = first(at(created, ["item", "content"]), 0)
+    assert string(content, ["type"]) == "input_text"
+    assert string(content, ["text"]).contains("Salut")
+    let next = context_events(1, [("assistant", "Bonjour")])
+    assert next.len() == 2
+    assert next[0] == "{\"type\":\"conversation.item.delete\",\"item_id\":\"chat_context_1\"}"
+    assert string(parsed(next[1]), ["item", "id"]) == "chat_context_2"
+}
+
+test "un ajout d'audio porte le PCM en base64, et un morceau impair, vide ou trop grand est refusé" {
+    let pcm = voiced()
+    let .Ok(sent) = try audio_append(pcm) else {
+        assert false
+        return
+    }
+    let event = parsed(sent)
+    assert kind_of(event) == "input_audio_buffer.append"
+    let .Ok(decoded) = try std.enc.base64_decode_vec(string(event, ["audio"]), .Standard) else {
+        assert false
+        return
+    }
+    assert decoded == pcm
+    assert (try audio_append([0u8])) is .Err(_)
+    assert (try audio_append(joined(silence(1.0), [0u8, 0u8]))) is .Err(_)
+    assert (try audio_append([])) is .Err(_)
+}
+
+test "un morceau dure de 20 à 100 ms" {
+    assert (try chunk_size(50)) is .Ok(2400)
+    assert (try chunk_size(10)) is .Err(_)
+    assert (try chunk_size(200)) is .Err(_)
+}
+
+test "la durée du silence" {
+    assert silence(1.5).len() == 72000
+}
+
+test "le silence final est retiré et la parole gardée" {
+    assert trim_trailing_silence(joined(voiced(), silence(0.5))) == voiced()
+    let leading = joined(silence(0.5), voiced())
+    assert trim_trailing_silence(leading) == leading
+    assert trim_trailing_silence(silence(1.0)).is_empty()
+    assert trim_trailing_silence(silence(0.004)).is_empty()
+    assert trim_trailing_silence(joined(joined(voiced(), silence(0.5)), [1u8])) == voiced()
+}
+
+test "le seuil du silence est 500 sur un bloc de 20 ms" {
+    assert trim_trailing_silence(joined(voiced(), block(500))) == voiced()
+    let loud = joined(voiced(), block(501))
+    assert trim_trailing_silence(loud) == loud
+}
+
+test "un événement affiché tronque son audio" {
+    let audio = std.text.join([("A") for _ in 0..5000u64], "")
+    let text = short(parsed("{\"type\":\"response.output_audio.delta\",\"delta\":\"$audio\"}"))
+    assert text.len() < 300
+    assert text.contains("response.output_audio.delta")
+}
+
+test "le PCM d'entrée est du 16 bits mono à 24 kHz" {
+    assert (try check_input_pcm(silence(0.1))) is .Ok(_)
+    assert (try check_input_pcm([0u8])) is .Err(_)
+}
+
+test "le français se reconnaît" {
+    assert looks_french("Bonjour, peux-tu me dire quelle heure il est à Tokyo ?")
+    assert !looks_french("Hello, can you tell me the time in Tokyo?")
+}
+
+test "--skip-gate et --points se lisent" {
+    let .Some(all) = parse_options([]) else {
+        assert false
+        return
+    }
+    assert all.selected == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] && !all.skip_gate
+    let .Some(skipped) = parse_options(["--skip-gate"]) else {
+        assert false
+        return
+    }
+    assert skipped.selected.len() == 10 && skipped.skip_gate
+    let .Some(chosen) = parse_options(["--points", "2,7", "--skip-gate"]) else {
+        assert false
+        return
+    }
+    assert chosen.selected == [2, 7] && chosen.skip_gate
+    assert parse_options(["--points"]) is .None
+}

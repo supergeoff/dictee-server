@@ -1,0 +1,68 @@
+/// Les messages des outils citent des textes, des listes et du JSON dans la forme que Python leur donne.
+namespace tools
+
+/// `repr` d'un texte : entre apostrophes, ou entre guillemets s'il contient une apostrophe et aucun guillemet.
+pub fn py_repr(s: str) -> str {
+    let quote = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
+    let out = quote.clone()
+    for c in s.chars() {
+        match c {
+            92 => out.push("\\\\"),
+            10 => out.push("\\n"),
+            13 => out.push("\\r"),
+            9 => out.push("\\t"),
+            39 => out.push(if quote == "'" { "\\'" } else { "'" }),
+            _ => {
+                if c < 32 || c == 127 || (c >= 128 && c <= 160) {
+                    out.push("\\x")
+                    std.text.push_hex_u64(mut out, c.to_u64(), 2)
+                } else {
+                    out.push_scalar(c)
+                }
+            },
+        }
+    }
+    out.push(quote)
+    out
+}
+
+/// `json.dumps(value, ensure_ascii=False)` : une espace après `,` et `:`, l'ordre des champs gardé.
+pub fn py_dumps(value: std.json.Value) -> str {
+    match value {
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(py_dumps(items[i])) }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            for i in 0..keys.len() { parts.push("${std.json.encode(keys[i])}: ${py_dumps(values[i])}") }
+            "{${std.text.join(parts, ", ")}}"
+        },
+        _ => "$value",
+    }
+}
+
+/// `x` avec `decimals` chiffres après la virgule.
+pub fn fixed(x: f64, decimals: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(x, decimals)
+}
+
+/// Le nombre de caractères d'un texte.
+pub fn chars_len(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+/// Les `limit` premiers caractères d'un texte.
+pub fn chars_prefix(s: str, limit: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n == limit { break }
+        out.push_scalar(c)
+        n += 1
+    }
+    out
+}

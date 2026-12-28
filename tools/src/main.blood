@@ -1,5 +1,24 @@
+/// Les outils du dépôt, une sous-commande par ligne.
 namespace tools
 
-pub fn main() -> u8 {
-    0
+pub fn main() -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Dns, std.sys.Process
+} {
+    let args = std.os.args()
+    let command = if args.len() > 0 { args[0].clone() } else { "" }
+    let rest: Vec<str> = if args.len() > 0 { args[1..].to_vec() } else { [] }
+    provide { http.tls.Live, http.DnsLookup, std.tasks.PoolTasks } {
+        match command {
+            "compat" => compat(rest),
+            "probe-llm" | "probe" => probe(),
+            "sync-stack-ui" => sync_stack_ui(rest, "."),
+            "assets" => assets("."),
+            "s2s-check" => s2s_check(),
+            _ => {
+                std.sys.Stdio.eprintln("usage: blood run tools.main -- compat | probe-llm | sync-stack-ui | assets | s2s-check")
+                2
+            },
+        }
+    }
 }

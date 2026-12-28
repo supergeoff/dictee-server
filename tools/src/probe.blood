@@ -1,0 +1,83 @@
+/// La sonde des alias la passerelle `speech` et `transcribe`. Variables d'environnement : LITELLM_URL (finit par /v1) et
+/// LITELLM_KEY. La clé et les en-têtes ne sont jamais affichés.
+namespace tools
+
+const PROBE_TEXT: str = "Bonjour, ceci est un essai de transcription."
+
+pub fn probe() -> u8
+    needs {
+        std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup
+    } {
+    match try run_probe() {
+        .Ok(_) => 0,
+        .Err(failure) => {
+            std.sys.Stdio.eprintln("ECHEC : ${failure.message}")
+            1
+        },
+    }
+}
+
+pub struct ProbeFail {
+    pub message: str
+}
+
+pub fn say(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$line\n")
+}
+
+fn run_probe()
+    needs {
+        std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup
+    } fails { ProbeFail } {
+    let url = trim_slashes(std.sys.Env.var("LITELLM_URL") ?? "")
+    let key = std.sys.Env.var("LITELLM_KEY") ?? ""
+    if url.is_empty() || key.is_empty() {
+        fail ProbeFail { message: "les variables LITELLM_URL et LITELLM_KEY doivent être définies." }
+    }
+
+    // 1. PCM en flux, sans compression pour compter les vrais octets.
+    let reply = match move try speech(url, key, PROBE_TEXT) {
+        .Ok(r) => move r,
+        .Err(e) => fail ProbeFail { message: "appel speech en pcm : ${e.kind} ${e.detail}" },
+    }
+    let .Some(first) = reply.first_s else { fail ProbeFail { message: "appel speech en pcm : aucun octet reçu." } }
+    let ratio = if reply.elapsed_s > 0.0 { first / reply.elapsed_s } else { 1.0 }
+    let seconds = pcm_seconds(reply.body.len())
+    say("1. speech pcm : premier octet ${fixed(first, 2)} s, total ${fixed(reply.elapsed_s, 2)} s (premier/total ${fixed(ratio, 2)}), ${reply.chunks} morceaux, ${reply.body.len()} octets, ${fixed(seconds, 2)} s d'audio à $PCM_RATE Hz")
+    if reply.chunks == 1 || ratio > 0.9 { say("ATTENTION : l'audio semble arriver d'un seul bloc, pas de flux.") }
+
+    // 2. Transcription du WAV construit à partir du PCM.
+    let wav = match move try pcm_to_wav(reply.body, PCM_RATE) {
+        .Ok(w) => move w,
+        .Err(e) => fail ProbeFail { message: "construction du wav : ${e.message}" },
+    }
+    let text = transcribe(url, key, wav)?
+    let ok = text.lower().contains("essai")
+    say("2. transcription : ${py_repr(text)}${if ok { " OK" } else { "" }}")
+    if !ok { fail ProbeFail { message: "la transcription ne contient pas « essai »." } }
+}
+
+pub fn trim_slashes(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    url[0..end].clone()
+}
+
+fn transcribe(url: str, key: str, wav: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup } fails { ProbeFail } {
+    let target = "$url/audio/transcriptions"
+    let boundary = std.enc.hex_str(std.sys.Random.bytes(16) ?? [])
+    let body = multipart(boundary, [("model", "transcribe")], "essai.wav", "audio/wav", wav)
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer $key"), ("Content-Type", "multipart/form-data; boundary=$boundary")]
+    let reply = match move try post(target, headers, move body) {
+        .Ok(r) => move r,
+        .Err(e) => fail ProbeFail { message: "appel transcriptions : ${e.kind} ${e.detail}" },
+    }
+    if (try raise_for_status(reply, target)) is .Err(e) {
+        fail ProbeFail { message: "appel transcriptions : ${e.kind} ${e.detail}" }
+    }
+    let .Some(json) = parse_json(std.text.from_utf8_lossy(reply.body)) else {
+        fail ProbeFail { message: "appel transcriptions : JSONDecodeError la réponse n'est pas du JSON" }
+    }
+    text_field(json, "text") ?? ""
+}

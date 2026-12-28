@@ -1,0 +1,57 @@
+/// Construit l'image s2s, valide `conversation.yaml` dedans, puis construit l'image du relais, dont la construction
+/// lance ses tests. Les variables `{env: ...}` du YAML reçoivent des valeurs factices : la validation ne contacte aucun
+/// service. Il se lance à la racine du dépôt.
+namespace tools
+
+const VALIDATE: str = "from speech_to_speech.config import load_config, validate_config; validate_config(load_config('/config/conversation.yaml')); print('Configuration valide')"
+
+/// Le VAD silero se charge par `torch.jit.load` au démarrage : une image dont torch ne l'a plus ne démarre pas.
+const TORCH: str = "import torch; assert hasattr(torch.jit, 'load'), 'torch.jit.load absent'; print('torch.jit.load présent, torch', torch.__version__)"
+
+/// Les commandes docker, dans l'ordre. `root` est la racine du dépôt.
+pub fn s2s_commands(reference: str, root: str) -> Vec<Vec<str>> {
+    [
+        ["build", "--build-arg", "S2S_REF=$reference", "-t", "conversation-check", "s2s"],
+        [
+            "run", "--rm", "--entrypoint", "python",
+            "-e", "LITELLM_URL=http://llm.invalid/v1", "-e", "CONVERSATION_LITELLM_KEY=test",
+            "-e", "CRISPASR_API_KEY=test", "-v", "$root/s2s/conversation.yaml:/config/conversation.yaml:ro",
+            "conversation-check", "-c", VALIDATE,
+        ],
+        ["run", "--rm", "--entrypoint", "python", "conversation-check", "-c", TORCH],
+        ["build", "-t", "conversation-gate-check", "s2s/gate"],
+    ]
+}
+
+/// Sort avec 2 quand S2S_REF manque ou qu'une commande échoue.
+pub fn s2s_check() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let reference = std.sys.Env.var("S2S_REF") ?? ""
+    if reference.is_empty() {
+        std.sys.Stdio.eprintln("S2S_REF est requise : la valeur de S2S_REF dans les args du compose dictee de la plateforme (S2S_REF=<ref> blood run tools.main -- s2s-check)")
+        return 2
+    }
+    let .Ok(root) = try std.sys.Fs.resolve(".") else { return 2 }
+    for args in s2s_commands(reference, root) {
+        say("docker ${std.text.join(args, " ")}")
+        if !docker(args.clone()) { return 2 }
+    }
+    0
+}
+
+/// Lance docker avec les flux de ce processus.
+fn docker(move args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("docker")
+    cmd.args = move args
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let .Ok(child) = move try std.sys.spawn_io(cmd, options) else { return false }
+    match try child.wait() {
+        .Ok(.Code { code }) => code == 0,
+        _ => false,
+    }
+}

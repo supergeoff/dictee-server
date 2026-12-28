@@ -1,0 +1,68 @@
+/// La connexion Realtime des outils : un client WebSocket dont chaque message reçu est daté.
+namespace tools
+
+/// Ce qu'une lecture a donné avant son échéance.
+pub enum Incoming {
+    Text(str),
+    /// La connexion est fermée ; le texte dit pourquoi.
+    Closed(str),
+    Quiet,
+}
+
+/// La connexion en échec : le statut HTTP quand le serveur refuse l'ouverture, sinon le nom de l'erreur de Python.
+pub struct DialFail {
+    pub status: Option<u16>
+    pub kind: str
+    pub detail: str
+}
+
+pub fn dial_socket(url: str, headers: Vec<(str, str)>) -> http.WsConn
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup
+    } fails { DialFail } {
+    let config = http.WsDialConfig {
+        connect_timeout_ms: 15_000,
+        allow_insecure: true,
+        allow_private_ips: true,
+        client: http.WsClientConfig { max_frame_bytes: 4_194_304, max_message_bytes: 4_194_304 },
+    }
+    let result = try http.WsConn.connect(url, headers, .None, config)
+    let error = match move result {
+        .Ok(conn) => return move conn,
+        .Err(e) => move e,
+    }
+    if error is .Protocol(.BadUpgrade { status, .. }) {
+        fail DialFail {
+            status: .Some(status),
+            kind: "InvalidStatus",
+            detail: "server rejected WebSocket connection: HTTP $status",
+        }
+    }
+    fail DialFail { status: .None, kind: "OSError", detail: "$error" }
+}
+
+/// Le prochain message texte reçu avant `deadline`, en nanosecondes de `std.sys.Clock`.
+pub fn read_message(mut ws: http.WsConn, deadline: u64) -> Incoming
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    loop {
+        let event = match move try ws.next_event(deadline) {
+            .Ok(e) => e.clone(),
+            .Err(.Transport(.Timeout)) => return .Quiet,
+            .Err(e) => return .Closed("connexion fermée (code None, $e)"),
+        }
+        let .Some(e) = event else { return .Closed("connexion fermée") }
+        match e {
+            .Message(.Text(text)) => return .Text(text.clone()),
+            .Message(.Binary(data)) => return .Text(std.text.from_utf8_lossy(data)),
+            .Closed(.Clean(.Status { code, reason })) => return .Closed(
+                if code == 1000 || code == 1001 {
+                    "connexion fermée"
+                } else {
+                    "connexion fermée (code $code, $reason)"
+                },
+            ),
+            .Closed(_) => return .Closed("connexion fermée (code None, )"),
+            _ => {},
+        }
+    }
+}
