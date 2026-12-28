@@ -1,0 +1,431 @@
+/// La conversion audio par ffmpeg : décodage des envois, tranches du WAV décodé et encodage de la synthèse.
+///
+/// Toute fonction qui lance ffmpeg le tue et l'attend avant de rendre la main, sur une erreur comme sur l'annulation de
+/// sa tâche.
+namespace dictee
+
+/// Les moteurs transcrivent du PCM16 mono à 16 kHz.
+pub const TRANSCRIPTION_RATE: u64 = 16000
+/// Les octets d'un échantillon.
+pub const SAMPLE_WIDTH: u64 = 2
+const BYTES_PER_SECOND: u64 = TRANSCRIPTION_RATE * SAMPLE_WIDTH
+/// L'en-tête d'un WAV PCM : RIFF, format et début du bloc de données.
+pub const WAV_HEADER_SIZE: u64 = 44
+/// La fréquence du format `pcm` d'OpenAI, dont partent tous les formats de sortie.
+pub const SPEECH_RATE: u64 = 24000
+pub const MIN_SPEED: f64 = 0.25
+pub const MAX_SPEED: f64 = 4.0
+
+/// La fin de la sortie d'erreur de ffmpeg gardée pour les messages.
+const STDERR_TAIL: u64 = 500
+/// La plus longue attente d'une lecture, après laquelle le délai et l'annulation sont revus.
+pub const WAIT_NS: u64 = 50_000_000
+/// L'attente de l'encodage quand ni l'entrée ni la sortie n'avancent : le temps de voir arriver la suite de l'entrée.
+const IDLE_NS: u64 = 5_000_000
+
+/// Les démuxeurs acceptés pour un envoi : `mov` couvre mp4, m4a et 3gp, `matroska` couvre webm. ffmpeg devine le format
+/// d'après le contenu : tout autre démuxeur est refusé, en particulier ceux qui lisent d'autres fichiers ou d'autres
+/// adresses (listes HLS, listes concat).
+const INPUT_DEMUXERS: str = "mp3,mov,ogg,wav,w64,flac,matroska,aac,aiff,caf,amr"
+
+/// L'échec d'un travail de ffmpeg. Aucun message ne contient le chemin ni le contenu d'un fichier.
+@derive(std.Eq)
+pub enum MediaError {
+    /// Fichier illisible, sans aucun échantillon, ou décodage trop long.
+    Unreadable(str),
+    /// L'audio décodé dépasse la durée maximale.
+    TooLong(str),
+    /// Le rappel de l'audio long a demandé l'arrêt.
+    Refused,
+    /// La tâche est annulée.
+    Cancelled,
+    /// ffmpeg ne se lance pas, échoue à l'encodage, ou le disque refuse une opération.
+    Broken(str),
+}
+
+/// Lance ffmpeg avec ses tubes de sortie ; `stdin` dit si l'appelant écrit son entrée.
+pub fn spawn_ffmpeg(args: Vec<str>, stdin: std.sys.StdinMode, stdout: std.sys.Stream) -> std.sys.IoChild
+    needs { std.sys.Process } fails { MediaError } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = args.clone()
+    let options = std.sys.SpawnOptions {
+        stdin,
+        stdout: stdout.clone(),
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    match move try std.sys.spawn_io(cmd, options) {
+        .Ok(child) => child,
+        .Err(_) => fail MediaError.Broken("ffmpeg could not be started"),
+    }
+}
+
+/// Échoue si la tâche est annulée.
+pub fn check_cancelled() needs { std.tasks.Tasks } fails { MediaError } {
+    if (try std.tasks.sleep(std.time.Duration { ns: 0 })).is_err() { fail MediaError.Cancelled }
+}
+
+/// Ce qu'une lecture interrompue veut dire : rien pour l'instant, tâche annulée ou tube en panne.
+fn read_refused(e: std.sys.IoError) -> Option<u64> fails { MediaError } {
+    if e.kind == .TimedOut { return .None }
+    if e.kind == (.Other { code: std.os.EINTR }) || e.kind == (.Other { code: std.os.ECANCELED }) {
+        fail MediaError.Cancelled
+    }
+    fail MediaError.Broken("reading from ffmpeg failed")
+}
+
+/// Ajoute à `into` la suite de la sortie de ffmpeg. Rend 0 à sa fin, `None` si rien n'arrive avant `wait_ns`.
+pub fn read_output(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, wait_ns: u64) -> Option<u64>
+    fails { MediaError } {
+    match try child.read_stdout_within(mut into, wait_ns) {
+        .Ok(n) => .Some(n),
+        .Err(e) => read_refused(e)?,
+    }
+}
+
+/// Lit la suite de la sortie d'erreur, comme `read_output`.
+pub fn read_errors(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, wait_ns: u64) -> Option<u64>
+    fails { MediaError } {
+    match try child.read_stderr_within(mut into, wait_ns) {
+        .Ok(n) => .Some(n),
+        .Err(e) => read_refused(e)?,
+    }
+}
+
+/// Vide ce que la sortie d'erreur a déjà reçu, et n'en garde que la fin.
+fn keep_errors(mut child: std.sys.IoChild, mut tail: std.bytes.Bytes, wait_ns: u64) fails { MediaError } {
+    let wait = wait_ns
+    while (read_errors(mut child, mut tail, wait)? ?? 0) > 0 {
+        if tail.len() > STDERR_TAIL { tail.consume(tail.len() - STDERR_TAIL) }
+        wait = 0
+    }
+}
+
+/// La fin de la sortie d'erreur, où les chemins de `hide` sont remplacés : un message ne les révèle pas.
+fn tail_text(tail: std.bytes.Bytes, hide: [str]) -> str {
+    let text: str = std.text.trim(std.text.from_utf8_lossy(tail)).clone()
+    for path in hide {
+        if !path.is_empty() { text = text.replace(path, "<path>").clone() }
+    }
+    text
+}
+
+/// Le code de sortie, négatif pour un signal.
+fn exit_code(exit: std.sys.Exit) -> i64 {
+    match exit {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => -number.to_i64(),
+        _ => -1,
+    }
+}
+
+/// Ferme et attend ffmpeg, et rend son code de sortie.
+pub fn finish(move child: std.sys.IoChild) -> i64 needs { std.sys.Process } fails { MediaError } {
+    match try std.sys.IoChild.close_exit(move child) {
+        .Ok(exit) => exit_code(exit),
+        .Err(_) => fail MediaError.Broken("waiting for ffmpeg failed"),
+    }
+}
+
+fn disk_failure() -> MediaError {
+    .Broken("the decoded audio could not be written or read")
+}
+
+/// Décode n'importe quel audio de `src` dans le fichier `dst`, en WAV PCM16 mono 16 kHz, et rend sa durée en secondes.
+///
+/// ffmpeg lit le chemin et non un tube : un m4a range souvent son index en fin de fichier. Le PCM ne passe en mémoire
+/// que bloc par bloc. Au-delà de `max_seconds` d'audio, ffmpeg est tué et l'erreur est `TooLong` ; après `timeout_s`
+/// secondes, `Unreadable`. `on_long` est appelé une fois, quand l'audio décodé dépasse `long_seconds` : s'il rend faux,
+/// le décodage s'arrête sur `Refused`. Sur toute erreur, `dst` n'existe pas : un `dst` présent est un WAV complet.
+pub fn decode_wav16k(
+    src: str, dst: str, max_seconds: f64, long_seconds: Option<f64>, on_long: || -> bool, timeout_s: f64 = 600.0,
+) -> f64 needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { MediaError } {
+    let .Ok(out) = move try std.sys.Fs.open(dst, .Truncate) else { fail disk_failure() }
+    let result: Result<u64, MediaError> = try {
+        decode_into(src, out, max_seconds, long_seconds, on_long, timeout_s)?
+    }
+    let closed = (try std.sys.Fs.close(move out)).is_ok()
+    match result {
+        .Ok(size) => {
+            if closed { return size.to_f64() / BYTES_PER_SECOND.to_f64() }
+            let _ = try std.sys.Fs.remove(dst)
+            fail disk_failure()
+        },
+        .Err(e) => {
+            let _ = try std.sys.Fs.remove(dst)
+            fail e.clone()
+        },
+    }
+}
+
+/// Écrit le WAV dans `out` et rend la taille du PCM.
+fn decode_into(
+    src: str, out: std.os.Fd, max_seconds: f64, long_seconds: Option<f64>, on_long: || -> bool, timeout_s: f64,
+) -> u64 needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { MediaError } {
+    // L'en-tête, réécrit à la fin avec la taille.
+    if (try std.sys.Fs.write_all(out, wav_header(0))).is_err() { fail disk_failure() }
+    let args: Vec<str> = [
+        "-nostdin", "-hide_banner", "-loglevel", "error",
+        // Options d'entrée : seul le protocole `file` et seuls les démuxeurs de `INPUT_DEMUXERS`.
+        "-protocol_whitelist", "file", "-format_whitelist", INPUT_DEMUXERS,
+        "-i", src.clone(), "-ac", "1", "-ar", "$TRANSCRIPTION_RATE", "-f", "s16le", "pipe:1",
+    ]
+    let child = spawn_ffmpeg(args, .Null, .Capture)?
+    let tail = std.bytes.Bytes.new()
+    let size = match try pump_decoded(mut child, mut tail, out, max_seconds, long_seconds, on_long, timeout_s) {
+        .Ok(n) => n,
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            fail e.clone()
+        },
+    }
+    let code = finish(move child)?
+    if code != 0 {
+        let folder: str = src[0..src.rfind("/") ?? 0].clone()
+        let shown = tail_text(tail, [src.clone(), folder])
+        fail MediaError.Unreadable("ffmpeg could not decode the file (exit $code): $shown")
+    }
+    if size == 0 { fail MediaError.Unreadable("the file contains no audio samples") }
+    let header = wav_header(size)
+    if (try std.sys.Fs.write_at(out, 0, header)).ok() != .Some(WAV_HEADER_SIZE) { fail disk_failure() }
+    size
+}
+
+/// Recopie dans `out` le PCM que ffmpeg rend, sous les limites de `decode_wav16k`.
+fn pump_decoded(
+    mut child: std.sys.IoChild, mut tail: std.bytes.Bytes, out: std.os.Fd, max_seconds: f64, long_seconds: Option<f64>,
+    on_long: || -> bool, timeout_s: f64,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { MediaError } {
+    let deadline = std.sys.Clock.now() + (timeout_s * 1e9).to_u64()
+    let max_pcm = (max_seconds * BYTES_PER_SECOND.to_f64()).to_u64()
+    let threshold: Option<u64> = match long_seconds {
+        .Some(s) => .Some((s * BYTES_PER_SECOND.to_f64()).to_u64()),
+        .None => .None,
+    }
+    let called = false
+    let size: u64 = 0
+    let block = std.bytes.Bytes.new()
+    loop {
+        check_cancelled()?
+        if std.sys.Clock.now() >= deadline {
+            fail MediaError.Unreadable("decoding took longer than ${seconds_text(timeout_s)} seconds")
+        }
+        keep_errors(mut child, mut tail, 0)?
+        block.clear()
+        let .Some(got) = read_output(mut child, mut block, WAIT_NS)? else { continue }
+        if got == 0 { break }
+        if (try std.sys.Fs.write_all(out, block)).is_err() { fail disk_failure() }
+        size += got
+        if size > max_pcm {
+            fail MediaError.TooLong("the audio is longer than ${seconds_text(max_seconds)} seconds")
+        }
+        if threshold is .Some(limit) && !called && size > limit {
+            called = true
+            if !on_long() { fail MediaError.Refused }
+        }
+    }
+    keep_errors(mut child, mut tail, WAIT_NS)?
+    size
+}
+
+/// Une durée comme `f"{x:g}"` l'écrit, pour les valeurs que les limites prennent.
+pub fn seconds_text(seconds: f64) -> str {
+    let text = py_float(seconds)
+    if text.ends_with(".0") { return text[0..text.len() - 2].clone() }
+    text
+}
+
+fn push_le(mut out: Vec<u8>, value: u64, bytes: u64) {
+    let rest = value
+    for _ in 0..bytes {
+        out.push((rest % 256).to_u8())
+        rest /= 256
+    }
+}
+
+/// L'en-tête canonique de 44 octets d'un WAV PCM16 mono 16 kHz dont les données font `pcm_size` octets.
+pub fn wav_header(pcm_size: u64) -> Vec<u8> {
+    let h: Vec<u8> = []
+    h.append_copy(b"RIFF")
+    push_le(mut h, WAV_HEADER_SIZE - 8 + pcm_size, 4)
+    h.append_copy(b"WAVEfmt ")
+    push_le(mut h, 16, 4)
+    push_le(mut h, 1, 2) // PCM entier
+    push_le(mut h, 1, 2) // mono
+    push_le(mut h, TRANSCRIPTION_RATE, 4)
+    push_le(mut h, BYTES_PER_SECOND, 4)
+    push_le(mut h, SAMPLE_WIDTH, 2)
+    push_le(mut h, SAMPLE_WIDTH * 8, 2)
+    h.append_copy(b"data")
+    push_le(mut h, pcm_size, 4)
+    h
+}
+
+/// La taille du PCM d'un WAV écrit par `decode_wav16k`.
+fn pcm_size(path: str) -> u64 needs { std.sys.Fs } fails { MediaError } {
+    let .Ok(st) = try std.sys.Fs.stat(path) else { fail disk_failure() }
+    if st.len < WAV_HEADER_SIZE { fail disk_failure() }
+    st.len - WAV_HEADER_SIZE
+}
+
+/// La durée en secondes d'un WAV écrit par `decode_wav16k`.
+pub fn wav_seconds(path: str) -> f64 needs { std.sys.Fs } fails { MediaError } {
+    pcm_size(path)?.to_f64() / BYTES_PER_SECOND.to_f64()
+}
+
+/// Un WAV canonique des échantillons de `start` à `end` secondes d'un fichier écrit par `decode_wav16k`.
+///
+/// Les bornes deviennent les échantillons `[round(start * 16000), round(end * 16000))`, et la fin est ramenée à celle
+/// du fichier. Seule la tranche est lue.
+pub fn read_wav_slice(path: str, start: f64, end: f64) -> Vec<u8> needs { std.sys.Fs } fails { MediaError } {
+    let total = pcm_size(path)? / SAMPLE_WIDTH
+    let last = std.num.min(sample_at(end), total)
+    let first = std.num.min(sample_at(start), last)
+    let want = (last - first) * SAMPLE_WIDTH
+    let .Ok(file) = move try std.sys.Fs.open(path, .Read) else { fail disk_failure() }
+    defer std.sys.Fs.close_quiet(move file)
+    let pcm = std.bytes.Bytes.new()
+    while pcm.len() < want {
+        let at = WAV_HEADER_SIZE + first * SAMPLE_WIDTH + pcm.len()
+        let got: Option<u64> = try std.sys.Fs.read_at(file, at, want - pcm.len(), mut pcm)
+        if (got ?? 0) == 0 { fail disk_failure() }
+    }
+    let wav = std.bytes.Bytes.new()
+    wav.push_bytes(wav_header(want))
+    wav.push_bytes(pcm)
+    std.bytes.Bytes.into_vec(move wav)
+}
+
+/// Le numéro de l'échantillon à l'instant `seconds`.
+fn sample_at(seconds: f64) -> u64 {
+    let n = py_round(seconds * TRANSCRIPTION_RATE.to_f64())
+    if n < 0 { 0 } else { n.to_u64() }
+}
+
+/// Le type de contenu d'un format de sortie de la voix, ou `None` pour un format inconnu.
+pub fn speech_content_type(fmt: str) -> Option<str> {
+    match fmt {
+        "mp3" => .Some("audio/mpeg"),
+        "opus" => .Some("audio/ogg"),
+        "aac" => .Some("audio/aac"),
+        "flac" => .Some("audio/flac"),
+        "wav" => .Some("audio/wav"),
+        "pcm" => .Some("audio/pcm"),
+        _ => .None,
+    }
+}
+
+/// Le codec et le conteneur d'un format, en options de sortie de ffmpeg.
+fn encoder(fmt: str) -> Vec<str> fails { MediaError } {
+    match fmt {
+        "mp3" => ["-c:a", "libmp3lame", "-b:a", "64k", "-f", "mp3"],
+        "opus" => ["-c:a", "libopus", "-b:a", "32k", "-f", "ogg"],
+        "aac" => ["-c:a", "aac", "-b:a", "64k", "-f", "adts"],
+        "flac" => ["-c:a", "flac", "-f", "flac"],
+        "wav" => ["-c:a", "pcm_s16le", "-f", "wav"],
+        "pcm" => ["-c:a", "pcm_s16le", "-f", "s16le"],
+        _ => fail MediaError.Broken("unknown output format"),
+    }
+}
+
+/// Le filtre ffmpeg qui change la vitesse sans changer la hauteur, vide pour la vitesse 1, `None` hors de [0,25 ; 4].
+/// Un étage `atempo` accepte de 0,5 à 2 ; au-delà, deux étages s'enchaînent.
+pub fn atempo_chain(speed: f64) -> Option<str> {
+    if !(speed >= MIN_SPEED && speed <= MAX_SPEED) { return .None }
+    if speed == 1.0 { return .Some("") }
+    if speed > 2.0 { return .Some("atempo=2.0,atempo=${py_float(speed / 2.0)}") }
+    if speed < 0.5 { return .Some("atempo=0.5,atempo=${py_float(speed / 0.5)}") }
+    .Some("atempo=${py_float(speed)}")
+}
+
+/// Encode du PCM16 mono à `input_rate` hertz dans le format `fmt`, au fur et à mesure que l'entrée arrive.
+///
+/// L'entrée vient de `input`, qu'une autre tâche remplit puis ferme ; chaque bloc encodé part aussitôt dans `emit`. Un
+/// seul ffmpeg rééchantillonne à 24 kHz, applique la vitesse puis encode. Si `emit` rend faux, ffmpeg est tué et la
+/// fonction rend la main sans erreur. Elle ne ferme pas `input` : après un retour anticipé, l'appelant arrête lui-même
+/// la tâche qui le remplit. Un format ou une vitesse inconnus, ou un échec de ffmpeg, donnent `Broken`.
+pub fn encode_stream(
+    input: std.sync.Channel<Vec<u8>>, fmt: str, speed: f64, input_rate: u64, emit: |[u8]| -> bool,
+) needs { std.sys.Process, std.tasks.Tasks } fails { MediaError } {
+    let .Some(tempo) = atempo_chain(speed) else { fail MediaError.Broken("speed out of range") }
+    let filters = "aresample=$SPEECH_RATE"
+    if !tempo.is_empty() { filters.push(",$tempo") }
+    let args: Vec<str> = [
+        "-nostdin", "-hide_banner", "-loglevel", "error",
+        // Sans ces deux options, ffmpeg lit environ cinq secondes d'audio avant d'écrire le premier octet.
+        "-probesize", "32", "-analyzeduration", "0",
+        "-f", "s16le", "-ar", "$input_rate", "-ac", "1", "-i", "pipe:0", "-af", filters,
+    ]
+    args.append_move(encoder(fmt)?)
+    args.append_move(["-flush_packets", "1", "pipe:1"])
+    let child = spawn_ffmpeg(args, .Pipe, .Capture)?
+    let tail = std.bytes.Bytes.new()
+    let to_the_end = match try pump_encoded(mut child, mut tail, input, emit) {
+        .Ok(done) => done,
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            fail e.clone()
+        },
+    }
+    if !to_the_end {
+        std.sys.IoChild.abort(move child)
+        return
+    }
+    let code = finish(move child)?
+    if code != 0 {
+        fail MediaError.Broken("ffmpeg failed to encode (exit $code): ${tail_text(tail, [])}")
+    }
+}
+
+/// Écrit l'entrée et lit la sortie à tour de rôle, sans jamais bloquer sur l'une quand l'autre attend. Rend faux si
+/// `emit` a demandé l'arrêt.
+fn pump_encoded(
+    mut child: std.sys.IoChild, mut tail: std.bytes.Bytes, input: std.sync.Channel<Vec<u8>>, emit: |[u8]| -> bool,
+) -> bool needs { std.sys.Process, std.tasks.Tasks } fails { MediaError } {
+    let pending = std.bytes.Bytes.new()
+    let sent: u64 = 0
+    let feeding = true
+    let moved = true
+    let block = std.bytes.Bytes.new()
+    loop {
+        check_cancelled()?
+        if feeding && sent >= pending.len() {
+            match move input.try_recv() {
+                .Ok(next) => {
+                    pending.clear()
+                    pending.push_bytes(next)
+                    sent = 0
+                },
+                .Err(.Closed) => {
+                    child.close_stdin()
+                    feeding = false
+                },
+                .Err(.Empty) => {},
+            }
+        }
+        if feeding && sent < pending.len() {
+            match try child.write_some(pending.view_range(sent, pending.len())) {
+                .Ok(n) => {
+                    sent += n
+                    moved = true
+                },
+                .Err(e) => if e.kind != .WouldBlock {
+                    // ffmpeg s'est arrêté : la fin de sa sortie et son code de sortie le diront.
+                    child.close_stdin()
+                    feeding = false
+                },
+            }
+        }
+        keep_errors(mut child, mut tail, 0)?
+        block.clear()
+        let wait = if moved { 0 } else { IDLE_NS }
+        moved = false
+        let .Some(got) = read_output(mut child, mut block, wait)? else { continue }
+        if got == 0 { break }
+        moved = true
+        if !emit(block) { return false }
+    }
+    keep_errors(mut child, mut tail, WAIT_NS)?
+    true
+}

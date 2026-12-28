@@ -1,0 +1,144 @@
+namespace dictee
+
+fn silence(start: f64, end: f64) -> Silence {
+    Silence { start, end }
+}
+
+fn near_all(got: Vec<f64>, want: Vec<f64>, tolerance: f64) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        if (got[i] - want[i]).abs() > tolerance { return false }
+    }
+    true
+}
+
+test "la coupe tombe dans le silence le plus proche de 30 s, sinon à 30 s" {
+    let three: Vec<Silence> = [silence(21.0, 21.6), silence(29.0, 29.4), silence(33.0, 34.0)]
+    assert near_all(plan_cuts(65.0, three), [29.2], 1e-9)
+    assert plan_cuts(65.0, [silence(10.0, 11.0), silence(45.0, 46.0)]) == [30.0]
+    // À égale distance, le plus tôt, quel que soit l'ordre des silences.
+    assert near_all(plan_cuts(65.0, [silence(27.9, 28.1), silence(31.9, 32.1)]), [28.0], 1e-9)
+    let unordered: Vec<Silence> = [silence(31.9, 32.1), silence(27.9, 28.1), silence(21.0, 21.6)]
+    assert near_all(plan_cuts(65.0, unordered), [28.0], 1e-9)
+    assert near_all(plan_cuts(95.0, [silence(31.0, 31.2), silence(58.0, 59.0)]), [31.1, 58.5], 1e-9)
+}
+
+test "la fenêtre va de 20 à 40 s, bornes incluses" {
+    let cases: Vec<(f64, f64)> = [(19.9, 30.0), (20.0, 20.0), (40.0, 40.0), (40.1, 30.0)]
+    for case in cases { assert plan_cuts(90.0, [silence(case.0, case.0)])[0] == case.1 }
+}
+
+test "un autre maximum garde les proportions" {
+    assert near_all(plan_cuts(25.0, [silence(10.9, 11.3), silence(19.0, 19.2)], 15.0), [11.1], 1e-9)
+    assert plan_cuts(20.0, [], 15.0) == [11.25]
+}
+
+test "un audio de 40 s ou moins fait un seul morceau" {
+    assert plan_cuts(40.0, []).is_empty()
+    let bounds = chunk_bounds(12.0, [])
+    assert bounds.len() == 1 && bounds[0].0 == 0.0 && bounds[0].1 == 12.0
+}
+
+test "les morceaux couvrent l'audio bout à bout sans dépasser le maximum" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0u64..50 {
+        let duration = 1.0 + rng.unit() * 7199.0
+        let silences: Vec<Silence> = []
+        let position = rng.unit() * 20.0
+        loop {
+            let length = 0.3 + rng.unit() * 1.7
+            if position + length > duration { break }
+            silences.push(silence(position, position + length))
+            position += length + rng.unit() * 50.0
+        }
+        for max in [MAX_CHUNK_S, 15.0] {
+            let bounds = chunk_bounds(duration, plan_cuts(duration, silences, max))
+            assert bounds[0].0 == 0.0 && bounds[bounds.len() - 1].1 == duration
+            for i in 0..bounds.len() {
+                let length = bounds[i].1 - bounds[i].0
+                assert length > 0.0 && length <= max
+                if i + 1 < bounds.len() { assert length >= max * 0.5 && bounds[i].1 == bounds[i + 1].0 }
+            }
+        }
+    }
+}
+
+test "seules les lignes du filtre comptent" {
+    let scan = Scan {}
+    for line in [
+        "Input #0, wav, from 'unused.wav':",
+        "  title : [silencedetect @ 0x1] silence_start: 99",
+        "[silencedetect @ 0x1] silence_end: 3 | silence_duration: 1",
+        "[silencedetect @ 0x1] silence_start: 5",
+        "[silencedetect @ 0x1] silence_end: 6.000063 | silence_duration: 1.000063",
+        "size=N/A time=00:00:12.00 bitrate=N/A speed=5e+03x",
+        "[silencedetect @ 0x1] silence_start: 10.5",
+    ] {
+        read_line(mut scan, line)
+    }
+    assert scan.silences.len() == 1 && scan.silences[0] == silence(5.0, 6.000063)
+    assert scan.open == .Some(10.5)
+}
+
+fn scan_silences(path: str, duration: f64) -> Vec<Silence> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let found: Result<Vec<Silence>, MediaError> = try { detect_silences(path, duration)? }
+    match move found {
+        .Ok(silences) => silences,
+        .Err(_) => [],
+    }
+}
+
+test "les silences d'au moins 0,3 s sont repérés, le dernier se ferme à la durée" {
+    provide {
+        std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks
+    } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-cuts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("tone.wav")?
+        write_wav(path, tone_pcm(30.0, [(10.0, 11.0), (20.0, 20.2)]))
+        let one = scan_silences(path, 30.0)
+        assert one.len() == 1 && close_to(one[0].start, 10.0, 0.05) && close_to(one[0].end, 11.0, 0.05)
+
+        write_wav(path, tone_pcm(12.0, [(10.0, 12.0)]))
+        let last = scan_silences(path, 12.0)
+        assert last.len() == 1 && last[0].end == 12.0
+
+        // Deux cents silences : la sortie de ffmpeg dépasse de loin une lecture.
+        let many: Vec<(f64, f64)> = []
+        for n in 0u64..200 { many.push((n.to_f64() + 0.3, n.to_f64() + 0.7)) }
+        write_wav(path, tone_pcm(200.0, many))
+        let found = scan_silences(path, 200.0)
+        assert found.len() == 200
+        for n in 0u64..200 { assert close_to(found[n].start, n.to_f64() + 0.3, 0.05) }
+
+        // Les coupes tombent dans les silences repérés, la troisième sans silence.
+        write_wav(path, tone_pcm(100.0, [(28.0, 29.0), (58.0, 59.0)]))
+        assert near_all(plan_cuts(100.0, scan_silences(path, 100.0)), [28.5, 58.5, 88.5], 0.05)
+    }
+}
+
+test "un fichier illisible ou une passe trop longue donnent une erreur sans chemin" {
+    provide {
+        std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks
+    } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-cuts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let junk = dir.join("junk.wav")?
+        std.sys.Fs.write(junk, std.bytes.of_str("not audio at all"))?
+        let said = match try { detect_silences(junk, 1.0)? } {
+            .Err(.Unreadable(m)) => m.clone(),
+            _ => "",
+        }
+        assert said.starts_with("ffmpeg could not scan the file for silences")
+        assert !said.contains(dir.path()) && !said.contains("not audio")
+
+        let stuck = dir.join("stuck.wav")?
+        run_tool("mkfifo", [stuck.clone()])
+        let late = match try { detect_silences(stuck, 1.0, 0.5)? } {
+            .Err(.Unreadable(m)) => m.clone(),
+            _ => "",
+        }
+        assert late == "scanning for silences took longer than 0.5 seconds"
+        assert !running(stuck)
+    }
+}
