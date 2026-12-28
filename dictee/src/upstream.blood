@@ -29,8 +29,11 @@ pub struct Answer {
 }
 
 /// Le service ne répond pas : adresse inconnue, connexion refusée ou coupée, délai dépassé, réponse illisible.
+/// `timed_out` dit qu'un délai de l'appel a été dépassé.
 @derive(Copy)
-pub struct Unreachable {}
+pub struct Unreachable {
+    pub timed_out: bool = false
+}
 
 /// Le schéma, l'hôte, le port et le chemin d'une adresse `http://` ou `https://`.
 pub struct Address {
@@ -90,7 +93,7 @@ pub fn dial(at: Address, connect_s: f64) -> std.os.Fd
             .Err(_) => {},
         }
     }
-    fail Unreachable {}
+    fail Unreachable { timed_out: std.sys.Clock.now() >= deadline }
 }
 
 fn open_socket(at: Address, connect_s: f64) -> http.Socket
@@ -109,7 +112,7 @@ fn open_socket(at: Address, connect_s: f64) -> http.Socket
     let seed: [u8; 32] = tls.array32(std.sys.Random.bytes(32) ?? [])
     let shake = tls.io.Handshake.client_manual(move config, move fd, seed, std.sys.Clock.wall())
     let secure: Option<http.Socket> = try http.Socket.handshake(move shake, deadline)
-    move secure ?? fail Unreachable {}
+    move secure ?? fail Unreachable { timed_out: std.sys.Clock.now() >= deadline }
 }
 
 /// Envoie l'appel et rend la réponse entière, quel que soit son statut.
@@ -146,8 +149,9 @@ pub fn exchange(call: Call) -> Answer
 
 fn push(mut sock: http.Socket, bytes: [u8], idle_s: Option<f64>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Unreachable } {
-    let sent: Option<()> = try sock.write_all(bytes, after(idle_s))
-    if sent is .None { fail Unreachable {} }
+    let deadline = after(idle_s)
+    let sent: Option<()> = try sock.write_all(bytes, deadline)
+    if sent is .None { fail Unreachable { timed_out: std.sys.Clock.now() >= deadline } }
 }
 
 fn push_file(mut sock: http.Socket, path: str, idle_s: Option<f64>)
@@ -166,8 +170,9 @@ fn push_file(mut sock: http.Socket, path: str, idle_s: Option<f64>)
 /// Lit encore des octets ; rend 0 à la fin de la connexion.
 fn pull(mut sock: http.Socket, mut rx: std.bytes.Bytes, idle_s: Option<f64>) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Unreachable } {
-    let got: Option<u64> = try sock.read(mut rx, 65536, after(idle_s))
-    got ?? fail Unreachable {}
+    let deadline = after(idle_s)
+    let got: Option<u64> = try sock.read(mut rx, 65536, deadline)
+    got ?? fail Unreachable { timed_out: std.sys.Clock.now() >= deadline }
 }
 
 fn read_answer(mut sock: http.Socket, call: Call) -> Answer
