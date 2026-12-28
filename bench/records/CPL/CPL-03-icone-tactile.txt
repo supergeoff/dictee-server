@@ -1,0 +1,6 @@
+> HEAD /apple-touch-icon.png
+< 200
+< cache-control: public, max-age=86400
+< content-length: 2252
+< content-type: image/png
+cache : public, max-age=86400

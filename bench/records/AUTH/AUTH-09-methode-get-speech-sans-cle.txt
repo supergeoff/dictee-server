@@ -1,0 +1,6 @@
+> GET /v1/audio/speech
+< 405
+< allow: POST
+< content-length: 98
+< content-type: application/json
+{"error":{"message":"Method Not Allowed","type":"invalid_request_error","param":null,"code":null}}

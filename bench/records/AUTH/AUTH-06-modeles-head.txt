@@ -1,0 +1,4 @@
+> HEAD /v1/models
+< 401
+< content-length: 178
+< content-type: application/json

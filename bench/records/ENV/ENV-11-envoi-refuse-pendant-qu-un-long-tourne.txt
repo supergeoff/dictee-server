@@ -1,0 +1,14 @@
+> POST /v1/audio/transcriptions {background=true, file=3100 ms}
+< 200
+< content-length: 223
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"queued","model":"","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":3.1,"progress":0.0,"error":null,"output":null}
+> POST /v1/audio/transcriptions {response_format=text, file=3200 ms}
+< 429
+< content-length: 151
+< content-type: application/json
+{"error":{"message":"Another long transcription is already waiting, try again later.","type":"rate_limit_error","param":null,"code":"long_audio_busy"}}
+fichiers de travail après le refus :
+dossier data/tasks : [<trn 1>, <trn 1>/audio.wav]
+journal <date et heure> INFO dictee task=<trn 1> user=1 mode=raw audio_s=3.1 chunks=1 starts=1 retries=0 engine_ms=<durée> llm_ms=- status=completed error=-
+dossier data/tasks : []

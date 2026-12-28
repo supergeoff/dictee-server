@@ -1,0 +1,6 @@
+> POST /v1/audio/speech {"model": "tts-1", "input": "Bonjour. Au revoir.", "voice": "lucien", "response_format": "wav"}
+< 200
+< content-type: audio/wav
+< transfer-encoding: chunked
+(son codec_name=pcm_s16le sample_rate=24000 channels=1 format_name=wav durée=7 dixièmes)
+journal <date et heure> INFO dictee user=1 route=speech model=tts-1 chars=19 sentences=2 voice=Lucien format=wav first_ms=<durée> engine_ms=<durée> status=200

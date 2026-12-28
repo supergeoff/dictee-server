@@ -1,0 +1,5 @@
+> POST /v1/audio/transcriptions {response_format=text, response_format=xml, file=1300 ms}
+< 200
+< content-length: 23
+< content-type: text/plain; charset=utf-8
+Bonjour à tous. Salut.

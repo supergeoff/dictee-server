@@ -1,0 +1,6 @@
+> POST /v1/audio/transcriptions {file=illisible}
+< 422
+< content-length: 126
+< content-type: application/json
+{"error":{"message":"The audio file could not be read.","type":"invalid_request_error","param":"file","code":"invalid_audio"}}
+journal <date et heure> INFO dictee user=2 route=transcriptions model=dictee-clean mode=clean audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=422 task=-

@@ -1,0 +1,7 @@
+> POST /v1/audio/transcriptions {file=3100 ms}
+< 200
+< content-length: 34
+< content-type: application/json
+{"text":"Bonjour à tous. Salut."}
+journal <date et heure> INFO dictee task=<trn 1> user=default mode=raw audio_s=3.1 chunks=1 starts=1 retries=0 engine_ms=<durée> llm_ms=- status=completed error=-
+journal <date et heure> INFO dictee user=default route=transcriptions model=- mode=raw audio_s=3.1 engine_ms=- llm_ms=- decision=- mismatch=- status=200 task=<trn 1>

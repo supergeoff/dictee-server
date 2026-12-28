@@ -1,0 +1,2 @@
+$ dictee LIVE_MAX_SESSIONS=[1]
+démarre

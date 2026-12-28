@@ -1,0 +1,3 @@
+$ dictee LIVE_MAX_SESSIONS=[deux]
+sortie code 1, 0 octets sur la sortie standard
+configuration error: LIVE_MAX_SESSIONS must be a int, got 'deux'

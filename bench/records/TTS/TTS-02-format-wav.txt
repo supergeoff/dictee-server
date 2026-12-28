@@ -1,0 +1,5 @@
+> POST /v1/audio/speech {"input": "Bonjour à tous. Et bienvenue.", "response_format": "wav"}
+< 200
+< content-type: audio/wav
+< transfer-encoding: chunked
+(son codec_name=pcm_s16le sample_rate=24000 channels=1 format_name=wav durée=11 dixièmes)

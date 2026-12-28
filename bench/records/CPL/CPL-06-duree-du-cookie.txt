@@ -1,0 +1,2 @@
+> GET /login
+< 302, set-cookie : session=…; path=/; Max-Age=1209600; httponly; samesite=lax; secure

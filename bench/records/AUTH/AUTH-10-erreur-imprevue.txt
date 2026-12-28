@@ -1,0 +1,21 @@
+> GET /v1/models
+< 500
+< content-length: 112
+< content-type: application/json
+{"error":{"message":"The server failed to process the request.","type":"server_error","param":null,"code":null}}
+> POST /v1/audio/speech {"input": "Bonjour."}
+< 500
+< content-length: 112
+< content-type: application/json
+{"error":{"message":"The server failed to process the request.","type":"server_error","param":null,"code":null}}
+> POST /v1/audio/transcriptions {file=1000 ms}
+< 500
+< content-length: 112
+< content-type: application/json
+{"error":{"message":"The server failed to process the request.","type":"server_error","param":null,"code":null}}
+journal <date et heure> ERROR dictee unexpected error class=<classe>
+journal <date et heure> ERROR dictee unexpected error class=<classe>
+journal <date et heure> ERROR dictee unexpected error class=<classe>
+journal <date et heure> INFO dictee user=- route=speech model=- chars=- sentences=- voice=- format=- first_ms=- engine_ms=- status=500
+journal <date et heure> INFO dictee user=- route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=500 task=-
+le message de la panne est au journal : true

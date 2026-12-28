@@ -1,0 +1,3 @@
+$ dictee MAX_QUEUED_LONG=[trois]
+sortie code 1, 0 octets sur la sortie standard
+configuration error: MAX_QUEUED_LONG must be a int, got 'trois'

@@ -1,0 +1,3 @@
+$ dictee LIVE_ENGINE=[nemo]
+sortie code 1, 0 octets sur la sortie standard
+configuration error: LIVE_ENGINE must be one of crispasr-stream, got 'nemo'

@@ -1,0 +1,6 @@
+> PUT /v1/audio/transcriptions/trn_x
+< 405
+< allow: GET, HEAD
+< content-length: 98
+< content-type: application/json
+{"error":{"message":"Method Not Allowed","type":"invalid_request_error","param":null,"code":null}}

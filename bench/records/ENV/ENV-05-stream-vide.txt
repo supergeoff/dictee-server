@@ -1,0 +1,5 @@
+> POST /v1/audio/transcriptions {stream=, file=1430 ms}
+< 200
+< content-length: 34
+< content-type: application/json
+{"text":"Bonjour à tous. Salut."}

@@ -1,0 +1,2 @@
+$ dictee TTS_MAX_CONCURRENT=[1]
+démarre

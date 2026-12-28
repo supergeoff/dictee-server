@@ -1,0 +1,5 @@
+> POST /v1/audio/transcriptions {response_format=xml}
+< 400
+< content-length: 190
+< content-type: application/json
+{"error":{"message":"Unsupported response_format 'xml'. Use one of: json, text, srt, vtt, verbose_json, diarized_json.","type":"invalid_request_error","param":"response_format","code":null}}

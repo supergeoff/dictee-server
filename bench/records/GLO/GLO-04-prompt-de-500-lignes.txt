@@ -1,0 +1,5 @@
+> POST /v1/audio/transcriptions {model=dictee, prompt=a\na\na\na\na\na\na\na\na\na\na\na\na\na\na\na\na\na\na\na\na\na\na\na\na\na\na\na\na\na\n… (1000 octets), file=1300 ms}
+< 200
+< content-length: 34
+< content-type: application/json
+{"text":"Bonjour à tous. Salut."}

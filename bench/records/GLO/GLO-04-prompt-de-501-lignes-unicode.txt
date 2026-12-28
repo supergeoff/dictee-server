@@ -1,0 +1,5 @@
+> POST /v1/audio/transcriptions {model=dictee, prompt=a a a a a a a a a a a a a a a … (2001 octets), file=1500 ms}
+< 400
+< content-length: 147
+< content-type: application/json
+{"error":{"message":"prompt is limited to 20000 characters and 500 lines.","type":"invalid_request_error","param":"prompt","code":"invalid_value"}}

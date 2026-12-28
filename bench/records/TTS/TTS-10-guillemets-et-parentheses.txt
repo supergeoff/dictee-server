@@ -1,0 +1,15 @@
+> POST /v1/audio/speech {"input": "Il dit « Salut. » Puis \"Bye.\" (Fin.) [Vraiment.] « Ah !\u00a0» Oui.\u202f» Non.' Si.” Là.", "response_format": "pcm"}
+< 200
+< content-type: audio/pcm
+< transfer-encoding: chunked
+(pcm, 28 dixièmes de seconde)
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"Il dit « Salut. »","voice":"Sofia","response_format":"pcm"}
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"Puis \"Bye.\"","voice":"Sofia","response_format":"pcm"}
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"(Fin.)","voice":"Sofia","response_format":"pcm"}
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"[Vraiment.]","voice":"Sofia","response_format":"pcm"}
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"« Ah ! »","voice":"Sofia","response_format":"pcm"}
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"Oui. »","voice":"Sofia","response_format":"pcm"}
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"Non.'","voice":"Sofia","response_format":"pcm"}
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"Si.”","voice":"Sofia","response_format":"pcm"}
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"Là.","voice":"Sofia","response_format":"pcm"}
+journal <date et heure> INFO dictee user=1 route=speech model=- chars=79 sentences=9 voice=Sofia format=pcm first_ms=<durée> engine_ms=<durée> status=200

@@ -1,9 +1,16 @@
-/// Les cas de la voix, la reformulation, le glossaire et les réglages : familles TTS, CLN, GLO, ENV, CFG, AUTH, CPL, LOG et RUN.
+/// Les cas de la voix, de la reformulation, du glossaire, de l'envoi, de la configuration et du journal : familles TTS,
+/// CLN, GLO, ENV, CFG, AUTH, CPL, LOG et RUN.
 namespace bench
 
 pub fn speech_cases(mut b: Bench)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
-    if b.group("CPL", []) {
-        if b.case("CPL-01/health") { b.http(get("/health")) }
-    }
+    tts_cases(mut b)
+    cln_cases(mut b)
+    glo_cases(mut b)
+    env_cases(mut b)
+    cfg_cases(mut b)
+    auth_cases(mut b)
+    cpl_cases(mut b)
+    log_cases(mut b)
+    run_group_cases(mut b)
 }

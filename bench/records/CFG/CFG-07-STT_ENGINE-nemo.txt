@@ -1,0 +1,3 @@
+$ dictee STT_ENGINE=[nemo]
+sortie code 1, 0 octets sur la sortie standard
+configuration error: STT_ENGINE must be one of crispasr, got 'nemo'

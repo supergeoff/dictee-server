@@ -1,0 +1,3 @@
+$ dictee LIVE_THREADS=[4,0]
+sortie code 1, 0 octets sur la sortie standard
+configuration error: LIVE_THREADS must be a int, got '4,0'

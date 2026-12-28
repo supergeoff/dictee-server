@@ -1,0 +1,177 @@
+/// Les cas de la configuration : famille CFG. Chaque refus est un lancement à part, dont on note le code de sortie et
+/// la dernière ligne de la sortie d'erreur.
+namespace bench
+
+const REQUIRED_NAMES: [str; 9] = [
+    "LITELLM_URL", "LITELLM_API_KEY", "OPENWEBUI_SERVICE_KEY", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET",
+    "PUBLIC_URL", "SESSION_SECRET", "CRISPASR_API_KEY",
+]
+
+pub fn cfg_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    cfg_refusals(mut b)
+    cfg_defaults(mut b)
+}
+
+priv fn cfg_refusals(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("CFG", []) { return }
+    if b.case("CFG-01/toutes-les-absentes") {
+        let extra: Vec<(str, str)> = []
+        for n in REQUIRED_NAMES { extra.push((n.clone(), "<absent>")) }
+        launch(mut b, extra)
+    }
+    for n in REQUIRED_NAMES {
+        if b.case("CFG-01/$n-absente") { launch(mut b, [(n.clone(), "<absent>")]) }
+    }
+    if b.case("CFG-02/cle-crispasr-absente-moteur-nomme") {
+        launch(mut b, [("STT_ENGINE", "crispasr"), ("CRISPASR_API_KEY", "<absent>")])
+    }
+    if b.case("CFG-02/variables-vides-ou-blanches") {
+        launch(mut b, [("CRISPASR_API_KEY", " \t\u{a0}"), ("SESSION_SECRET", ""), ("LITELLM_URL", "  ")])
+    }
+    if b.case("CFG-02/facultatives-vides-ignorees") {
+        launch(mut b, [("STT_ENGINE", "  "), ("MAX_UPLOAD_MB", ""), ("TTS_MAX_CONCURRENT", " "), ("DIAR_METHOD", "")])
+    }
+    if b.case("CFG-03/moteur-avant-les-absentes-et-les-nombres") {
+        launch(mut b, [("STT_ENGINE", "foo"), ("LIVE_ENGINE", "bar"), ("SESSION_SECRET", "<absent>"), ("MAX_UPLOAD_MB", "x")])
+    }
+    if b.case("CFG-03/absentes-avant-les-nombres") {
+        launch(mut b, [("SESSION_SECRET", "<absent>"), ("MAX_UPLOAD_MB", "x")])
+    }
+    if b.case("CFG-03/premier-nombre-illisible-seul") {
+        launch(mut b, [("MAX_UPLOAD_MB", "x"), ("LIVE_THREADS", "y"), ("TTS_MAX_CONCURRENT", "0")])
+    }
+    if b.case("CFG-03/illisible-avant-les-bornes") {
+        launch(mut b, [("TTS_MAX_CONCURRENT", "0"), ("TASK_RETENTION_HOURS", "y")])
+    }
+    let numbers = [
+        ("MAX_UPLOAD_MB", "beaucoup"), ("MAX_UPLOAD_MB", "1.5"), ("MAX_QUEUED_LONG", "trois"),
+        ("LIVE_MAX_SESSIONS", "deux"), ("LIVE_THREADS", "4,0"), ("TTS_SAMPLE_RATE", "24000.0"),
+        ("TTS_MAX_CONCURRENT", "l'un"), ("LONG_AUDIO_SECONDS", "dix"), ("TASK_RETENTION_HOURS", "1h"),
+    ]
+    let i: u64 = 0
+    for c in numbers {
+        i += 1
+        if b.case("CFG-06/illisible-$i-${c.0}") { launch(mut b, [(c.0.clone(), c.1.clone())]) }
+    }
+    for n in ["TTS_MAX_CONCURRENT", "LIVE_MAX_SESSIONS"] {
+        for v in ["0", "-1", "1"] {
+            if b.case("CFG-06/$n-vaut-$v") { launch(mut b, [(n.clone(), v.clone())]) }
+        }
+    }
+    if b.case("CFG-06/les-deux-bornes") { launch(mut b, [("TTS_MAX_CONCURRENT", "0"), ("LIVE_MAX_SESSIONS", "0")]) }
+    if b.case("CFG-06/formes-acceptees") {
+        launch(mut b, [("TASK_RETENTION_HOURS", "1.5"), ("MAX_UPLOAD_MB", " +1_000 "), ("LONG_AUDIO_SECONDS", "1e3")])
+    }
+    for v in ["STT_ENGINE", "LIVE_ENGINE", "TTS_ENGINE"] {
+        for name in ["foo", "nemo"] {
+            if b.case("CFG-07/$v-$name") { launch(mut b, [(v.clone(), name.clone())]) }
+        }
+    }
+    if b.case("CFG-07/casse") { launch(mut b, [("TTS_ENGINE", "OpenAI")]) }
+    if b.case("CFG-07/noms-acceptes") {
+        launch(mut b, [("STT_ENGINE", "crispasr"), ("LIVE_ENGINE", "crispasr-stream"), ("TTS_ENGINE", "openai")])
+    }
+    if b.case("CFG-09/guillemet-non-ferme") {
+        let _ = b.stop()
+        match move spawn_apart(b, [("LIVE_STREAM_ARGS", "--keep 'a")]) {
+            .Some(child) => {
+                let end = settle(mut child)
+                b.note("démarre : ${end == ""}, sortie non nulle : ${end != "" && end != "code 0"}")
+                child.abort()
+            },
+            .None => b.note("! lancement impossible"),
+        }
+    }
+}
+
+/// Le champ numérique `key` d'un corps JSON plat.
+priv fn number(body: str, key: str) -> u64 fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(body)
+    std.json.Cursor.new(bytes).field(key)?.as_u64()?
+}
+
+/// Ouvre une session en direct, envoie 500 ms de silence et note la commande que dictee a lancée.
+priv fn live_argv(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    match move b.ws("/v1/realtime?intent=transcription", [("Authorization", "Bearer $SERVICE_KEY")]) {
+        .Some(w) => {
+            let _ = b.hear_until(mut w, "session.created")
+            append_silence(mut b, mut w)
+            let path = "${b.dir}/live-argv"
+            let until = std.sys.Clock.now() + 10_000_000_000
+            while read_file(path).is_empty() && std.sys.Clock.now() < until { pause(10) }
+            let argv = read_file(path)
+            let words = argv.split(" ")
+            let rest: Vec<str> = []
+            for k in 1..words.len() { rest.push(words[k].clone()) }
+            b.note("lancé : ${std.text.join(rest, " ").replace(b.dir, "<dossier>")}")
+            ws_bye(move w)
+        },
+        .None => {},
+    }
+}
+
+/// 500 ms de silence en PCM 24 kHz, la fréquence par défaut d'une session.
+priv fn append_silence(mut b: Bench, mut w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let pcm = std.bytes.of_str("\u{0}".repeat(24000))
+    let audio = std.enc.base64_str(pcm, .Standard)
+    b.say(mut w, "{\"type\": \"input_audio_buffer.append\", \"audio\": \"$audio\"}", "{input_audio_buffer.append, 24000 octets nuls}")
+}
+
+priv fn cfg_defaults(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let unset: Vec<(str, str)> = [
+        ("CLEANUP_MODEL", "<absent>"), ("DEFAULT_VOICE", "<absent>"), ("LONG_AUDIO_SECONDS", "<absent>"),
+        ("MAX_UPLOAD_MB", "<absent>"), ("MAX_QUEUED_LONG", "<absent>"), ("TASK_RETENTION_HOURS", "<absent>"),
+        ("DIAR_METHOD", "<absent>"), ("LIVE_THREADS", "<absent>"), ("LIVE_STREAM_ARGS", "<absent>"),
+        ("TTS_SAMPLE_RATE", "<absent>"),
+    ]
+    if b.group("CFG", unset) {
+        if b.case("CFG-04/modele-de-reformulation-et-voix") {
+            b.queue("asr", asr_text("un essai des valeurs par défaut"))
+            b.http(tone_req(BOB_KEY, [("model", "dictee-clean")], 1000))
+            b.note_seen("llm")
+            b.http(speak_req(BOB_KEY, "{\"input\": \"Bonjour.\", \"response_format\": \"pcm\"}"))
+            note_posts(mut b)
+        }
+        if b.case("CFG-04/limite-d-envoi-de-300-mo") {
+            raw(
+                mut b, "POST /v1/audio/transcriptions, Content-Length 314572801, corps non envoyé",
+                head_only("/v1/audio/transcriptions", ANNA_KEY, "multipart/form-data; boundary=$BOUNDARY", 314572801),
+            )
+        }
+        if b.case("CFG-04/methode-de-separation-des-personnes") {
+            b.http(tone_req(BOB_KEY, [("model", "dictee-diarize")], 1100))
+            b.note_seen("asr")
+        }
+        if b.case("CFG-04/conservation-de-24-heures") {
+            let first = b.ask(tone_req(BOB_KEY, [("background", "true")], 1200))
+            let id = json_text(first.text(), "id")
+            b.note_log(" starts=", 1)
+            let done = b.ask(get("/v1/audio/transcriptions/$id").auth(BOB_KEY))
+            let body = done.text()
+            let kept = (number(body, "expires_at") ?? 0) - (number(body, "completed_at") ?? 0)
+            b.note("expires_at - completed_at = $kept")
+        }
+        if b.case("CFG-05/voix-a-24000-hz") {
+            b.queue("tts", Answer.pcm(triangle_pcm(24000, 1000, 8000)))
+            b.http(speak_req(BOB_KEY, "{\"input\": \"Bonjour.\", \"response_format\": \"wav\"}"))
+        }
+        if b.case("CFG-05/reglages-de-la-dictee-en-direct") { live_argv(mut b) }
+    }
+    if b.group("CFG", [("TTS_SAMPLE_RATE", "16000"), ("LIVE_THREADS", "2"), ("LIVE_STREAM_ARGS", "--stream-length 8000 --keep 'a  b' c\"d  e\"f \\ g")]) {
+        if b.case("CFG-09/arguments-decoupes-comme-un-shell") { live_argv(mut b) }
+        if b.case("CFG-05/frequence-de-la-voix-reglee") {
+            b.queue("tts", Answer.pcm(triangle_pcm(16000, 1000, 8000)))
+            b.http(speak_req(BOB_KEY, "{\"input\": \"Bonjour.\", \"response_format\": \"wav\"}"))
+        }
+    }
+    if b.group("CFG", [("DB_PATH", "/tmp/banc-speech-ailleurs/sous/dossier/base.db")]) {
+        if b.case("CFG-08/dossier-des-taches-a-cote-de-la-base") {
+            let names = tree("/tmp/banc-speech-ailleurs/sous/dossier", "", 0)
+            b.note("à côté de la base : [${std.text.join(names, ", ")}]")
+        }
+    }
+}

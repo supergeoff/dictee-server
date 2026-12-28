@@ -1,0 +1,6 @@
+> POST /v1/audio/transcriptions {stream=true, background=True, file=1500 ms}
+< 400
+< content-length: 155
+< content-type: application/json
+{"error":{"message":"stream and background cannot be used together.","type":"invalid_request_error","param":"background","code":"unsupported_combination"}}
+dossier data/tasks : []

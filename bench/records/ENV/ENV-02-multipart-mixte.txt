@@ -1,0 +1,6 @@
+> POST /v1/audio/transcriptions [type: multipart/mixed; boundary=x] --x--\r\n
+< 400
+< content-length: 120
+< content-type: application/json
+{"error":{"message":"Send the request as multipart/form-data.","type":"invalid_request_error","param":null,"code":null}}
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-

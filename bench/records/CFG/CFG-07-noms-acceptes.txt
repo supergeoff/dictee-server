@@ -1,0 +1,2 @@
+$ dictee STT_ENGINE=[crispasr] LIVE_ENGINE=[crispasr-stream] TTS_ENGINE=[openai]
+démarre

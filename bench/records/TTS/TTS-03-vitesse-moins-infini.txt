@@ -1,0 +1,5 @@
+> POST /v1/audio/speech {"input": "Une phrase assez longue pour mesurer la vitesse.", "response_format": "wav", "speed": -Infinity}
+< 400
+< content-length: 125
+< content-type: application/json
+{"error":{"message":"speed must be a number between 0.25 and 4.","type":"invalid_request_error","param":"speed","code":null}}
