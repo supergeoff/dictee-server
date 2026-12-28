@@ -7,9 +7,6 @@ pub bundle World = {
     http.HostLookup, std.tasks.Tasks, Accounts, Tasks,
 }
 
-/// Les modèles que l'API publie : texte brut, texte reformulé, personnes marquées.
-const MODELS: [str; 3] = ["dictee", "dictee-clean", "dictee-diarize"]
-
 /// Ce que les requêtes se partagent le temps du service.
 pub struct App {
     pub settings: Settings

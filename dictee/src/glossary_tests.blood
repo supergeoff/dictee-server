@@ -1,0 +1,101 @@
+namespace dictee
+
+fn terms(text: str) -> Vec<GlossaryEntry> {
+    parse_glossary(text)
+}
+
+fn fixed(text: str, glossary: str) -> str {
+    let entries = terms(glossary)
+    correct_text(text, entries.view_of())
+}
+
+fn word(text: str, start: f64, end: f64, speaker: str) -> Word {
+    Word { text: text.clone(), start, end, speaker: if speaker.is_empty() { .None } else { .Some(speaker.clone()) } }
+}
+
+/// Les mots corrigés, joints par `|`.
+fn heard_words(heard: str, glossary: str) -> str {
+    let input: Vec<Word> = []
+    for part in heard.split("|") { input.push(word(part, 0.0, 1.0, "")) }
+    let entries = terms(glossary)
+    let out: Vec<str> = []
+    for w in correct_words(input.view_of(), entries.view_of()) { out.push(w.text.clone()) }
+    std.text.join(out, "|")
+}
+
+const TARVEL: str = "Tarvel (souvent entendu : tarvél)"
+
+test "une variante est remplacée sans égard à la casse" {
+    assert fixed("le projet tarvél avance", TARVEL) == "le projet Tarvel avance"
+    assert fixed("TARVÉL", TARVEL) == "Tarvel" && fixed("Tarvél", TARVEL) == "Tarvel"
+    assert fixed("tarvél,", TARVEL) == "Tarvel," && heard_words("tarvél,", TARVEL) == "Tarvel,"
+}
+
+test "une variante collée à un mot est gardée, et ses caractères sont littéraux" {
+    assert fixed("itlm it é_it 2it ½it", "IT (often heard as: it)") == "itlm IT é_it 2it ½it"
+    assert heard_words("tarvélment", TARVEL) == "tarvélment"
+    assert fixed("du c++ (lang) et (x) a.b", "C++ (often heard as: c++ (lang))") == "du C++ et (x) a.b"
+}
+
+test "la plus longue variante l'emporte" {
+    let glossary = "Claude (often heard as: claude)\nClaude Enterprise (often heard as: claude enterprise)"
+    assert fixed("claude enterprise et claude", glossary) == "Claude Enterprise et Claude"
+    assert fixed("l'ia", "IA (often heard as: ia)\nL-IA (often heard as: l'ia)") == "L-IA"
+    assert heard_words("l'ia", "IA (often heard as: ia)\nL-IA (often heard as: l'ia)") == "L-IA"
+    assert heard_words("sous-tarvél", "$TARVEL\nST (often heard as: sous-tarvél)") == "ST"
+    assert fixed("x", "A (often heard as: x)\nB (often heard as: x)") == "A"
+}
+
+test "les mots d'une variante deviennent un seul mot" {
+    let input: Vec<Word> = [word("le", 0.0, 0.2, "A"), word("cloude", 0.3, 0.6, "A"), word("code", 0.7, 1.0, "B")]
+    let entries = terms("Claude Code (often heard as: cloude code)")
+    let out = correct_words(input.view_of(), entries.view_of())
+    assert out.len() == 2 && out[1].text == "Claude Code" && out[1].start == 0.3 && out[1].end == 1.0
+    assert (out[1].speaker ?? "") == "A"
+    assert heard_words("d'cloude|code-là.", "Claude Code (often heard as: cloude code)") == "d'Claude Code-là."
+    assert heard_words("cloude", "Claude Code (often heard as: cloude code)") == "cloude"
+}
+
+test "un glossaire sans variante ne change rien, et un texte sans mots se corrige" {
+    assert fixed("le projet tarvél", "Tarvel") == "le projet tarvél" && heard_words("tarvél", "Tarvel") == "tarvél"
+    let entries = terms(TARVEL)
+    let final = correct_final(Final { text: "bonjour tarvél", words: [] }, entries.view_of())
+    assert final.text == "bonjour Tarvel" && final.words.is_empty()
+}
+
+test "élision, préfixe, ponctuation et répétition sont gardés" {
+    assert heard_words("d'tarvél", TARVEL) == "d'Tarvel" && heard_words("d’tarvél", TARVEL) == "d’Tarvel"
+    assert heard_words("l'tarvél,", TARVEL) == "l'Tarvel," && heard_words("sous-tarvél", TARVEL) == "sous-Tarvel"
+    assert heard_words("tarvél-tarvél", TARVEL) == "Tarvel-Tarvel" && fixed("tarvél-tarvél", TARVEL) == "Tarvel-Tarvel"
+    assert fixed("d’tarvél et l'tarvél", TARVEL) == "d’Tarvel et l'Tarvel"
+    assert heard_words("Le|modèle|d'tarvél|est", TARVEL) == "Le|modèle|d'Tarvel|est"
+    assert fixed("Le modèle d'tarvél est bon.", TARVEL) == "Le modèle d'Tarvel est bon."
+}
+
+test "les deux apostrophes se valent" {
+    assert fixed("« l’ia » parle", "l'IA (often heard as: l'ia)") == "« l'IA » parle"
+    assert fixed("« l'ia » parle", "l’IA (often heard as: l’ia)") == "« l’IA » parle"
+    assert heard_words("l’ia,", "l'IA (often heard as: l'ia)") == "l'IA,"
+    assert heard_words("l'ia,", "l’IA (often heard as: l’ia)") == "l’IA,"
+}
+
+test "la comparaison suit casefold et IGNORECASE de Python" {
+    // La variante `Straße` se plie en `strasse`, qui ne reconnaît pas `Straße`.
+    assert fixed("Straße STRASSE ſtrasse", "Rue (often heard as: Straße)") == "Straße Rue Rue"
+    assert fixed("ΟΔΟΣ οδος οδοσ", "Rue (often heard as: οδός, οδος)") == "Rue Rue Rue"
+    assert fixed("a \u{a0}b\tc", "X (often heard as: a b c)") == "X"
+    assert fixed("İa ıa", "I (often heard as: ia)") == "I I"
+}
+
+test "mille mots sans variante s'écartent vite devant deux cents variantes" {
+    let lines: Vec<str> = []
+    for i in 0..100 { lines.push("T$i (often heard as: vx${i}q, wy$i zz$i)") }
+    let entries = terms(std.text.join(lines, "\n"))
+    let input: Vec<Word> = []
+    for i in 0..1000 { input.push(word("mot$i", 0.0, 0.5, "")) }
+    input.push(word("vx7q,", 1000.0, 1000.5, ""))
+    let start = std.perf.now_ns()
+    let out = correct_words(input.view_of(), entries.view_of())
+    assert std.perf.now_ns() - start < 500_000_000
+    assert out.len() == 1001 && out[1000].text == "T7,"
+}

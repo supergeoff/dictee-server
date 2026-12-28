@@ -1,0 +1,54 @@
+namespace dictee
+
+fn mode_of(model: str, format: str) -> str {
+    try { resolve_mode(model, format)?.name() } catch { ApiError { .. } => "refused" }
+}
+
+fn engine_language(code: str) -> str {
+    try { to_engine_language(.Some(code.clone()))? } catch { ApiError { status, param, .. } => "$status ${param ?? ""}" }
+}
+
+fn iso_language(code: str) -> str {
+    try { to_iso_language(.Some(code.clone()))? } catch { ApiError { .. } => "refused" }
+}
+
+test "le modèle et le format choisissent le traitement" {
+    assert mode_of("dictee", "json") == "raw" && mode_of("dictee-clean", "json") == "clean"
+    assert mode_of("dictee-clean", "text") == "clean" && mode_of("dictee-clean", "srt") == "raw"
+    assert mode_of("dictee-clean", "vtt") == "raw" && mode_of("dictee-clean", "verbose_json") == "raw"
+    assert mode_of("dictee-diarize", "vtt") == "diarize" && mode_of("gpt-4o-transcribe-diarize", "json") == "diarize"
+    assert mode_of("whisper-1", "json") == "raw" && mode_of("gpt-4o-transcribe", "text") == "raw"
+    assert mode_of("whisper-1", "diarized_json") == "diarize" && mode_of("dictee-clean", "diarized_json") == "diarize"
+    for format in RESPONSE_FORMATS { assert mode_of("dictee", format) != "refused" }
+}
+
+test "un format inconnu ou d'une autre casse est refusé" {
+    assert mode_of("dictee", "JSON") == "refused" && mode_of("dictee", "") == "refused"
+    let e = unsupported_format("xml")
+    assert e.status == 400 && (e.param ?? "") == "response_format" && e.code is .None
+    assert e.message == "Unsupported response_format 'xml'. Use one of: json, text, srt, vtt, verbose_json, diarized_json."
+}
+
+test "le moteur reçoit le code ISO en minuscules" {
+    assert engine_language("fr") == "fr" && engine_language("FR") == "fr" && engine_language("fr-fr") == "fr"
+    assert engine_language("FR-fr") == "fr" && engine_language("fr-FR") == "fr" && engine_language("en-gb") == "en"
+    assert iso_language("fr-FR") == "fr" && iso_language("en-US") == "en" && iso_language("DE") == "de"
+}
+
+test "ce qui n'est pas un code de langue est refusé" {
+    for code in ["french", "f", "fra", "fr_FR", "fr-FRA", "fr-", "-fr", "1f", " fr", "é", "fé", "und", "UND"] {
+        assert engine_language(code) == "400 language"
+    }
+    for code in [" auto", "auto ", "automatic", "aut"] { assert engine_language(code) == "400 language" }
+    for code in ["french", "fr_FR", "fra", "fr-"] { assert iso_language(code) == "refused" }
+}
+
+test "une langue absente ou auto laisse le moteur la détecter" {
+    assert is_auto_language(.None) && to_engine_language(.None)? == "auto" && to_iso_language(.None)? == "und"
+    for code in ["", "auto", "AUTO", "Auto"] {
+        assert is_auto_language(.Some(code.clone()))
+        assert engine_language(code) == "auto" && iso_language(code) == "und"
+    }
+    assert iso_language("und") == "und" && iso_language("UND") == "und"
+    assert !is_auto_language(.Some("fr")) && !is_auto_language(.Some("und"))
+}
