@@ -1,0 +1,226 @@
+/// Découpage d'un corps multipart au fil de sa lecture, sans jamais le garder en entier.
+///
+/// Les règles sont celles de la bibliothèque de l'original : au plus 8 en-têtes par partie et 4224 octets par en-tête,
+/// un corps coupé n'est pas une erreur, et la partie coupée d'un champ est oubliée.
+namespace dictee
+
+const MAX_HEADERS: u64 = 8
+const MAX_HEADER_BYTES: u64 = 4224
+
+@derive(Copy, std.Eq)
+enum State {
+    Start,
+    Headers,
+    Data,
+    End,
+}
+
+/// Ce que le découpage vient de lire.
+pub enum Piece {
+    /// Il faut d'autres octets.
+    More,
+    /// Une partie commence. Son nom est vide si elle n'en a pas.
+    Part { name: str, is_file: bool },
+    /// Les octets d'une partie, retirés du tampon.
+    Data(Vec<u8>),
+    PartEnd,
+    /// Une partie de plus est annoncée, ses en-têtes ne sont pas encore lus.
+    NextPart,
+}
+
+pub struct Malformed {}
+
+pub struct Multipart {
+    /// La frontière précédée de sa fin de ligne.
+    delimiter: Vec<u8>
+    state: State
+    headers: u64
+    disposition: str
+    pub rx: std.bytes.Bytes
+}
+
+pub fn Multipart.new(boundary: str) -> Multipart {
+    Multipart {
+        delimiter: std.bytes.of_str("\r\n--$boundary"),
+        state: .Start,
+        headers: 0,
+        disposition: "",
+        rx: std.bytes.Bytes.new(),
+    }
+}
+
+fn is_token(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+        || b == '!' || (b >= '#' && b <= '\'') || b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_'
+        || b == '`' || b == '|' || b == '~'
+}
+
+/// Vrai entre deux parties, une fois la première annoncée.
+pub fn Multipart.open(m: Multipart) -> bool {
+    m.state == .Headers
+}
+
+/// Avance d'un pas dans ce qui est déjà reçu.
+pub fn Multipart.next(mut m: Multipart) -> Piece fails { Malformed } {
+    match m.state {
+        .Start => m.start()?,
+        .Headers => m.header()?,
+        .Data => m.data(),
+        .End => {
+            m.rx.clear()
+            .More
+        },
+    }
+}
+
+fn Multipart.start(mut m: Multipart) -> Piece fails { Malformed } {
+    if m.rx.len() == 0 { return .More }
+    let first = m.rx.view_of()[0]
+    if first == '\r' || first == '\n' {
+        m.rx.consume(std.bytes.find_byte(m.rx.view_of(), 0, m.rx.len(), '-'))
+        if m.rx.len() == 0 { return .More }
+    }
+    let bytes = m.rx.view_of()
+    let size = m.delimiter.len() - 2
+    for i in 0..std.num.min(size, bytes.len) {
+        if bytes[i] != m.delimiter[i + 2] { fail Malformed {} }
+    }
+    if bytes.len <= size { return .More }
+    let last = bytes[size] == '-'
+    if !last && bytes[size] != '\r' { fail Malformed {} }
+    if bytes.len == size + 1 { return .More }
+    if bytes[size + 1] != (if last { '-' } else { '\n' }) { fail Malformed {} }
+    m.rx.consume(size + 2)
+    if last {
+        m.state = .End
+        return .More
+    }
+    m.begin_part()
+}
+
+fn Multipart.begin_part(mut m: Multipart) -> Piece {
+    m.state = .Headers
+    m.headers = 0
+    m.disposition = ""
+    .NextPart
+}
+
+/// Lit un en-tête, ou la ligne vide qui les termine.
+fn Multipart.header(mut m: Multipart) -> Piece fails { Malformed } {
+    loop {
+        let bytes = m.rx.view_of()
+        if bytes.len == 0 { return .More }
+        if bytes[0] == '\r' {
+            if bytes.len == 1 { return .More }
+            if bytes[1] != '\n' { fail Malformed {} }
+            m.rx.consume(2)
+            m.state = .Data
+            let options = header_options(m.disposition).1
+            return .Part { name: option(options, "name") ?? "", is_file: option(options, "filename") is .Some(_) }
+        }
+        if m.headers == MAX_HEADERS { fail Malformed {} }
+        let colon = std.bytes.find_byte(bytes, 0, bytes.len, ':')
+        for i in 0..colon {
+            if !is_token(bytes[i]) { fail Malformed {} }
+        }
+        if colon == 0 { fail Malformed {} }
+        let end = std.bytes.find_byte(bytes, colon, bytes.len, '\r')
+        let size = if colon < bytes.len { end } else { colon }
+        if size > MAX_HEADER_BYTES { fail Malformed {} }
+        if end + 1 >= bytes.len { return .More }
+        if bytes[end + 1] != '\n' { fail Malformed {} }
+        let from = colon + 1
+        while from < end && bytes[from] == ' ' { from += 1 }
+        if std.text.from_utf8_lossy(bytes[0..colon]).lower() == "content-disposition" {
+            m.disposition = std.text.from_utf8_lossy(bytes[from..end])
+        }
+        m.headers += 1
+        m.rx.consume(end + 2)
+    }
+}
+
+fn Multipart.data(mut m: Multipart) -> Piece {
+    let bytes = m.rx.view_of()
+    let size = m.delimiter.len()
+    let from: u64 = 0
+    loop {
+        let at = std.bytes.find(bytes, from, bytes.len, m.delimiter)
+        if at + size > bytes.len { break }
+        if at + size + 2 > bytes.len {
+            let next: u8 = if at + size < bytes.len { bytes[at + size] } else { '\r' }
+            if next == '\r' || next == '-' { return m.take(at) }
+        } else {
+            let a = bytes[at + size]
+            let b = bytes[at + size + 1]
+            if (a == '\r' && b == '\n') || (a == '-' && b == '-') {
+                if at > 0 { return m.take(at) }
+                m.rx.consume(size + 2)
+                if a == '\r' { m.state = .Headers } else { m.state = .End }
+                m.headers = 0
+                m.disposition = ""
+                return .PartEnd
+            }
+        }
+        from = at + 1
+    }
+    // La fin du tampon peut être le début d'une frontière : elle attend la suite.
+    let keep = std.num.min(size - 1, bytes.len)
+    while keep > 0 && !std.bytes.starts_with(m.delimiter, bytes[bytes.len - keep..]) { keep -= 1 }
+    m.take(bytes.len - keep)
+}
+
+fn Multipart.take(mut m: Multipart, count: u64) -> Piece {
+    if count == 0 { return .More }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(m.rx.view_range(0, count))
+    m.rx.consume(count)
+    .Data(std.bytes.Bytes.into_vec(move out))
+}
+
+fn option(options: Vec<(str, str)>, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for o in options {
+        if o.0 == name { found = .Some(o.1.clone()) }
+    }
+    found
+}
+
+/// La valeur d'un en-tête, en minuscules, et ses paramètres dans l'ordre. Un point-virgule entre guillemets ne sépare
+/// rien, et la forme étendue `nom*=` est ignorée.
+fn header_options(value: str) -> (str, Vec<(str, str)>) {
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    let quoted = false
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '"' && (i == 0 || value.byte(i - 1) != '\\') { quoted = !quoted }
+        if b == ';' && !quoted {
+            parts.push(value[from..i].clone())
+            from = i + 1
+        }
+    }
+    parts.push(value[from..].clone())
+    let options: Vec<(str, str)> = []
+    for i in 1..parts.len() {
+        let part = parts[i].clone()
+        let at = part.find("=") ?? part.len()
+        let key = py_strip(part[0..at])
+        if at < part.len() { key = key.lower() }
+        if key.contains("*") { continue }
+        let v = if at < part.len() { py_strip(part[at + 1..]) } else { "" }
+        if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") {
+            let inner: str = v[1..v.len() - 1].clone()
+            v = inner.replace("\\\\", "\\").replace("\\\"", "\"")
+        }
+        options.push((key, v))
+    }
+    (py_strip(parts[0]).lower(), options)
+}
+
+/// La frontière qu'annonce un `Content-Type: multipart/form-data`.
+pub fn form_boundary(content_type: str) -> Option<str> {
+    let (kind, options) = header_options(content_type)
+    if kind != "multipart/form-data" { return .None }
+    let boundary = option(options, "boundary") ?? ""
+    if boundary == "" { .None } else { .Some(boundary) }
+}
