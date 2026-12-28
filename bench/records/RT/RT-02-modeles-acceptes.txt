@@ -1,0 +1,24 @@
+> WS /v1/realtime?intent=transcription&model=dictee
+< 101
+« {"type":"session.created","event_id":"event_1","session":{"id":"<sess 1>","object":"realtime.transcription_session","type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"dictee","language":null},"turn_detection":null}}}}
+journal <date et heure> INFO dictee route=realtime user=default audio_s=0.0 turns=0 status=closed
+> WS /v1/realtime?intent=transcription&model=dictee-clean
+< 101
+« {"type":"session.created","event_id":"event_1","session":{"id":"<sess 2>","object":"realtime.transcription_session","type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"dictee","language":null},"turn_detection":null}}}}
+journal <date et heure> INFO dictee route=realtime user=default audio_s=0.0 turns=0 status=closed
+> WS /v1/realtime?intent=transcription&model=dictee-diarize
+< 101
+« {"type":"session.created","event_id":"event_1","session":{"id":"<sess 3>","object":"realtime.transcription_session","type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"dictee","language":null},"turn_detection":null}}}}
+journal <date et heure> INFO dictee route=realtime user=default audio_s=0.0 turns=0 status=closed
+> WS /v1/realtime?intent=transcription&model=gpt-4o-transcribe
+< 101
+« {"type":"session.created","event_id":"event_1","session":{"id":"<sess 4>","object":"realtime.transcription_session","type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"dictee","language":null},"turn_detection":null}}}}
+journal <date et heure> INFO dictee route=realtime user=default audio_s=0.0 turns=0 status=closed
+> WS /v1/realtime?intent=transcription&model=cohere-transcribe
+< 101
+« {"type":"session.created","event_id":"event_1","session":{"id":"<sess 5>","object":"realtime.transcription_session","type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"dictee","language":null},"turn_detection":null}}}}
+journal <date et heure> INFO dictee route=realtime user=default audio_s=0.0 turns=0 status=closed
+> WS /v1/realtime?intent=transcription&model=transcribe
+< 101
+« {"type":"session.created","event_id":"event_1","session":{"id":"<sess 6>","object":"realtime.transcription_session","type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"dictee","language":null},"turn_detection":null}}}}
+journal <date et heure> INFO dictee route=realtime user=default audio_s=0.0 turns=0 status=closed

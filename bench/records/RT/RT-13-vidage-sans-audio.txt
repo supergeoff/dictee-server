@@ -1,0 +1,9 @@
+> WS /v1/realtime?intent=transcription
+< 101
+« {"type":"session.created","event_id":"event_1","session":{"id":"<sess 1>","object":"realtime.transcription_session","type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"dictee","language":null},"turn_detection":null}}}}
+» {"type":"input_audio_buffer.clear","event_id":"evt_v"}
+« {"type":"input_audio_buffer.cleared","event_id":"event_2"}
+crispasr non lancé
+» {"type":"session.update","session":{"type":"transcription","audio":{"input":{}}}}
+« {"type":"session.updated","event_id":"event_3","session":{"id":"<sess 1>","object":"realtime.transcription_session","type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"dictee","language":null},"turn_detection":null}}}}
+journal <date et heure> INFO dictee route=realtime user=default audio_s=0.0 turns=0 status=closed

@@ -54,7 +54,7 @@ pub fn live_main(args: Vec<str>) -> u8
     let dir = std.sys.Env.var("BENCH_LIVE_DIR") ?? "."
     let text = std.sys.Fs.read_text("$dir/live.json") ?? "{}"
     let plan: Scenario = std.json.decode(text) ?? Scenario {}
-    let _ = try std.sys.write_text("$dir/live-argv", std.text.join(args, " "))
+    let _ = try std.sys.write_text("$dir/live-argv", std.json.encode(args))
     if plan.exit is .Some(code) { return code.to_u8() }
     if plan.long_line { emit("{\"type\": \"partial\", \"text\": \"${"x".repeat(70000)}\"}") }
     if plan.wait {

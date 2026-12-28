@@ -1,0 +1,28 @@
+> WS /v1/realtime?intent=transcription
+< 101
+« {"type":"session.created","event_id":"event_1","session":{"id":"<sess 1>","object":"realtime.transcription_session","type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"dictee","language":null},"turn_detection":null}}}}
+» bonjour
+« {"type":"error","event_id":"event_2","error":{"type":"invalid_request_error","code":"invalid_json","message":"Each client event must be a JSON object sent as a text message.","param":null,"event_id":null}}
+» 
+« {"type":"error","event_id":"event_3","error":{"type":"invalid_request_error","code":"invalid_json","message":"Each client event must be a JSON object sent as a text message.","param":null,"event_id":null}}
+» [1]
+« {"type":"error","event_id":"event_4","error":{"type":"invalid_request_error","code":"invalid_json","message":"Each client event must be a JSON object sent as a text message.","param":null,"event_id":null}}
+» "texte"
+« {"type":"error","event_id":"event_5","error":{"type":"invalid_request_error","code":"invalid_json","message":"Each client event must be a JSON object sent as a text message.","param":null,"event_id":null}}
+» 3
+« {"type":"error","event_id":"event_6","error":{"type":"invalid_request_error","code":"invalid_json","message":"Each client event must be a JSON object sent as a text message.","param":null,"event_id":null}}
+» null
+« {"type":"error","event_id":"event_7","error":{"type":"invalid_request_error","code":"invalid_json","message":"Each client event must be a JSON object sent as a text message.","param":null,"event_id":null}}
+» NaN
+« {"type":"error","event_id":"event_8","error":{"type":"invalid_request_error","code":"invalid_json","message":"Each client event must be a JSON object sent as a text message.","param":null,"event_id":null}}
+» {"type":
+« {"type":"error","event_id":"event_9","error":{"type":"invalid_request_error","code":"invalid_json","message":"Each client event must be a JSON object sent as a text message.","param":null,"event_id":null}}
+» {} {}
+« {"type":"error","event_id":"event_10","error":{"type":"invalid_request_error","code":"invalid_json","message":"Each client event must be a JSON object sent as a text message.","param":null,"event_id":null}}
+» trame binaire {"type":"input_audio_buffer.commit"}
+« {"type":"error","event_id":"event_11","error":{"type":"invalid_request_error","code":"invalid_json","message":"Each client event must be a JSON object sent as a text message.","param":null,"event_id":null}}
+» commit précédé d'un BOM
+« {"type":"error","event_id":"event_12","error":{"type":"invalid_request_error","code":"invalid_json","message":"Each client event must be a JSON object sent as a text message.","param":null,"event_id":null}}
+» objet avec un entier de 5000 chiffres
+« {"type":"error","event_id":"event_13","error":{"type":"invalid_request_error","code":"invalid_json","message":"Each client event must be a JSON object sent as a text message.","param":null,"event_id":null}}
+journal <date et heure> INFO dictee route=realtime user=default audio_s=0.0 turns=0 status=closed
