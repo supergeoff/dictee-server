@@ -1,0 +1,12 @@
+> POST /v1/audio/transcriptions {file=essai.wav 48364 octets}
+le client raccroche
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=1.5 engine_ms=- llm_ms=- decision=- mismatch=- status=499 task=<trn 1>
+journal <date et heure> INFO dictee task=<trn 1> user=1 mode=raw audio_s=1.5 chunks=1 starts=1 retries=0 engine_ms=<durée> llm_ms=- status=completed error=-
+> POST /v1/audio/transcriptions {file=essai.wav 48364 octets}
+< 200
+< content-length: 16
+< content-type: application/json
+{"text":"Fini."}
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 48364 octets crc=842540207]
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=1.5 engine_ms=- llm_ms=- decision=- mismatch=- status=499 task=<trn 1>
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=1.5 engine_ms=- llm_ms=- decision=- mismatch=- status=200 task=<trn 1>

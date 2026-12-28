@@ -1,0 +1,5 @@
+> POST /v1/audio/transcriptions {stream=true, file=essai.wav 60844 octets}
+le client raccroche avant tout texte
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 60844 octets crc=4221780518]
+reçu asr raccroché avant la réponse
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=1.9 engine_ms=- llm_ms=- decision=- mismatch=- status=499 task=-

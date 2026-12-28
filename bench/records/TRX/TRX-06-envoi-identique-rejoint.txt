@@ -1,0 +1,21 @@
+> POST /v1/audio/transcriptions {model=dictee, file=essai.wav 60844 octets}
+< 200
+< content-length: 34
+< content-type: application/json
+{"text":"Bonjour à tous. Salut."}
+> POST /v1/audio/transcriptions {model=autre, response_format=srt, file=essai.wav 60844 octets}
+< 200
+< content-length: 89
+< content-type: text/plain; charset=utf-8
+1
+00:00:00,000 --> 00:00:01,200
+Bonjour à tous.
+
+2
+00:00:02,000 --> 00:00:02,500
+Salut.
+
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 60844 octets crc=4243075832]
+journal <date et heure> INFO dictee task=<trn 1> user=1 mode=raw audio_s=1.9 chunks=1 starts=1 retries=0 engine_ms=<durée> llm_ms=- status=completed error=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=dictee mode=raw audio_s=1.9 engine_ms=- llm_ms=- decision=- mismatch=- status=200 task=<trn 1>
+journal <date et heure> INFO dictee user=1 route=transcriptions model=autre mode=raw audio_s=1.9 engine_ms=- llm_ms=- decision=- mismatch=- status=200 task=<trn 1>

@@ -1,0 +1,8 @@
+> POST /v1/audio/transcriptions {model=dictee, response_format=srt, file=essai.wav 32044 octets}
+< 200
+< content-length: 51
+< content-type: text/plain; charset=utf-8
+1
+00:00:00,000 --> 00:00:01,500
+Oui non peut-être
+

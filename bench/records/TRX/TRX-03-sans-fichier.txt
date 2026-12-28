@@ -1,0 +1,12 @@
+> POST /v1/audio/transcriptions {response_format=xml, sans fichier}
+< 400
+< content-length: 190
+< content-type: application/json
+{"error":{"message":"Unsupported response_format 'xml'. Use one of: json, text, srt, vtt, verbose_json, diarized_json.","type":"invalid_request_error","param":"response_format","code":null}}
+> POST /v1/audio/transcriptions {response_format=json, sans fichier}
+< 400
+< content-length: 141
+< content-type: application/json
+{"error":{"message":"Missing required parameter: 'file'.","type":"invalid_request_error","param":"file","code":"missing_required_parameter"}}
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-

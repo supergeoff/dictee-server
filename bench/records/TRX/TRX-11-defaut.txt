@@ -1,0 +1,8 @@
+> POST /v1/audio/transcriptions {response_format=verbose_json, file=essai.wav 41964 octets}
+< 200
+< content-length: 408
+< content-type: application/json
+{"task":"transcribe","language":"und","duration":1.31,"text":"Bonjour à tous. Salut.","segments":[{"id":0,"seek":0,"start":0.0,"end":1.2,"text":"Bonjour à tous.","tokens":[],"temperature":0.0,"avg_logprob":0.0,"compression_ratio":0.0,"no_speech_prob":0.0},{"id":1,"seek":0,"start":2.0,"end":2.5,"text":"Salut.","tokens":[],"temperature":0.0,"avg_logprob":0.0,"compression_ratio":0.0,"no_speech_prob":0.0}]}
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 41964 octets crc=3825041315]
+journal <date et heure> INFO dictee task=<trn 1> user=1 mode=raw audio_s=1.3 chunks=1 starts=1 retries=0 engine_ms=<durée> llm_ms=- status=completed error=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=1.3 engine_ms=- llm_ms=- decision=- mismatch=- status=200 task=<trn 1>

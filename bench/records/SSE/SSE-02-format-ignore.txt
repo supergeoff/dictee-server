@@ -1,0 +1,18 @@
+> POST /v1/audio/transcriptions {stream=true, response_format=srt, file=essai.wav 38444 octets}
+< 200
+< cache-control: no-cache
+< content-type: text/event-stream; charset=utf-8
+< transfer-encoding: chunked
+data: {"type": "transcript.text.delta", "delta": "Bonjour à tous. Salut."}
+
+data: {"type": "transcript.text.done", "text": "Bonjour à tous. Salut."}
+
+
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 38444 octets crc=1163736541]
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=1.2 engine_ms=<durée> llm_ms=- decision=- mismatch=0 status=200 task=-
+> POST /v1/audio/transcriptions {stream=true, response_format=xml, file=essai.wav 16044 octets}
+< 400
+< content-length: 190
+< content-type: application/json
+{"error":{"message":"Unsupported response_format 'xml'. Use one of: json, text, srt, vtt, verbose_json, diarized_json.","type":"invalid_request_error","param":"response_format","code":null}}
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-

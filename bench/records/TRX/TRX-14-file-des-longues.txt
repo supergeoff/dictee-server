@@ -1,0 +1,46 @@
+> POST /v1/audio/transcriptions {file=essai.wav 192044 octets}
+-- une courte passe pendant la longue
+> POST /v1/audio/transcriptions {file=essai.wav 64044 octets}
+< 200
+< content-length: 34
+< content-type: application/json
+{"text":"Bonjour à tous. Salut."}
+-- une seconde longue attend son tour
+> POST /v1/audio/transcriptions {background=true, file=essai.wav 224044 octets}
+< 200
+< content-length: 223
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"queued","model":"","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":7.0,"progress":0.0,"error":null,"output":null}
+-- la troisième est refusée, sous toutes ses formes
+> POST /v1/audio/transcriptions {file=essai.wav 256044 octets}
+< 429
+< content-length: 151
+< content-type: application/json
+{"error":{"message":"Another long transcription is already waiting, try again later.","type":"rate_limit_error","param":null,"code":"long_audio_busy"}}
+> POST /v1/audio/transcriptions {background=true, file=essai.wav 288044 octets}
+< 429
+< content-length: 151
+< content-type: application/json
+{"error":{"message":"Another long transcription is already waiting, try again later.","type":"rate_limit_error","param":null,"code":"long_audio_busy"}}
+> POST /v1/audio/transcriptions {stream=true, file=essai.wav 320044 octets}
+< 429
+< content-length: 151
+< content-type: application/json
+{"error":{"message":"Another long transcription is already waiting, try again later.","type":"rate_limit_error","param":null,"code":"long_audio_busy"}}
+moteur appelé 2 fois avant la libération
+< 200
+< content-length: 21
+< content-type: application/json
+{"text":"Première."}
+journal <date et heure> INFO dictee task=<trn 2> user=1 mode=raw audio_s=2.0 chunks=1 starts=1 retries=0 engine_ms=<durée> llm_ms=- status=completed error=-
+journal <date et heure> INFO dictee task=<trn 3> user=1 mode=raw audio_s=6.0 chunks=1 starts=1 retries=0 engine_ms=<durée> llm_ms=- status=completed error=-
+journal <date et heure> INFO dictee task=<trn 1> user=1 mode=raw audio_s=7.0 chunks=1 starts=1 retries=0 engine_ms=<durée> llm_ms=- status=completed error=-
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 192044 octets crc=1303462971]
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 64044 octets crc=149546155]
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 224044 octets crc=2209972275]
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=2.0 engine_ms=- llm_ms=- decision=- mismatch=- status=200 task=<trn 2>
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=7.0 engine_ms=- llm_ms=- decision=- mismatch=- status=200 task=<trn 1>
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=429 task=-
+journal <date et heure> INFO dictee user=2 route=transcriptions model=- mode=raw audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=429 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=429 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=6.0 engine_ms=- llm_ms=- decision=- mismatch=- status=200 task=<trn 3>
