@@ -18,6 +18,8 @@ const SERVICE: u64 = 1
 /// Un côté du relais. Le descripteur est tenu par l'appelant.
 pub struct Side {
     pub rx: std.bytes.Bytes
+    /// Les octets de `rx` déjà lus. Les retirer à chaque trame déplacerait à chaque fois tout le reste.
+    read: u64
     pub tx: std.bytes.Bytes
     /// Le message en cours de réception, quand il vient en plusieurs trames.
     whole: std.bytes.Bytes
@@ -31,6 +33,7 @@ pub struct Side {
 pub fn Side.new(masks: bool) -> Side {
     Side {
         rx: std.bytes.Bytes.new(),
+        read: 0,
         tx: std.bytes.Bytes.new(),
         whole: std.bytes.Bytes.new(),
         opcode: 0,
@@ -71,14 +74,18 @@ fn Side.write_close(mut s: Side, code: u16) needs { std.sys.Random } {
 fn Side.next(mut s: Side) -> Got {
     // Une boucle : un pong ou un fragment ne donne rien à rendre, et ils peuvent se suivre par milliers.
     loop {
-        let (frame, consumed) = match http.ws_decode_frame(s.rx, MAX_MESSAGE) {
+        let (frame, consumed) = match http.ws_decode_frame(s.rx.view_of()[s.read..], MAX_MESSAGE) {
             .Frame { frame, consumed } => (frame, consumed),
             .Incomplete => return .Nothing,
             .TooLarge { .. } => return .Refused(1009),
             // Une trame de texte entière (0x81) n'est mal formée que par un texte qui n'est pas de l'UTF-8.
-            .Malformed => return .Refused(if s.rx.view_of()[0] == 0x81 { 1007 } else { 1002 }),
+            .Malformed => return .Refused(if s.rx.view_of()[s.read] == 0x81 { 1007 } else { 1002 }),
         }
-        s.rx.consume(consumed)
+        s.read += consumed
+        if s.read >= s.rx.len() / 2 {
+            s.rx.consume(s.read)
+            s.read = 0
+        }
         // Seul un client masque ses trames.
         if frame.masked == s.masks { return .Refused(1002) }
         match frame.opcode {

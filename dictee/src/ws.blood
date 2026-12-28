@@ -15,6 +15,8 @@ pub enum WsIn {
 
 /// La lecture d'une WebSocket. Elle emprunte le descripteur de la connexion.
 pub struct WsReader {
+    /// Les octets de `rx` déjà lus. Les retirer à chaque trame déplacerait à chaque fois tout le reste.
+    read: u64
     rx: std.bytes.Bytes
     poll: std.sys.Poller
     whole: std.bytes.Bytes
@@ -74,7 +76,7 @@ pub fn Conn.accept_ws(mut c: Conn, r: Request) -> Option<std.bytes.Bytes> needs 
 
 pub fn WsReader.open(fd: std.os.Fd, rx: std.bytes.Bytes) -> WsReader
     needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    WsReader { rx: rx.clone(), poll: watch(fd)?, whole: std.bytes.Bytes.new(), opcode: 0 }
+    WsReader { read: 0, rx: rx.clone(), poll: watch(fd)?, whole: std.bytes.Bytes.new(), opcode: 0 }
 }
 
 pub fn WsReader.close(mut r: WsReader) needs { std.sys.Poll } {
@@ -120,9 +122,13 @@ pub fn WsWriter.release(move w: WsWriter) {
 pub fn WsReader.next(mut r: WsReader, fd: std.os.Fd, w: WsWriter, deadline: u64) -> Option<WsIn>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     loop {
-        match read_frame(r.rx, if r.opcode == 0 { .None } else { .Some(r.whole.len()) }) {
+        match read_frame(r.rx.view_of()[r.read..], if r.opcode == 0 { .None } else { .Some(r.whole.len()) }) {
             .Frame { fin, opcode, payload, consumed } => {
-                r.rx.consume(consumed)
+                r.read += consumed
+                if r.read >= r.rx.len() / 2 {
+                    r.rx.consume(r.read)
+                    r.read = 0
+                }
                 match opcode {
                     8 => {
                         let v = payload.view_of()
@@ -182,10 +188,9 @@ enum ParsedFrame {
     Refused { code: u16, reason: str },
 }
 
-/// Lit la première trame de `rx`, avec les contrôles de `websockets` dans son ordre. `fragments` est la taille déjà
+/// Lit la première trame de `v`, avec les contrôles de `websockets` dans son ordre. `fragments` est la taille déjà
 /// reçue du message fragmenté en cours.
-fn read_frame(rx: std.bytes.Bytes, fragments: Option<u64>) -> ParsedFrame {
-    let v = rx.view_of()
+fn read_frame(v: [u8], fragments: Option<u64>) -> ParsedFrame {
     if v.len < 2 { return .Incomplete }
     let opcode = v[0] & 15
     if !(opcode <= 2 || opcode >= 8 && opcode <= 10) { return .Refused { code: 1002, reason: "invalid opcode" } }

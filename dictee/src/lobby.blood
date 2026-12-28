@@ -165,16 +165,19 @@ fn head_ended(rx: std.bytes.Bytes) -> bool {
 
 /// Retire de `rx` les trames entières du client, et rend vrai si l'une est sa fermeture ou n'est pas lisible.
 fn said_goodbye(mut rx: std.bytes.Bytes) -> bool {
-    loop {
-        match read_frame(rx, .None) {
+    let read: u64 = 0
+    let ended = loop {
+        match read_frame(rx.view_of()[read..], .None) {
             .Frame { opcode, consumed, .. } => {
-                if opcode == 8 { return true }
-                rx.consume(consumed)
+                if opcode == 8 { break true }
+                read += consumed
             },
-            .Refused { .. } => return true,
-            .Incomplete => return false,
+            .Refused { .. } => break true,
+            .Incomplete => break false,
         }
     }
+    rx.consume(read)
+    ended
 }
 
 /// Confie à un travailleur une connexion dont la tête est entière, ou refusée : il y répond.
