@@ -1,7 +1,1306 @@
-/// Les cas de la page : familles WEB.
+/// Les cas de la page : familles WEB. Les cas qui changent la base ou qui dépendent d'un cache du programme (voix,
+/// aperçus, métadonnées et clés du fournisseur d'identité) ouvrent leur propre groupe, donc un programme neuf.
 namespace bench
+
+/// Le corps d'un formulaire de page : le jeton anti-CSRF de la session fabriquée, puis les champs donnés.
+priv const CSRF: str = "jeton-csrf-du-banc"
+
+priv const ANNA_SESSION: str = "{\"user_id\": 1, \"sub\": \"sub-anna\", \"csrf\": \"jeton-csrf-du-banc\"}"
+priv const BOB_SESSION: str = "{\"user_id\": 2, \"sub\": \"sub-bob\", \"csrf\": \"jeton-csrf-du-banc\"}"
+priv const DAY: i64 = 86400
+priv const FORM_LIMIT: u64 = 262144
 
 pub fn web_cases(mut b: Bench)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
-    let _ = b.ran
+    web_login_cases(mut b)
+    web_callback_cases(mut b)
+    web_token_cases(mut b)
+    web_userinfo_cases(mut b)
+    web_oidc_cases(mut b)
+    web_session_cases(mut b)
+    web_page_cases(mut b)
+    web_static_cases(mut b)
+    web_guard_cases(mut b)
+    web_limit_cases(mut b)
+    web_key_cases(mut b)
+    web_settings_cases(mut b)
+    web_voice_cases(mut b)
+    web_preview_cases(mut b)
+}
+
+/// Ouvre un programme neuf sur une base neuve pour le cas suivant.
+priv fn fresh(mut b: Bench, id: str) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    b.group("WEB", []) && b.case(id)
+}
+
+/// Comme `fresh`, avec des réglages propres ou une base complétée.
+priv fn fresh_with(mut b: Bench, id: str, env: Vec<(str, str)>, seed: str) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("WEB", env) { return false }
+    b.seed = seed.clone()
+    b.case(id)
+}
+
+// --- Cookies signés au format de Starlette ---
+
+priv fn b64url(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+priv fn unix_now() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000_000
+}
+
+/// Un cookie de session tel qu'`itsdangerous` le signe, daté de `age` secondes avant maintenant.
+priv fn mint(payload: str, age: i64, secret: str) -> str needs { std.sys.Clock } {
+    let key = std.crypto.sha1(std.bytes.of_str("itsdangerous.Signersigner$secret"))
+    let stamp = (unix_now() - age).to_u64()
+    let raw = std.bytes.Bytes.new()
+    let started = false
+    for i in 0..8 {
+        let byte = ((stamp >> (56 - 8 * i)) & 255).to_u8()
+        if byte != 0 { started = true }
+        if started { raw.push_byte(byte) }
+    }
+    let data = std.enc.base64_str(std.bytes.of_str(payload), .Standard)
+    let value = "$data.${b64url(raw)}"
+    let sig = std.crypto.hmac_sha1(key, std.bytes.of_str(value))
+    "$value.${b64url(sig)}"
+}
+
+priv fn anna() -> str needs { std.sys.Clock } {
+    mint(ANNA_SESSION, 0, SESSION_SECRET)
+}
+
+priv fn bob() -> str needs { std.sys.Clock } {
+    mint(BOB_SESSION, 0, SESSION_SECRET)
+}
+
+/// Le contenu JSON d'un cookie, ou une chaîne vide.
+priv fn payload_of(cookie: str) -> str {
+    let data = cookie.split(".")[0].clone()
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) ?? []
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn cookie_of(r: Reply) -> str {
+    for h in r.headers {
+        if h.0 == "set-cookie" && h.1.starts_with("session=") {
+            return h.1.split(";")[0].replace("session=", "")
+        }
+    }
+    ""
+}
+
+priv fn with_cookie(move r: Req, cookie: str) -> Req {
+    if cookie == "" { return r }
+    r.header("Cookie", "session=$cookie")
+}
+
+/// La valeur brute du paramètre `name` d'une adresse.
+priv fn query_value(url: str, name: str) -> str {
+    let at = url.find("?") ?? url.len()
+    let query: str = url[std.num.min(at + 1, url.len())..].clone()
+    for pair in query.split("&") {
+        if pair.starts_with("$name=") { return pair[name.len() + 1..].clone() }
+    }
+    ""
+}
+
+/// La fin d'un jeton anti-CSRF dans un formulaire de la page.
+priv fn page_csrf(page: str) -> str {
+    let key = "name=\"csrf\" value=\""
+    let .Some(at) = (try page.find_from(key, 0)).ok() else { return "" }
+    let from = at + key.len()
+    let to = page.find_from("\"", from) ?? from
+    page[from..to].clone()
+}
+
+priv fn key_byte(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '-'
+}
+
+/// La première clé entière (`dk_` et au moins 40 caractères) d'une page, ou une chaîne vide.
+priv fn full_key(page: str) -> str {
+    let from: u64 = 0
+    while (try page.find_from("dk_", from)).ok() is .Some(at) {
+        let end = at + 3
+        while end < page.len() && key_byte(page.byte(end)) { end += 1 }
+        if end - at >= 40 { return page[at..end].clone() }
+        from = end
+    }
+    ""
+}
+
+/// Note le statut, les en-têtes et le corps. La valeur signée d'un cookie, les valeurs aléatoires d'une redirection,
+/// le jeton anti-CSRF aléatoire et une clé nouvelle sont remplacés ; tout le reste est comparé.
+priv fn web_note(mut b: Bench, r: Reply) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let shown = Reply { status: r.status, headers: [], body: r.body.clone() }
+    for h in r.headers {
+        let value = h.1.clone()
+        if h.0 == "set-cookie" {
+            let cookie = cookie_of(r)
+            if cookie != "" && cookie != "null" { value = value.replace(cookie, "<valeur signée>") }
+        }
+        // Starlette tire `Allow` d'un ensemble : son ordre change d'un lancement à l'autre, les méthodes sont triées.
+        if h.0 == "allow" {
+            let methods = value.split(", ")
+            methods.sort()
+            value = std.text.join(methods, ", ")
+        }
+        if h.0 == "location" {
+            for name in ["state", "nonce", "code_challenge"] {
+                let random = query_value(value, name)
+                if random != "" { value = value.replace("$name=$random", "$name=<$name de ${random.len()} car.>") }
+            }
+        }
+        shown.headers.push((h.0.clone(), value))
+    }
+    if r.header("content-type").starts_with("text/html") {
+        let page = r.text()
+        let csrf = page_csrf(page)
+        if csrf != "" && csrf != CSRF { page = page.replace(csrf, "<csrf de ${csrf.len()} car.>") }
+        let key = full_key(page)
+        if key != "" { page = page.replace(key, "<clé nouvelle de ${key.len()} car.>") }
+        shown.body = std.bytes.of_str(page)
+    }
+    b.note_reply(shown)
+    let cookie = cookie_of(r)
+    if cookie != "" && cookie != "null" { note_session(mut b, cookie) }
+}
+
+priv fn session_keys(json: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(json)
+    let out: Vec<str> = []
+    let _ = collect_keys(bytes, mut out) ?? false
+    out
+}
+
+priv fn collect_keys(bytes: [u8], mut out: Vec<str>) -> bool fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(bytes)
+    loop {
+        let .Some(field) = cursor.next_field()? else { break }
+        out.push(std.text.from_utf8_lossy(field.key_raw))
+    }
+    true
+}
+
+/// Note la forme d'un cookie posé : ses clés, et les valeurs qui ne sont pas aléatoires.
+priv fn note_session(mut b: Bench, cookie: str) needs { std.sys.Clock } {
+    let json = payload_of(cookie)
+    let shown: Vec<str> = []
+    let bytes = std.bytes.of_str(json)
+    for key in session_keys(json) {
+        if key.starts_with("_state_oidc_") {
+            let data = state_fields(bytes, key)
+            shown.push("_state_oidc_<state>.{$data}")
+        } else if key == "csrf" {
+            let value = json_text(json, "csrf")
+            let text = if value == CSRF { value } else { "<${value.len()} car.>" }
+            shown.push("csrf=$text")
+        } else {
+            shown.push("$key=${raw_field(bytes, key)}")
+        }
+    }
+    let parts = cookie.split(".")
+    b.note("cookie : ${parts.len()} parties, contenu {${std.text.join(shown, ", ")}}")
+}
+
+priv fn raw_of(bytes: [u8], key: str) -> str fails { std.json.Bad } {
+    let raw = std.json.Cursor.new(bytes).field(key)?.raw()?
+    std.text.from_utf8_lossy(raw)
+}
+
+priv fn raw_field(bytes: [u8], key: str) -> str {
+    raw_of(bytes, key) ?? "?"
+}
+
+priv fn state_fields(bytes: [u8], key: str) -> str {
+    let outer = raw_field(bytes, key)
+    let inner = std.bytes.of_str(outer)
+    let data = std.bytes.of_str(raw_field(inner, "data"))
+    let names = std.text.join(session_keys(raw_field(inner, "data")), ",")
+    let redirect = raw_field(data, "redirect_uri")
+    "data:[$names] redirect_uri=$redirect, exp"
+}
+
+/// Envoie une requête, note la réponse par `web_note` et la rend.
+priv fn web(mut b: Bench, r: Req) -> Reply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let head_only = r.method == "HEAD"
+    let empty = Reply { status: 0, headers: [], body: [] }
+    let .Some(w) = b.send(r) else { return empty }
+    let until = std.sys.Clock.now() + 60_000_000_000
+    let .Some(reply) = w.read_head(until) else {
+        b.note("< connexion fermée sans réponse")
+        w.close()
+        return empty
+    }
+    let whole = w.read_body(mut reply, head_only, until)
+    w.close()
+    web_note(mut b, reply)
+    if !whole { b.note("! flux coupé avant sa fin") }
+    reply
+}
+
+/// Une requête GET avec un cookie, et une ligne qui dit de qui il est.
+priv fn page(mut b: Bench, path: str, cookie: str, who: str) -> Reply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    b.note("cookie envoyé : $who")
+    web(mut b, with_cookie(get(path), cookie))
+}
+
+/// Un `POST` de formulaire avec la session d'Anna et son jeton.
+priv fn submit(mut b: Bench, path: str, fields: Vec<(str, str)>, label: str) -> Reply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let all: Vec<(str, str)> = [("csrf", CSRF)]
+    for f in fields { all.push((f.0.clone(), f.1.clone())) }
+    let cookie = anna()
+    web(mut b, with_cookie(post(path).urlencoded(all, label), cookie))
+}
+
+priv fn check(mut b: Bench, what: str, holds: bool) {
+    b.note("$what : $holds")
+}
+
+// --- Connexion par le fournisseur d'identité ---
+
+priv struct Flow {
+    cookie: str
+    state: str
+    nonce: str
+    challenge: str
+}
+
+/// Demande `/login` avec `cookie` et rend ce que la redirection et le cookie portent.
+priv fn start_login(mut b: Bench, cookie: str) -> Flow
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let r = web(mut b, with_cookie(get("/login"), cookie))
+    let target = r.header("location")
+    Flow {
+        cookie: cookie_of(r),
+        state: query_value(target, "state"),
+        nonce: query_value(target, "nonce"),
+        challenge: query_value(target, "code_challenge"),
+    }
+}
+
+priv fn es_key() -> [u8; 32] {
+    std.crypto.sha256(std.bytes.of_str("clé ES256 du banc"))
+}
+
+priv fn other_key() -> [u8; 32] {
+    std.crypto.sha256(std.bytes.of_str("autre clé ES256 du banc"))
+}
+
+priv fn es_jwk(d: [u8; 32], kid: str) -> str {
+    let point = std.bytes.Bytes.new()
+    tls.p256_public(d, mut point)
+    let x = b64url(point.view_range(1, 33))
+    let y = b64url(point.view_range(33, 65))
+    "{\"kty\": \"EC\", \"crv\": \"P-256\", \"use\": \"sig\", \"alg\": \"ES256\", \"kid\": \"$kid\", \"x\": \"$x\", \"y\": \"$y\"}"
+}
+
+priv fn openssl(args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("openssl")
+    cmd.args = args.clone()
+    let .Ok(out) = try std.sys.Process.run_status(cmd) else { return "" }
+    out.stdout.clone()
+}
+
+/// La clé RSA du groupe, fabriquée au premier besoin dans le dossier du banc.
+priv fn rsa_path(b: Bench) -> str needs { std.sys.Fs, std.sys.Process } {
+    let path = "${b.dir}/rsa.pem"
+    if !(std.sys.Fs.exists(path) ?? false) {
+        let _ = openssl(["genrsa", "-out", path.clone(), "2048"])
+    }
+    path
+}
+
+priv fn rsa_jwk(b: Bench) -> str needs { std.sys.Fs, std.sys.Process } {
+    let text = openssl(["rsa", "-in", rsa_path(b), "-noout", "-modulus"]).trim().replace("Modulus=", "")
+    let n = b64url(std.enc.hex_decode_vec(text) ?? [])
+    "{\"kty\": \"RSA\", \"use\": \"sig\", \"alg\": \"RS256\", \"kid\": \"banc-rs\", \"n\": \"$n\", \"e\": \"AQAB\"}"
+}
+
+priv fn jwks(mut b: Bench) needs { std.sys.Fs, std.sys.Process } {
+    let es = es_jwk(es_key(), "banc-es")
+    let rs = rsa_jwk(b)
+    b.always("oidc /jwks", Answer.json("{\"keys\": [$es, $rs]}"))
+}
+
+/// Un entier DER, ramené à 32 octets.
+priv fn der_scalar(der: [u8], at: u64, mut out: std.bytes.Bytes) -> u64 {
+    let len = der[at + 1].to_u64()
+    let from = at + 2
+    let to = from + len
+    while to - from > 32 { from += 1 }
+    for _ in 0..32 - (to - from) { out.push_byte(0) }
+    out.push_bytes(der[from..to])
+    to
+}
+
+priv fn es_signature(d: [u8; 32], input: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(input))
+    let der = tls.ecdsa_p256_sign(d, digest)
+    let out = std.bytes.Bytes.new()
+    let next = der_scalar(der.view_of(), 2, mut out)
+    let _ = der_scalar(der.view_of(), next, mut out)
+    b64url(out)
+}
+
+priv fn rs_signature(b: Bench, input: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let _ = try std.sys.write_text("${b.dir}/a-signer", input)
+    let _ = openssl(["dgst", "-sha256", "-sign", rsa_path(b), "-out", "${b.dir}/signature", "${b.dir}/a-signer"])
+    b64url(std.sys.Fs.read("${b.dir}/signature") ?? [])
+}
+
+/// Les revendications d'un jeton valide d'Anna ; `changes` les remplace (valeur JSON), `<absent>` en retire une.
+priv fn claims(nonce: str, changes: Vec<(str, str)>) -> str needs { std.sys.Clock } {
+    let now = unix_now()
+    let base: Vec<(str, str)> = [
+        ("iss", "\"http://127.0.0.1:$OIDC_PORT\""), ("sub", "\"sub-anna\""), ("aud", "\"dictee\""),
+        ("exp", "${now + 600}"), ("iat", "$now"), ("nonce", "\"$nonce\""), ("email", "\"anna@exemple.test\""),
+        ("name", "\"Anna\""),
+    ]
+    let all: Map<str, str> = Map.new()
+    let order: Vec<str> = []
+    for c in base {
+        order.push(c.0.clone())
+        all.insert(c.0.clone(), c.1.clone())
+    }
+    for c in changes {
+        if !order.contains(c.0) { order.push(c.0.clone()) }
+        all.insert(c.0.clone(), c.1.clone())
+    }
+    let parts: Vec<str> = []
+    for name in order {
+        let value = all.lookup(name) ?? ""
+        if value != "<absent>" { parts.push("\"$name\": $value") }
+    }
+    "{${std.text.join(parts, ", ")}}"
+}
+
+/// Signe un jeton. `how` : `es`, `rs`, `autre-cle`, `kid-inconnu`, `none`, `hs256`, `es-sans-kid`.
+priv fn jwt_of(b: Bench, how: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let header = match how {
+        "rs" => "{\"alg\": \"RS256\", \"kid\": \"banc-rs\"}",
+        "kid-inconnu" => "{\"alg\": \"ES256\", \"kid\": \"inconnu\"}",
+        "es-sans-kid" => "{\"alg\": \"ES256\"}",
+        "none" => "{\"alg\": \"none\"}",
+        "hs256" => "{\"alg\": \"HS256\", \"kid\": \"banc-es\"}",
+        _ => "{\"alg\": \"ES256\", \"kid\": \"banc-es\", \"typ\": \"JWT\"}",
+    }
+    let input = "${b64url(std.bytes.of_str(header))}.${b64url(std.bytes.of_str(body))}"
+    let signature = match how {
+        "rs" => rs_signature(b, input),
+        "autre-cle" => es_signature(other_key(), input),
+        "none" => "",
+        "hs256" => b64url(std.crypto.hmac_sha256(std.bytes.of_str("secret-oidc-du-banc"), std.bytes.of_str(input))),
+        _ => es_signature(es_key(), input),
+    }
+    "$input.$signature"
+}
+
+/// Fait rendre par `/token` un jeton d'accès et, si `id_token` n'est pas vide, un jeton d'identité.
+priv fn token_answer(mut b: Bench, id_token: str) {
+    let extra = if id_token == "" { "" } else { ", \"id_token\": \"$id_token\"" }
+    b.always("oidc /token", Answer.json("{\"access_token\": \"jeton-acces\", \"token_type\": \"Bearer\", \"expires_in\": 3600$extra}"))
+}
+
+/// Note les échanges de jeton et de profil ; le vérificateur PKCE, aléatoire, est remplacé et comparé au défi.
+priv fn note_exchanges(mut b: Bench, flow: Flow) {
+    for seen in b.seen("oidc") {
+        let line = seen.clone()
+        if !line.contains("/token") && !line.contains("/userinfo") { continue }
+        // Le secret du client se lit dans l'enregistrement s'il est bien celui des réglages.
+        let secret = std.enc.base64_str(std.bytes.of_str("dictee:secret-oidc-du-banc"), .Standard)
+        line = line.replace("Basic $secret", "Basic base64(client:secret)")
+        let at = line.find("code_verifier=") ?? line.len()
+        if at == line.len() {
+            b.note("reçu $line")
+            continue
+        }
+        let from = at + 14
+        let to = line.find_from("&", from) ?? line.len()
+        let verifier: str = line[from..to].clone()
+        let shown = line.replace("code_verifier=$verifier", "code_verifier=<${verifier.len()} car.>")
+        b.note("reçu $shown")
+        let digest = std.crypto.sha256(std.bytes.of_str(verifier))
+        check(mut b, "le défi de /login est le SHA-256 du vérificateur", b64url(digest) == flow.challenge)
+    }
+}
+
+/// Le retour du fournisseur d'identité avec la requête donnée, puis les échanges et le journal.
+priv fn come_back(mut b: Bench, flow: Flow, query: str) -> Reply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    b.note("cookie envoyé : celui de /login")
+    let shown = query.replace("state=${flow.state}", "state=<state>")
+    b.note("retour : $shown")
+    let r = silent_get(mut b, "/auth/callback?$query", flow.cookie)
+    web_note(mut b, r)
+    note_exchanges(mut b, flow)
+    r
+}
+
+/// Comme un GET, mais sans noter la ligne de requête, qui porte des valeurs aléatoires.
+priv fn silent_get(mut b: Bench, path: str, cookie: str) -> Reply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let empty = Reply { status: 0, headers: [], body: [] }
+    let .Ok(w) = move try Wire.open(APP_PORT) else { return empty }
+    let headers: Vec<(str, str)> = []
+    if cookie != "" { headers.push(("Cookie", "session=$cookie")) }
+    w.send(std.bytes.of_str(head_text("GET", path, headers, .None)))
+    let until = std.sys.Clock.now() + 60_000_000_000
+    let .Some(reply) = w.read_head(until) else {
+        b.note("< connexion fermée sans réponse")
+        w.close()
+        return empty
+    }
+    let _ = w.read_body(mut reply, false, until)
+    w.close()
+    reply
+}
+
+/// Note tout le journal du cas : dictee l'écrit avant de répondre, il est donc complet à ce point.
+priv fn note_journal(mut b: Bench) needs { std.sys.Fs, std.sys.Clock } {
+    let lines = b.case_log().len()
+    if lines == 0 {
+        b.note("journal : rien")
+    } else {
+        b.note_log("", lines)
+    }
+}
+
+/// Une connexion complète dont le jeton d'identité suit `changes`, signé selon `how`.
+priv fn login_with(mut b: Bench, how: str, changes: Vec<(str, str)>) -> Reply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    jwks(mut b)
+    let flow = start_login(mut b, "")
+    let token = jwt_of(b, how, claims(flow.nonce, changes))
+    token_answer(mut b, token)
+    let r = come_back(mut b, flow, "code=code-du-banc&state=${flow.state}")
+    note_journal(mut b)
+    r
+}
+
+priv fn web_login_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if fresh(mut b, "WEB-01/sans-session") {
+        let _ = web(mut b, get("/"))
+        let _ = web(mut b, get("/?saved=1"))
+        let _ = web(mut b, Req { method: "HEAD", path: "/" })
+    }
+    if fresh(mut b, "WEB-02/redirection") {
+        let flow = start_login(mut b, "")
+        check(mut b, "le cookie garde le state de la redirection", payload_of(flow.cookie).contains("_state_oidc_${flow.state}"))
+        check(mut b, "le cookie garde le nonce de la redirection", payload_of(flow.cookie).contains(flow.nonce))
+    }
+    if fresh(mut b, "WEB-02/connexions-repetees") {
+        let first = start_login(mut b, "")
+        let second = start_login(mut b, first.cookie)
+        check(mut b, "le second state diffère du premier", first.state != second.state)
+        let third = start_login(mut b, anna())
+        check(mut b, "le state rejoint la session ouverte", payload_of(third.cookie).contains("sub-anna"))
+    }
+    if fresh(mut b, "WEB-02/head") {
+        let _ = web(mut b, Req { method: "HEAD", path: "/login" })
+    }
+    if fresh_with(mut b, "WEB-02/barres-finales", [("PUBLIC_URL", "https://dictee.banc.test///"), ("OIDC_ISSUER", "http://127.0.0.1:$OIDC_PORT/")], "") {
+        let _ = start_login(mut b, "")
+        let _ = page(mut b, "/", anna(), "session d'Anna")
+    }
+    if fresh_with(mut b, "WEB-02/injoignable", [("OIDC_ISSUER", "http://127.0.0.1:9")], "") {
+        let _ = web(mut b, get("/login"))
+        b.note_log("login unavailable", 1)
+    }
+    if fresh(mut b, "WEB-02/metadonnees-en-echec-puis-retablies") {
+        b.queue("oidc", Answer.status(500))
+        let _ = web(mut b, get("/login"))
+        b.note_log("login unavailable", 1)
+        b.queue("oidc", Answer.json("pas du JSON"))
+        let _ = web(mut b, get("/login"))
+        b.note_log("login unavailable", 2)
+        b.queue("oidc", Answer.json("{\"issuer\": \"http://127.0.0.1:$OIDC_PORT\"}"))
+        let _ = web(mut b, get("/login"))
+        b.note_log("login unavailable", 3)
+    }
+}
+
+priv fn web_callback_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if fresh(mut b, "WEB-03/es256") {
+        let r = login_with(mut b, "es", [])
+        check(mut b, "une seule ligne de journal", b.case_log().len() == 1)
+        let _ = page(mut b, "/", cookie_of(r), "session rendue par le retour")
+    }
+    if fresh(mut b, "WEB-03/rs256") {
+        let _ = login_with(mut b, "rs", [])
+    }
+    if fresh(mut b, "WEB-03/session-neuve") {
+        jwks(mut b)
+        let flow = start_login(mut b, mint("{\"user_id\": 2, \"sub\": \"sub-bob\", \"csrf\": \"jeton-csrf-du-banc\", \"autre\": 1}", 0, SESSION_SECRET))
+        let token = jwt_of(b, "es", claims(flow.nonce, []))
+        token_answer(mut b, token)
+        let r = come_back(mut b, flow, "code=code-du-banc&state=${flow.state}")
+        check(mut b, "le jeton anti-CSRF est neuf", json_text(payload_of(cookie_of(r)), "csrf") != CSRF)
+        b.note_log("login", 1)
+    }
+    if fresh(mut b, "WEB-03/nouveau-compte") {
+        let r = login_with(mut b, "es", [("sub", "\"sub-carla\""), ("email", "\"carla@exemple.test\""), ("name", "<absent>")])
+        let _ = page(mut b, "/", cookie_of(r), "session du nouveau compte")
+    }
+    if fresh(mut b, "WEB-03/email-mis-a-jour") {
+        let _ = login_with(mut b, "es", [("sub", "\"sub-bob\""), ("email", "\"Robert@Exemple.test\""), ("name", "\"Robert\"")])
+        b.note("l'ancien email de Bob est libre")
+        let _ = login_again(mut b, [("sub", "\"sub-carla\""), ("email", "\"bob@exemple.test\"")])
+        b.note("le nouvel email de Bob est pris, même dans une autre casse")
+        let _ = login_again(mut b, [("sub", "\"sub-dora\""), ("email", "\"ROBERT@EXEMPLE.TEST\"")])
+    }
+    if fresh(mut b, "WEB-04/state-faux") {
+        jwks(mut b)
+        let flow = start_login(mut b, "")
+        token_answer(mut b, jwt_of(b, "es", claims(flow.nonce, [])))
+        let _ = come_back(mut b, flow, "code=code-du-banc&state=invente")
+        b.note_log("login refused", 1)
+    }
+    if fresh(mut b, "WEB-04/state-absent") {
+        jwks(mut b)
+        let flow = start_login(mut b, "")
+        token_answer(mut b, jwt_of(b, "es", claims(flow.nonce, [])))
+        let _ = come_back(mut b, flow, "code=code-du-banc")
+        b.note_log("login refused", 1)
+    }
+    if fresh(mut b, "WEB-04/sans-cookie") {
+        let _ = web(mut b, get("/auth/callback?code=c&state=s"))
+        let _ = web(mut b, get("/auth/callback"))
+        b.note_log("login refused", 2)
+    }
+    if fresh(mut b, "WEB-04/erreur-oauth") {
+        jwks(mut b)
+        let flow = start_login(mut b, "")
+        let _ = come_back(mut b, flow, "error=access_denied&error_description=detail-a-ne-pas-citer&state=${flow.state}")
+        b.note_log("login refused", 1)
+        check(mut b, "le journal ne cite pas la description", !b.log_text().contains("detail-a-ne-pas-citer"))
+    }
+    if fresh(mut b, "WEB-04/code-absent") {
+        jwks(mut b)
+        let flow = start_login(mut b, "")
+        b.always("oidc /token", Answer { status: 400, body: std.bytes.of_str("{\"error\": \"invalid_request\"}") })
+        let _ = come_back(mut b, flow, "state=${flow.state}")
+        b.note_log("login refused", 1)
+    }
+    if fresh(mut b, "WEB-04/state-perime") {
+        jwks(mut b)
+        let data = "{\"redirect_uri\": \"https://dictee.banc.test/auth/callback\", \"code_verifier\": \"${"v".repeat(48)}\", \"nonce\": \"nonce-du-banc\", \"url\": \"\"}"
+        let cookie = mint("{\"_state_oidc_etat-du-banc\": {\"data\": $data, \"exp\": 1.0}}", 0, SESSION_SECRET)
+        token_answer(mut b, jwt_of(b, "es", claims("nonce-du-banc", [])))
+        b.note("cookie envoyé : un état dont l'échéance est passée")
+        let _ = web(mut b, with_cookie(get("/auth/callback?code=code-du-banc&state=etat-du-banc"), cookie))
+        note_journal(mut b)
+    }
+    if fresh(mut b, "WEB-04/retour-rejoue") {
+        jwks(mut b)
+        let flow = start_login(mut b, "")
+        token_answer(mut b, jwt_of(b, "es", claims(flow.nonce, [])))
+        let r = come_back(mut b, flow, "code=code-du-banc&state=${flow.state}")
+        b.note("même retour avec le cookie de la session ouverte")
+        let again = silent_get(mut b, "/auth/callback?code=code-du-banc&state=${flow.state}", cookie_of(r))
+        web_note(mut b, again)
+        b.note_log("login", 2)
+    }
+    if fresh(mut b, "WEB-05/email-pris") {
+        let _ = login_with(mut b, "es", [("sub", "\"sub-intrus\""), ("email", "\"bob@exemple.test\""), ("name", "\"Intrus\"")])
+        check(mut b, "le journal ne cite pas l'email", !b.log_text().contains("exemple.test"))
+        b.note("le compte de Bob est intact")
+        let _ = web(mut b, get("/v1/models").auth(BOB_KEY))
+        let _ = page(mut b, "/", bob(), "session de Bob")
+    }
+    if fresh(mut b, "WEB-05/email-pris-autre-casse") {
+        let _ = login_with(mut b, "es", [("sub", "\"sub-intrus\""), ("email", "\"BOB@exemple.test\"")])
+    }
+}
+
+/// Une connexion de plus dans le même cas, sur les mêmes clés.
+priv fn login_again(mut b: Bench, changes: Vec<(str, str)>) -> Reply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let flow = start_login(mut b, "")
+    let token = jwt_of(b, "es", claims(flow.nonce, changes))
+    token_answer(mut b, token)
+    let r = silent_get(mut b, "/auth/callback?code=code-du-banc&state=${flow.state}", flow.cookie)
+    web_note(mut b, r)
+    r
+}
+
+/// Un jeton refusé ou accepté : un programme neuf, une connexion complète.
+priv fn token_case(mut b: Bench, id: str, how: str, changes: Vec<(str, str)>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if b.case(id) {
+        let _ = login_with(mut b, how, changes)
+    }
+}
+
+priv fn web_token_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("WEB", []) { return }
+    let now = unix_now()
+    token_case(mut b, "WEB-04/jeton-nonce-faux", "es", [("nonce", "\"autre-nonce\"")])
+    token_case(mut b, "WEB-04/jeton-nonce-absent", "es", [("nonce", "<absent>")])
+    token_case(mut b, "WEB-04/jeton-signature-autre-cle", "autre-cle", [])
+    token_case(mut b, "WEB-04/jeton-alg-none", "none", [])
+    token_case(mut b, "WEB-04/jeton-alg-hs256", "hs256", [])
+    token_case(mut b, "WEB-04/jeton-sans-kid", "es-sans-kid", [])
+    token_case(mut b, "WEB-04/jeton-issuer-faux", "es", [("iss", "\"https://autre.exemple.test\"")])
+    token_case(mut b, "WEB-04/jeton-issuer-barre-finale", "es", [("iss", "\"http://127.0.0.1:$OIDC_PORT/\"")])
+    token_case(mut b, "WEB-04/jeton-issuer-absent", "es", [("iss", "<absent>")])
+    token_case(mut b, "WEB-04/jeton-audience-autre", "es", [("aud", "\"autre\"")])
+    token_case(mut b, "WEB-04/jeton-audience-absente", "es", [("aud", "<absent>")])
+    token_case(mut b, "WEB-04/jeton-audience-liste", "es", [("aud", "[\"dictee\"]")])
+    token_case(mut b, "WEB-04/jeton-audience-double-sans-azp", "es", [("aud", "[\"dictee\", \"autre\"]")])
+    token_case(mut b, "WEB-04/jeton-audience-double-avec-azp", "es", [("aud", "[\"dictee\", \"autre\"]"), ("azp", "\"dictee\"")])
+    token_case(mut b, "WEB-04/jeton-audience-autre-avec-azp", "es", [("aud", "\"autre\""), ("azp", "\"dictee\"")])
+    token_case(mut b, "WEB-04/jeton-azp-autre", "es", [("azp", "\"autre\"")])
+    token_case(mut b, "WEB-04/jeton-expire", "es", [("exp", "${now - 600}")])
+    token_case(mut b, "WEB-04/jeton-expire-dans-la-marge", "es", [("exp", "${now - 30}")])
+    token_case(mut b, "WEB-04/jeton-exp-absent", "es", [("exp", "<absent>")])
+    token_case(mut b, "WEB-04/jeton-exp-texte", "es", [("exp", "\"bientot\"")])
+    token_case(mut b, "WEB-04/jeton-iat-absent", "es", [("iat", "<absent>")])
+    token_case(mut b, "WEB-04/jeton-iat-futur", "es", [("iat", "${now + 3600}")])
+    token_case(mut b, "WEB-04/jeton-nbf-futur", "es", [("nbf", "${now + 3600}")])
+    token_case(mut b, "WEB-04/jeton-at-hash-faux", "es", [("at_hash", "\"AAAAAAAAAAAAAAAAAAAAAA\"")])
+    let half = std.crypto.sha256(std.bytes.of_str("jeton-acces"))
+    token_case(mut b, "WEB-04/jeton-at-hash-juste", "es", [("at_hash", "\"${b64url(half[0..16])}\"")])
+}
+
+priv fn userinfo_answer(mut b: Bench, body: str) {
+    b.always("oidc /userinfo", Answer.json(body))
+}
+
+/// Une connexion dont le jeton suit `changes` et dont `userinfo` répond `body`.
+priv fn userinfo_case(mut b: Bench, id: str, changes: Vec<(str, str)>, body: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if b.case(id) {
+        userinfo_answer(mut b, body)
+        jwks(mut b)
+        let flow = start_login(mut b, "")
+        token_answer(mut b, jwt_of(b, "es", claims(flow.nonce, changes)))
+        let _ = come_back(mut b, flow, "code=code-du-banc&state=${flow.state}")
+        note_journal(mut b)
+    }
+}
+
+priv fn web_userinfo_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("WEB", []) { return }
+    let whole = "{\"sub\": \"sub-anna\", \"email\": \"anna@exemple.test\", \"name\": \"Anna\"}"
+    let no_email: Vec<(str, str)> = [("email", "<absent>")]
+    userinfo_case(mut b, "WEB-04/userinfo-jeton-complet", [], "{\"sub\": \"autre\"}")
+    userinfo_case(mut b, "WEB-04/userinfo-email-absent", no_email.clone(), whole)
+    userinfo_case(mut b, "WEB-04/userinfo-email-blanc", [("email", "\"  \"")], whole)
+    userinfo_case(mut b, "WEB-04/userinfo-sub-nombre", [("sub", "12")], whole)
+    userinfo_case(mut b, "WEB-04/userinfo-sub-different", no_email.clone(), "{\"sub\": \"sub-bob\", \"email\": \"bob@exemple.test\"}")
+    userinfo_case(mut b, "WEB-04/userinfo-sans-email-partout", no_email.clone(), "{\"sub\": \"sub-anna\"}")
+    userinfo_case(mut b, "WEB-04/userinfo-sans-sub", no_email.clone(), "{\"email\": \"anna@exemple.test\"}")
+    userinfo_case(mut b, "WEB-04/userinfo-sans-sub-nulle-part", [("sub", "<absent>")], "{\"email\": \"anna@exemple.test\"}")
+    userinfo_case(mut b, "WEB-04/userinfo-illisible", no_email.clone(), "pas du JSON")
+    userinfo_case(mut b, "WEB-04/userinfo-liste", no_email.clone(), "[1, 2]")
+    if b.case("WEB-04/userinfo-en-echec") {
+        b.always("oidc /userinfo", Answer.status(500))
+        jwks(mut b)
+        let flow = start_login(mut b, "")
+        token_answer(mut b, jwt_of(b, "es", claims(flow.nonce, no_email.clone())))
+        let _ = come_back(mut b, flow, "code=code-du-banc&state=${flow.state}")
+        b.note_log("login refused", 1)
+    }
+    if b.case("WEB-04/sans-id-token") {
+        userinfo_answer(mut b, whole)
+        jwks(mut b)
+        let flow = start_login(mut b, "")
+        token_answer(mut b, "")
+        let _ = come_back(mut b, flow, "code=code-du-banc&state=${flow.state}")
+        b.note_log("login", 1)
+    }
+}
+
+/// Un échec de `/token` : la réponse donnée remplace celle du jeton.
+priv fn bad_token_case(mut b: Bench, id: str, move answer: Answer)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if b.case(id) {
+        jwks(mut b)
+        let flow = start_login(mut b, "")
+        b.always("oidc /token", move answer)
+        let _ = come_back(mut b, flow, "code=code-du-banc&state=${flow.state}")
+        b.note_log("login refused", 1)
+    }
+}
+
+priv fn web_oidc_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if b.group("WEB", []) {
+        bad_token_case(mut b, "WEB-04/token-refuse", Answer { status: 400, body: std.bytes.of_str("{\"error\": \"invalid_grant\", \"error_description\": \"detail-a-ne-pas-citer\"}") })
+        bad_token_case(mut b, "WEB-04/token-500", Answer.status(500))
+        bad_token_case(mut b, "WEB-04/token-illisible", Answer.json("pas du JSON"))
+        bad_token_case(mut b, "WEB-04/token-coupe", Answer { cut: true })
+        bad_token_case(mut b, "WEB-04/token-erreur-en-200", Answer.json("{\"error\": \"invalid_grant\"}"))
+        bad_token_case(mut b, "WEB-04/token-jeton-mal-forme", Answer.json("{\"access_token\": \"jeton-acces\", \"token_type\": \"Bearer\", \"id_token\": \"pas.un.jeton\"}"))
+    }
+    if fresh(mut b, "WEB-04/jwks-en-echec") {
+        b.always("oidc /jwks", Answer.status(500))
+        let flow = start_login(mut b, "")
+        token_answer(mut b, jwt_of(b, "es", claims(flow.nonce, [])))
+        let _ = come_back(mut b, flow, "code=code-du-banc&state=${flow.state}")
+        b.note_log("login refused", 1)
+    }
+    if fresh(mut b, "WEB-04/jwks-relu-pour-une-cle-inconnue") {
+        jwks(mut b)
+        let _ = login_again(mut b, [])
+        let _ = login_again(mut b, [])
+        b.note("lectures de /jwks après deux connexions : ${count_seen(b, "/jwks")}")
+        let flow = start_login(mut b, "")
+        token_answer(mut b, jwt_of(b, "kid-inconnu", claims(flow.nonce, [])))
+        let r = silent_get(mut b, "/auth/callback?code=code-du-banc&state=${flow.state}", flow.cookie)
+        web_note(mut b, r)
+        b.note("lectures de /jwks après un kid inconnu : ${count_seen(b, "/jwks")}")
+        b.note("lectures des métadonnées : ${count_seen(b, "/.well-known")}")
+        b.note_log("login refused", 1)
+    }
+    if fresh(mut b, "WEB-04/jwks-cle-changee") {
+        let es = es_jwk(es_key(), "ancienne")
+        b.queue("oidc", Answer.json("{\"issuer\": \"http://127.0.0.1:$OIDC_PORT\", \"authorization_endpoint\": \"http://127.0.0.1:$OIDC_PORT/authorize\", \"token_endpoint\": \"http://127.0.0.1:$OIDC_PORT/token\", \"jwks_uri\": \"http://127.0.0.1:$OIDC_PORT/jwks\", \"id_token_signing_alg_values_supported\": [\"ES256\"]}"))
+        let flow = start_login(mut b, "")
+        token_answer(mut b, jwt_of(b, "es", claims(flow.nonce, [])))
+        b.queue("oidc", Answer.json("{\"access_token\": \"jeton-acces\", \"token_type\": \"Bearer\", \"id_token\": \"${jwt_of(b, "es", claims(flow.nonce, []))}\"}"))
+        b.queue("oidc", Answer.json("{\"keys\": [$es]}"))
+        jwks(mut b)
+        let _ = come_back(mut b, flow, "code=code-du-banc&state=${flow.state}")
+        b.note("lectures de /jwks : ${count_seen(b, "/jwks")}")
+        b.note_log("login", 1)
+    }
+}
+
+priv fn count_seen(b: Bench, path: str) -> u64 {
+    let n: u64 = 0
+    for line in b.seen("oidc") {
+        if line.contains(path) { n += 1 }
+    }
+    n
+}
+
+// --- Session ---
+
+/// Les trois gardes de session : la page, un `POST` et l'aperçu.
+priv fn probe_session(mut b: Bench, cookie: str, who: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let _ = page(mut b, "/", cookie, who)
+    let _ = web(mut b, with_cookie(post("/settings").urlencoded([("csrf", CSRF)], "{csrf}"), cookie))
+    let _ = page(mut b, "/voice/preview?voice=Lucien", cookie, who)
+}
+
+/// Une session refusée : la base ne change pas, le groupe est partagé.
+priv fn session_case(mut b: Bench, id: str, payload: str, age: i64, secret: str, who: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if b.case(id) {
+        let cookie = mint(payload, age, secret)
+        probe_session(mut b, cookie, who)
+    }
+}
+
+priv fn web_session_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("WEB", []) { return }
+    session_case(mut b, "WEB-06/compte-disparu", "{\"user_id\": 99, \"sub\": \"sub-anna\", \"csrf\": \"jeton-csrf-du-banc\"}", 0, SESSION_SECRET, "compte disparu")
+    session_case(mut b, "WEB-06/numero-repris", "{\"user_id\": 1, \"sub\": \"sub-ancien\", \"csrf\": \"jeton-csrf-du-banc\"}", 0, SESSION_SECRET, "autre sub")
+    session_case(mut b, "WEB-06/sub-absent", "{\"user_id\": 1, \"csrf\": \"jeton-csrf-du-banc\"}", 0, SESSION_SECRET, "sans sub")
+    session_case(mut b, "WEB-06/numero-en-texte", "{\"user_id\": \"1\", \"sub\": \"sub-anna\", \"csrf\": \"jeton-csrf-du-banc\"}", 0, SESSION_SECRET, "user_id en texte")
+    session_case(mut b, "WEB-06/numero-booleen", "{\"user_id\": true, \"sub\": \"sub-anna\", \"csrf\": \"jeton-csrf-du-banc\"}", 0, SESSION_SECRET, "user_id booléen")
+    session_case(mut b, "WEB-06/vide", "{}", 0, SESSION_SECRET, "session vide")
+    session_case(mut b, "WEB-06/expiree", ANNA_SESSION, 14 * DAY + 60, SESSION_SECRET, "âgée de 14 jours et une minute")
+    session_case(mut b, "WEB-06/datee-du-futur", ANNA_SESSION, -600, SESSION_SECRET, "datée de 10 minutes dans le futur")
+    session_case(mut b, "WEB-06/autre-secret", ANNA_SESSION, 0, "un-autre-secret", "signée d'un autre secret")
+    if b.case("WEB-06/presque-expiree") {
+        let _ = page(mut b, "/", mint(ANNA_SESSION, 14 * DAY - 60, SESSION_SECRET), "âgée de 14 jours moins une minute")
+    }
+    if b.case("WEB-06/falsifiee") {
+        let good = anna()
+        let parts = good.split(".")
+        let forged = std.enc.base64_str(std.bytes.of_str(BOB_SESSION), .Standard)
+        let _ = page(mut b, "/", "$forged.${parts[1]}.${parts[2]}", "contenu de Bob sous la signature d'Anna")
+        let _ = page(mut b, "/", "${parts[0]}.${parts[1]}.AAAA", "signature remplacée")
+        let _ = page(mut b, "/", "${parts[0]}.${parts[1]}", "sans signature")
+        let _ = page(mut b, "/", "nimporte", "texte quelconque")
+        let _ = page(mut b, "/", "null", "null")
+        let _ = web(mut b, with_cookie(post("/logout").urlencoded([("csrf", CSRF)], "{csrf}"), "nimporte"))
+    }
+    if b.case("WEB-06/parmi-d-autres-cookies") {
+        b.note("cookie envoyé : un autre cookie, puis la session d'Anna")
+        let r = web(mut b, get("/").header("Cookie", "theme=sombre; session=${anna()}; a=b"))
+        check(mut b, "page servie", r.status == 200)
+    }
+    if b.case("WEB-06/sans-csrf-dans-la-session") {
+        let cookie = mint("{\"user_id\": 1, \"sub\": \"sub-anna\"}", 0, SESSION_SECRET)
+        let _ = web(mut b, with_cookie(post("/settings").urlencoded([("csrf", ""), ("glossary", "x")], "{csrf vide, glossary}"), cookie))
+    }
+    if b.case("WEB-06/v1-ignore-le-cookie") {
+        let _ = page(mut b, "/v1/models", anna(), "session d'Anna")
+        let _ = web(mut b, with_cookie(get("/v1/models").auth(ANNA_KEY), anna()))
+    }
+}
+
+// --- Page, en-têtes et fichiers fixes ---
+
+priv fn web_page_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if fresh(mut b, "WEB-07/page-d-anna") {
+        // WEB-08 et WEB-09 : la page entière, voix du compte cochée, style résumé par son empreinte.
+        let r = page(mut b, "/", anna(), "session d'Anna")
+        check(mut b, "la clé semée est datée du 02/01/2026", r.text().contains("<td>2026-01-02</td>"))
+        let _ = page(mut b, "/?saved=1", anna(), "session d'Anna")
+        for query in ["?saved=0", "?saved=true", "?saved=1&saved=0", "?saved=0&saved=1"] {
+            let q = silent_get(mut b, "/$query", anna())
+            check(mut b, "$query annonce l'enregistrement", q.text().contains("Modifications enregistrées"))
+        }
+        let _ = web(mut b, with_cookie(Req { method: "HEAD", path: "/" }, anna()))
+    }
+    if fresh(mut b, "WEB-08/cle-revoquee-d-avance") {
+        let cookie = mint("{\"user_id\": 2, \"sub\": \"sub-bob\", \"csrf\": \"jeton-csrf-du-banc\"}", 0, SESSION_SECRET)
+        let _ = web(mut b, with_cookie(post("/keys/2/revoke").urlencoded([("csrf", CSRF)], "{csrf}"), cookie))
+        let _ = page(mut b, "/", bob(), "session de Bob, clé révoquée")
+    }
+    if fresh_with(mut b, "WEB-08/aucune-cle", [], "delete from api_keys where user_id = 2;") {
+        let _ = page(mut b, "/", bob(), "session de Bob")
+    }
+    let hostile = "insert into api_keys (user_id, label, prefix, hash, created_at, last_used_at, revoked_at) values (1, '<b>gras</b> & \"guillemets'' é', 'dk_<i>&\"', 'h1', '2025-05-06T07:08:09+00:00', '2025-06-07T07:08:09+00:00', null); update settings set glossary = char(10) || 'premier  terme' || char(10) || char(10) || '</textarea><script>alert(1)</script> & \"x\" ''y''', instructions = '  Sois   bref. {{ 7*7 }}  ', voice = 'inconnue' where user_id = 1;"
+    if fresh_with(mut b, "WEB-08/echappement", [("PUBLIC_URL", "https://dictee.banc.test/<a&\"'>/")], hostile) {
+        let _ = page(mut b, "/", anna(), "session d'Anna")
+        note_journal(mut b)
+    }
+    if fresh(mut b, "WEB-08/moteur-de-voix-en-panne") {
+        b.always("tts /v1/audio/voices", Answer.status(500))
+        let _ = page(mut b, "/", anna(), "session d'Anna")
+        b.note_log("voices unavailable", 1)
+        b.note("la liste est relue au passage suivant")
+        b.always("tts /v1/audio/voices", Answer.json(VOICES_DEFAULT))
+        let r = silent_get(mut b, "/", anna())
+        check(mut b, "les lecteurs sont revenus", r.text().contains("<audio"))
+        b.note_seen("tts")
+    }
+    if fresh(mut b, "WEB-08/voix-illisibles") {
+        b.queue("tts", Answer.json("{\"voices\": \"Sofia\"}"))
+        b.queue("tts", Answer.json("pas du JSON"))
+        b.always("tts /v1/audio/voices", Answer { cut: true })
+        for _ in 0..2 {
+            let r = silent_get(mut b, "/", anna())
+            check(mut b, "page ${r.status} avec la liste indisponible", r.text().contains("indisponible"))
+        }
+        b.note_log("voices unavailable", 2)
+    }
+}
+
+priv fn web_static_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("WEB", []) { return }
+    for name in ["icon.svg", "apple-touch-icon.png", "fonts/Figtree-Variable.ttf"] {
+        let file = name.replace("fonts/", "")
+        if b.case("WEB-10/$file") {
+            let _ = web(mut b, get("/$name"))
+            let _ = web(mut b, Req { method: "HEAD", path: "/$name" })
+            let _ = web(mut b, get("/$name").header("Range", "bytes=0-3").header("Accept-Encoding", "gzip").header("If-None-Match", "*"))
+            let _ = web(mut b, post("/$name"))
+        }
+    }
+    if b.case("WEB-10/chemins-voisins") {
+        for path in ["/fonts/OFL.txt", "/static/icon.svg", "/icon.svg/", "/favicon.ico", "/fonts/../icon.svg", "/%69con.svg", "/icon.svg?v=2"] {
+            let _ = web(mut b, get(path))
+        }
+    }
+    if b.case("WEB-07/routes-et-methodes") {
+        for path in ["/login/", "/keys/", "/nulle-part", "//", "/keys", "/logout", "/settings", "/keys/1/revoke", "/keys/abc/revoke"] {
+            let _ = web(mut b, get(path))
+        }
+        for path in ["/", "/login", "/auth/callback", "/voice/preview", "/keys/-1/revoke", "/keys/1.5/revoke"] {
+            let _ = web(mut b, post(path))
+        }
+        let _ = web(mut b, Req { method: "HEAD", path: "/logout" })
+        let _ = web(mut b, Req { method: "OPTIONS", path: "/" })
+    }
+}
+
+// --- Gardes des POST ---
+
+priv fn web_guard_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("WEB", []) { return }
+    let routes: Vec<(str, str)> = [
+        ("keys", "/keys"), ("revoke", "/keys/1/revoke"), ("settings", "/settings"),
+        ("reset-instructions", "/settings/reset-instructions"), ("logout", "/logout"),
+    ]
+    for route in routes {
+        let name = route.0.clone()
+        let path = route.1.clone()
+        if b.case("WEB-11/$name") {
+            let fields: Vec<(str, str)> = [("label", "x"), ("glossary", "x")]
+            let _ = web(mut b, post(path).urlencoded(fields.clone(), "{sans session, sans csrf}"))
+            let _ = web(mut b, with_cookie(post(path).urlencoded(fields.clone(), "{sans csrf}"), anna()))
+            let wrong: Vec<(str, str)> = [("csrf", "faux"), ("label", "x"), ("glossary", "x")]
+            let _ = web(mut b, with_cookie(post(path).urlencoded(wrong, "{csrf faux}"), anna()))
+            let _ = page(mut b, "/", anna(), "session d'Anna, restée ouverte")
+        }
+    }
+    if b.case("WEB-11/jeton-ailleurs") {
+        let cookie = anna()
+        let _ = web(mut b, with_cookie(post("/settings?csrf=$CSRF").urlencoded([("glossary", "x")], "{glossary}"), cookie))
+        let _ = web(mut b, with_cookie(post("/settings").header("X-CSRF-Token", CSRF).urlencoded([("glossary", "x")], "{glossary}"), cookie))
+        let json = "{\"csrf\": \"$CSRF\", \"glossary\": \"x\"}"
+        let _ = web(mut b, with_cookie(post("/settings").json(json), cookie))
+        let text = post("/settings").header("Content-Type", "text/plain")
+        text.body = std.bytes.of_str("csrf=$CSRF&glossary=x")
+        let _ = web(mut b, with_cookie(text, cookie))
+        let accent: Vec<(str, str)> = [("csrf", "é$CSRF"), ("glossary", "x")]
+        let _ = web(mut b, with_cookie(post("/settings").urlencoded(accent, "{csrf avec un accent}"), cookie))
+        let form = Form.new().field("csrf", CSRF).file("csrf", "c.txt", "text/plain", std.bytes.of_str("faux"))
+        let _ = web(mut b, with_cookie(post("/settings").form(move form, "{csrf, puis un fichier nommé csrf}"), cookie))
+    }
+}
+
+// --- Limites de taille et formats de formulaire ---
+
+/// Envoie des octets bruts sur `/settings` et note la réponse : en-têtes choisis, corps en morceaux ou absent.
+priv fn raw_post(mut b: Bench, label: str, headers: Vec<(str, str)>, body: [u8])
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    b.note("> POST /settings $label")
+    let .Ok(w) = move try Wire.open(APP_PORT) else { return }
+    let sent = std.bytes.Bytes.new()
+    sent.push_str("POST /settings HTTP/1.1\r\nHost: banc.test\r\n")
+    for h in headers { sent.push_str("${h.0}: ${h.1}\r\n") }
+    sent.push_str("\r\n")
+    sent.push_bytes(body)
+    w.send(sent)
+    let until = std.sys.Clock.now() + 10_000_000_000
+    let .Some(reply) = w.read_head(until) else {
+        b.note("< aucune réponse")
+        w.close()
+        return
+    }
+    let _ = w.read_body(mut reply, false, until)
+    w.close()
+    web_note(mut b, reply)
+}
+
+/// Le corps au codage `chunked`, en morceaux de 16 Kio au plus, suivi de sa fin.
+priv fn chunked(body: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    while from < body.len() {
+        let size = std.num.min(16384, body.len() - from)
+        out.push_hex(size, 4, .Lower)
+        out.push_str("\r\n")
+        out.push_str_range(body, from, size)
+        out.push_str("\r\n")
+        from += size
+    }
+    out.push_str("0\r\n\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn padded(start: str, len: u64) -> str {
+    "$start${"x".repeat(len - start.len())}"
+}
+
+priv fn web_limit_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("WEB", []) { return }
+    let form = "application/x-www-form-urlencoded"
+    if b.case("WEB-11/corps-non-lu-sans-session") {
+        raw_post(mut b, "{sans session, 100 octets annoncés, rien envoyé}", [("Content-Type", form.clone()), ("Content-Length", "100")], [])
+        raw_post(mut b, "{sans session, 10 Mo annoncés}", [("Content-Type", form.clone()), ("Content-Length", "10000000")], [])
+    }
+    if b.case("WEB-12/annonce-trop-grand") {
+        let cookie = anna()
+        raw_post(mut b, "{${FORM_LIMIT + 1} octets annoncés, rien envoyé}", [("Cookie", "session=$cookie"), ("Content-Type", form.clone()), ("Content-Length", "${FORM_LIMIT + 1}")], [])
+    }
+    if b.case("WEB-12/taille-exacte") {
+        let cookie = anna()
+        let body = padded("csrf=$CSRF&padding=", FORM_LIMIT)
+        raw_post(mut b, "{$FORM_LIMIT octets, champ inconnu}", [("Cookie", "session=$cookie"), ("Content-Type", form.clone()), ("Content-Length", "$FORM_LIMIT")], std.bytes.of_str(body))
+    }
+    if b.case("WEB-12/morceaux") {
+        let cookie = anna()
+        let headers: Vec<(str, str)> = [("Cookie", "session=$cookie"), ("Content-Type", form.clone()), ("Transfer-Encoding", "chunked")]
+        let small = chunked(padded("csrf=$CSRF&padding=", 32768))
+        raw_post(mut b, "{32 Kio en morceaux}", headers.clone(), small.view_of())
+        let large = chunked(padded("csrf=$CSRF&glossary=", FORM_LIMIT + 16384))
+        raw_post(mut b, "{272 Kio en morceaux}", headers.clone(), large.view_of())
+    }
+    if b.case("WEB-12/multipart") {
+        let cookie = anna()
+        let _ = web(mut b, with_cookie(post("/settings").header("Content-Type", "multipart/form-data"), cookie))
+        let broken = post("/settings").header("Content-Type", "multipart/form-data; boundary=$BOUNDARY")
+        broken.body = std.bytes.of_str("ceci n'est pas un formulaire")
+        broken.label = "{multipart illisible}"
+        let _ = web(mut b, with_cookie(broken, cookie))
+        let many = Form.new().field("csrf", CSRF)
+        for i in 0..1001 { many = many.field("c$i", "") }
+        let _ = web(mut b, with_cookie(post("/settings").form(move many, "{csrf et 1001 champs}"), cookie))
+        let files = Form.new().field("csrf", CSRF).field("unknown", "x")
+        let _ = web(mut b, with_cookie(post("/settings").form(move files, "{csrf, unknown}"), cookie))
+    }
+}
+
+// --- Clés ---
+
+priv fn web_key_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if fresh(mut b, "WEB-13/creation-usage-revocation") {
+        let r = submit(mut b, "/keys", [("label", " Android ")], "{label=« Android » entre espaces}")
+        let key = full_key(r.text())
+        check(mut b, "la page montre aussi le préfixe de la clé", r.text().contains("${key[0..std.num.min(10, key.len())]}…"))
+        let next = silent_get(mut b, "/", anna())
+        check(mut b, "la clé n'apparaît plus ensuite", !next.text().contains(key))
+        check(mut b, "le journal ne la cite pas", !b.log_text().contains(key))
+        b.note("GET /v1/models avec la clé nouvelle")
+        let used = models(mut b, key)
+        check(mut b, "clé acceptée", used == 200)
+        let _ = page(mut b, "/", anna(), "session d'Anna, après usage")
+        let _ = submit(mut b, "/keys/3/revoke", [], "{}")
+        check(mut b, "clé révoquée refusée", models(mut b, key) == 401)
+        check(mut b, "l'autre clé d'Anna reste valable", models(mut b, ANNA_KEY) == 200)
+        let _ = page(mut b, "/", anna(), "session d'Anna, après révocation")
+        let _ = submit(mut b, "/keys/3/revoke", [], "{}")
+    }
+    if fresh(mut b, "WEB-13/libelles") {
+        let _ = submit(mut b, "/keys", [("label", "")], "{label vide}")
+        let _ = submit(mut b, "/keys", [("label", "  \r\n\t ")], "{label blanc}")
+        let _ = submit(mut b, "/keys", [("label", "\u{a0}\u{202f}\u{2028}")], "{label d'espaces Unicode}")
+        let _ = submit(mut b, "/keys", [], "{sans label}")
+        let _ = submit(mut b, "/keys", [("label", "é".repeat(101))], "{label de 101 é}")
+        let _ = submit(mut b, "/keys", [("label", "é".repeat(100))], "{label de 100 é}")
+    }
+    if fresh(mut b, "WEB-13/libelle-nettoye-et-double") {
+        let r = submit(mut b, "/keys", [("label", "\u{a0} a\r\nb  c \u{202f}")], "{label avec CRLF et espaces}")
+        // La neutralisation du HTML resserre les espaces : le libellé rangé se vérifie à part.
+        check(mut b, "le libellé garde son saut de ligne LF et ses deux espaces", r.text().contains("<td>a\nb  c</td>"))
+        let _ = submit(mut b, "/keys", [("label", "premier"), ("label", "second")], "{label=premier, label=second}")
+    }
+    if fresh(mut b, "WEB-13/formulaire-brut") {
+        let cookie = anna()
+        let r = post("/keys").header("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+        r.body = std.bytes.of_str("csrf=$CSRF&label=brut+é+%C3%A8+%FF+100%+%zz")
+        r.label = "{octets UTF-8 non encodés, %FF, % seul}"
+        let _ = web(mut b, with_cookie(r, cookie))
+        let form = Form.new().field("csrf", CSRF).field("label", "multipart é")
+        let _ = web(mut b, with_cookie(post("/keys").form(move form, "{multipart, label=multipart é}"), cookie))
+    }
+    if fresh(mut b, "WEB-13/cle-d-autrui-ou-inconnue") {
+        for id in ["2", "999", "0", "9223372036854775807", "9223372036854775808", "1180591620717411303424"] {
+            let _ = submit(mut b, "/keys/$id/revoke", [], "{}")
+        }
+        check(mut b, "la clé de Bob reste valable", models(mut b, BOB_KEY) == 200)
+        let _ = submit(mut b, "/keys/007/revoke", [], "{}")
+        let _ = submit(mut b, "/keys/01/revoke", [], "{}")
+        check(mut b, "la clé 1 d'Anna est révoquée", models(mut b, ANNA_KEY) == 401)
+    }
+}
+
+/// Le statut de `/v1/models` avec une clé, sans rien noter.
+priv fn models(mut b: Bench, key: str) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Ok(w) = move try Wire.open(APP_PORT) else { return 0 }
+    w.send(std.bytes.of_str(head_text("GET", "/v1/models", [("Authorization", "Bearer $key")], .None)))
+    let reply = w.read_head(std.sys.Clock.now() + 10_000_000_000)
+    w.close()
+    let .Some(r) = reply else { return 0 }
+    r.status
+}
+
+// --- Réglages et déconnexion ---
+
+priv fn web_settings_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if fresh(mut b, "WEB-14/champs-recus-seulement") {
+        let _ = submit(mut b, "/settings", [("glossary", " \u{a0} Nemotron\r\nSortformer  (souvent entendu : sort former)\r\rfin \r\n\r\n")], "{glossary avec CRLF et bords}")
+        let _ = page(mut b, "/", anna(), "après le glossaire")
+        let _ = submit(mut b, "/settings", [("instructions", "\r\nSois bref.\r\nSans fioriture.  ")], "{instructions}")
+        let _ = submit(mut b, "/settings", [("voice", " aRIA ")], "{voice=aRIA entre espaces}")
+        let _ = page(mut b, "/", anna(), "après les consignes et la voix")
+        let _ = submit(mut b, "/settings", [("glossary", "")], "{glossary vide}")
+        let _ = page(mut b, "/", anna(), "après le glossaire vidé")
+    }
+    if fresh(mut b, "WEB-14/consignes-par-defaut-rangees-vides") {
+        let first = silent_get(mut b, "/", anna())
+        let text = first.text()
+        let mark = "aria-label=\"Consignes de reformulation\">"
+        let from = (text.find(mark) ?? 0) + mark.len()
+        let to = text.find_from("</textarea>", from) ?? from
+        let shown: str = text[from..to].clone()
+        let plain = shown.replace("&#34;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+        let _ = submit(mut b, "/settings", [("instructions", "  ${plain.replace("\n", "\r\n")}  \r\n")], "{instructions = les consignes par défaut}")
+        b.note("la session de reformulation suit le défaut : les consignes ne sont pas figées")
+        let _ = submit(mut b, "/settings", [("instructions", "Sois bref.")], "{instructions=Sois bref.}")
+        let _ = submit(mut b, "/settings/reset-instructions", [], "{}")
+        let _ = page(mut b, "/", anna(), "après le retour au défaut")
+    }
+    if fresh(mut b, "WEB-15/refus") {
+        let _ = submit(mut b, "/settings", [("glossary", "é".repeat(20001))], "{glossary de 20001 é}")
+        let _ = submit(mut b, "/settings", [("glossary", "${"a\n".repeat(500)}a")], "{glossary de 501 lignes}")
+        let _ = submit(mut b, "/settings", [("glossary", "${"a\u{2028}".repeat(500)}a")], "{501 lignes séparées par U+2028}")
+        let _ = submit(mut b, "/settings", [("instructions", "é".repeat(20001))], "{instructions de 20001 é}")
+        let _ = submit(mut b, "/settings", [("glossary", "Nemotron"), ("voice", "alloy")], "{glossary, voice=alloy}")
+        let _ = submit(mut b, "/settings", [("glossary", "Nemotron"), ("voice", "")], "{glossary, voice vide}")
+        let _ = submit(mut b, "/settings", [("voice", "alloy"), ("instructions", "é".repeat(20001)), ("glossary", "é".repeat(20001))], "{les trois refusés}")
+        let _ = submit(mut b, "/settings", [("voice", "alloy"), ("instructions", "é".repeat(20001))], "{instructions et voix refusées}")
+        let _ = submit(mut b, "/settings", [], "{aucun champ}")
+        let _ = submit(mut b, "/settings", [("unknown", "x"), ("Glossary", "y")], "{champs inconnus}")
+        let _ = page(mut b, "/", anna(), "rien n'a été enregistré")
+    }
+    if fresh(mut b, "WEB-15/bornes-acceptees") {
+        let _ = submit(mut b, "/settings", [("glossary", "é".repeat(20000))], "{glossary de 20000 é}")
+        let _ = submit(mut b, "/settings", [("glossary", "  ${"a\n".repeat(500)}\n")], "{glossary de 500 lignes et des bords}")
+        let _ = submit(mut b, "/settings", [("instructions", "${"é".repeat(20000)}  ")], "{instructions de 20000 é et deux espaces}")
+    }
+    if fresh(mut b, "WEB-15/panne-du-moteur-de-voix") {
+        b.always("tts /v1/audio/voices", Answer.status(503))
+        let _ = submit(mut b, "/settings", [("glossary", "Nemotron"), ("voice", "Lucien")], "{glossary, voice}")
+        b.note_log("voices unavailable", 1)
+        let _ = submit(mut b, "/settings", [("glossary", "é".repeat(20001)), ("voice", "Lucien")], "{glossary refusé, voice}")
+        let _ = submit(mut b, "/settings", [("glossary", "Sans voix")], "{glossary}")
+        b.note_seen("tts")
+    }
+    if fresh(mut b, "WEB-16/deconnexion") {
+        let _ = submit(mut b, "/logout", [], "{}")
+        b.note("la session n'est que dans le cookie : l'ancien reste valable")
+        let r = silent_get(mut b, "/", anna())
+        check(mut b, "ancien cookie servi ${r.status}", r.status == 200)
+    }
+}
+
+// --- Voix ---
+
+priv fn web_voice_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let odd = "{\"voices\": [\"Straße\", \"Élodie\", \"a b/c&d?e=f+g%h#i\", \"<\\\"'>\", \"x~y_z.-\"]}"
+    if fresh(mut b, "WEB-08/noms-de-voix") {
+        b.always("tts /v1/audio/voices", Answer.json(odd))
+        let _ = page(mut b, "/", bob(), "session de Bob")
+        let _ = submit(mut b, "/settings", [("voice", "STRASSE")], "{voice=STRASSE}")
+        let _ = submit(mut b, "/settings", [("voice", "éLODIE")], "{voice=éLODIE}")
+        let _ = page(mut b, "/", anna(), "session d'Anna")
+    }
+    if fresh_with(mut b, "WEB-08/voix-par-defaut", [("DEFAULT_VOICE", "aria")], "") {
+        let _ = page(mut b, "/", bob(), "session de Bob")
+    }
+    if fresh_with(mut b, "WEB-08/aucune-voix", [], "") {
+        b.always("tts /v1/audio/voices", Answer.json("{\"voices\": []}"))
+        let _ = page(mut b, "/", bob(), "session de Bob")
+    }
+}
+
+/// L'aperçu d'une voix avec la session d'Anna.
+priv fn preview(mut b: Bench, query: str) -> Reply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let cookie = anna()
+    web(mut b, with_cookie(get("/voice/preview$query"), cookie))
+}
+
+/// Demande une plage et la compare au fichier entier.
+priv fn range(mut b: Bench, whole: [u8], value: str, label: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Ok(w) = move try Wire.open(APP_PORT) else { return }
+    let headers: Vec<(str, str)> = [("Cookie", "session=${anna()}"), ("Range", value.clone())]
+    w.send(std.bytes.of_str(head_text("GET", "/voice/preview?voice=Sofia", headers, .None)))
+    let until = std.sys.Clock.now() + 30_000_000_000
+    let .Some(r) = w.read_head(until) else {
+        b.note("Range $label : aucune réponse")
+        w.close()
+        return
+    }
+    let _ = w.read_body(mut r, false, until)
+    w.close()
+    let size = whole.len
+    let announced = r.header("content-range").replace("/$size", "/<taille>").replace("-${size - 1}/", "-<fin>/")
+    let length = r.header("content-length")
+    let start = std.num.parse_u64(announced.replace("bytes ", "").split("-")[0]) ?? 0
+    let got = r.body.len()
+    let same = got == 0 || (start + got <= size && std.hash.crc32(r.body) == std.hash.crc32(whole[start..start + got]))
+    let count = if got == size { "<taille>" } else { "$got" }
+    let shown_length = if length == "$size" { "<taille>" } else if length == "${size - 4}" { "<taille moins 4>" } else { length }
+    let kept = if got == size - 4 { "<taille moins 4>" } else if got + 3 == size { "<taille moins 3>" } else { count }
+    // La taille du mp3 dépend de l'encodeur : les nombres qui s'en déduisent sont nommés.
+    let span = announced.replace("bytes ${size - 4}-", "bytes <taille moins 4>-")
+    let sized = if shown_length == "${size - 3}" { "<taille moins 3>" } else { shown_length }
+    b.note("Range $label : ${r.status}, content-range=[$span] content-length=$sized accept-ranges=${r.header("accept-ranges")} type=[${r.header("content-type")}] corps=$kept octets, pris dans le fichier=$same")
+}
+
+priv fn web_preview_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if fresh(mut b, "WEB-17/mp3-garde-par-voix") {
+        let first = preview(mut b, "?voice=Lucien")
+        let again = silent_get(mut b, "/voice/preview?voice=lUCIEN", anna())
+        check(mut b, "même fichier pour une autre casse", first.body.len() == again.body.len() && std.hash.crc32(first.body) == std.hash.crc32(again.body))
+        let _ = preview(mut b, "?voice=%20Aria%20")
+        let _ = preview(mut b, "?voice=Lucien&voice=John")
+        let _ = web(mut b, with_cookie(Req { method: "HEAD", path: "/voice/preview?voice=Lucien" }, anna()))
+        b.note_seen("tts")
+        check(mut b, "le journal ne cite pas le texte", !b.log_text().contains("Bonjour, voici"))
+        b.note("lignes de journal : ${b.case_log().len()}")
+    }
+    if fresh(mut b, "WEB-17/sans-session") {
+        let _ = web(mut b, get("/voice/preview?voice=Lucien"))
+        let _ = web(mut b, get("/voice/preview"))
+        let _ = web(mut b, get("/voice/preview?voice=Lucien").auth(ANNA_KEY))
+        let _ = web(mut b, Req { method: "HEAD", path: "/voice/preview?voice=Lucien" })
+        b.note_seen("tts")
+    }
+    if fresh(mut b, "WEB-17/voix-inconnue") {
+        let _ = preview(mut b, "?voice=alloy")
+        let _ = preview(mut b, "?voice=")
+        let _ = preview(mut b, "")
+        b.note_seen("tts")
+    }
+    if fresh(mut b, "WEB-17/simultanees") {
+        b.always("tts", Answer.pcm(triangle_pcm(24000, 500, 8000)).held("voix"))
+        let cookie = anna()
+        let first = b.send(with_cookie(get("/voice/preview?voice=John"), cookie))
+        b.wait_seen("tts POST", 1)
+        let second = b.send(with_cookie(get("/voice/preview?voice=john"), cookie))
+        let _ = models(mut b, ANNA_KEY)
+        b.open_gate("voix")
+        if move first is .Some(w) { let _ = b.receive(move w, false) }
+        if move second is .Some(w) { let _ = b.receive(move w, false) }
+        b.note_seen("tts POST")
+    }
+    for status in [503u16, 500u16, 400u16, 429u16] {
+        if fresh(mut b, "WEB-17/synthese-$status-puis-succes") {
+            b.always("tts", Answer.status(status))
+            let _ = preview(mut b, "?voice=Lucien")
+            check(mut b, "le serveur de voix a été rappelé", b.seen("tts POST").len() > 1)
+            b.always("tts", Answer.pcm(triangle_pcm(24000, 200, 8000)))
+            b.note("l'échec n'est pas gardé")
+            let _ = preview(mut b, "?voice=Lucien")
+        }
+    }
+    for status in [503u16, 500u16, 429u16] {
+        if fresh(mut b, "WEB-17/voix-$status") {
+            b.always("tts /v1/audio/voices", Answer.status(status))
+            let _ = preview(mut b, "?voice=Lucien")
+            b.note_seen("tts")
+            b.note("lignes de journal : ${b.case_log().len()}")
+        }
+    }
+    if fresh(mut b, "WEB-18/plages") {
+        b.always("tts", Answer.pcm(triangle_pcm(24000, 1000, 8000)))
+        let whole = preview(mut b, "?voice=Sofia")
+        check(mut b, "plus de 1000 octets", whole.body.len() > 1000)
+        let bytes = whole.body.view_of()
+        let many = "9".repeat(5000)
+        for value in [
+            "bytes=0-1", "bytes=0-0", "bytes=2-5", "bytes=3-", "bytes=-4", "bytes=0-99999999", "Bytes = 1 - 2",
+            "BYTES=4-", "  bytes  =  4  -  9  ", "bytes=-99999999", "bytes=99999999-", "bytes=-0",
+            "bytes=999999999999999-", "bytes=1000000000000000-", "bytes=", "bytes=-", "bytes=abc", "items=0-1", "0-1",
+            "bytes=5-2", "bytes=0-1,3-4", "bytes=0-1,", "bytes=+1-2", "bytes=\t1-\t2", "bytes=\u{ff11}-2",
+        ] {
+            range(mut b, bytes, value, "« $value »")
+        }
+        range(mut b, bytes, "bytes=$many-", "« bytes= » et 5000 chiffres")
+        range(mut b, bytes, "bytes=1${" ".repeat(8000)}x", "8000 espaces puis x")
+    }
 }

@@ -138,7 +138,31 @@ priv fn drop_attributes(s: str, prefix: str) -> str {
 }
 
 /// ECA-06 : retire les ajouts de htmx et les espaces entre balises. Le style est résumé par son empreinte.
+/// Le contenu des zones de texte est gardé tel quel : ses espaces et ses sauts de ligne sont des données.
 pub fn norm_html(s: str) -> str {
+    let kept: Vec<str> = []
+    let out = squeeze_html(set_aside_textareas(s, mut kept))
+    for i in 0..kept.len() { out = out.replace("\u{1}$i\u{1}", kept[i]) }
+    out
+}
+
+/// Remplace le contenu de chaque zone de texte par un repère et le range dans `kept`.
+priv fn set_aside_textareas(s: str, mut kept: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (try s.find_from("<textarea", i)).ok() is .Some(at) {
+        let from = (s.find_from(">", at) ?? s.len() - 1) + 1
+        let to = s.find_from("</textarea>", from) ?? s.len()
+        out.push(s[i..from])
+        out.push("\u{1}${kept.len()}\u{1}")
+        kept.push(s[from..to].clone())
+        i = to
+    }
+    out.push(s[i..])
+    out
+}
+
+priv fn squeeze_html(s: str) -> str {
     let plain = drop_between(drop_between(s, "<script", "</script>"), "<meta name=\"htmx-config\"", ">")
     plain = drop_attributes(plain, " hx-")
     let from = plain.find("<style>") ?? 0

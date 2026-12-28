@@ -1,0 +1,9 @@
+> GET /login
+< 302
+< content-length: 0
+< location: http://127.0.0.1:9104/authorize?response_type=code&client_id=dictee&redirect_uri=https%3A%2F%2Fdictee.banc.test%2Fauth%2Fcallback&scope=openid+email+profile&state=<state de 30 car.>&nonce=<nonce de 20 car.>&code_challenge=<code_challenge de 43 car.>&code_challenge_method=S256
+< set-cookie: session=<valeur signée>; path=/; Max-Age=1209600; httponly; samesite=lax; secure
+< vary: Cookie
+cookie : 3 parties, contenu {_state_oidc_<state>.{data:[redirect_uri,code_verifier,nonce,url] redirect_uri="https://dictee.banc.test/auth/callback", exp}}
+le cookie garde le state de la redirection : true
+le cookie garde le nonce de la redirection : true

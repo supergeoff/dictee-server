@@ -15,3 +15,7 @@ test "le HTML perd ses espaces entre balises" {
 test "les ajouts de htmx disparaissent" {
     assert norm_html("<a hx-boost=\"true\" id=\"x\">y</a><script src=\"/h.js\"></script>") == "<a id=\"x\">y</a>"
 }
+
+test "le contenu d'une zone de texte est gardé tel quel" {
+    assert norm_html("<p>\n <textarea name=\"g\">a\n\n  b </textarea>\n</p>") == "<p>\n<textarea name=\"g\">a\n\n  b </textarea>\n</p>"
+}

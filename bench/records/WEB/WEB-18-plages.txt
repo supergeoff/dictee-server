@@ -1,0 +1,34 @@
+> GET /voice/preview?voice=Sofia
+< 200
+< accept-ranges: bytes
+< content-type: audio/mpeg
+< vary: Cookie
+(son codec_name=mp3 sample_rate=24000 channels=1 format_name=mp3 durée=11 dixièmes)
+plus de 1000 octets : true
+Range « bytes=0-1 » : 206, content-range=[bytes 0-1/<taille>] content-length=2 accept-ranges=bytes type=[audio/mpeg] corps=2 octets, pris dans le fichier=true
+Range « bytes=0-0 » : 206, content-range=[bytes 0-0/<taille>] content-length=1 accept-ranges=bytes type=[audio/mpeg] corps=1 octets, pris dans le fichier=true
+Range « bytes=2-5 » : 206, content-range=[bytes 2-5/<taille>] content-length=4 accept-ranges=bytes type=[audio/mpeg] corps=4 octets, pris dans le fichier=true
+Range « bytes=3- » : 206, content-range=[bytes 3-<fin>/<taille>] content-length=<taille moins 3> accept-ranges=bytes type=[audio/mpeg] corps=<taille moins 3> octets, pris dans le fichier=true
+Range « bytes=-4 » : 206, content-range=[bytes <taille moins 4>-<fin>/<taille>] content-length=4 accept-ranges=bytes type=[audio/mpeg] corps=4 octets, pris dans le fichier=true
+Range « bytes=0-99999999 » : 206, content-range=[bytes 0-<fin>/<taille>] content-length=<taille> accept-ranges=bytes type=[audio/mpeg] corps=<taille> octets, pris dans le fichier=true
+Range « Bytes = 1 - 2 » : 206, content-range=[bytes 1-2/<taille>] content-length=2 accept-ranges=bytes type=[audio/mpeg] corps=2 octets, pris dans le fichier=true
+Range « BYTES=4- » : 206, content-range=[bytes 4-<fin>/<taille>] content-length=<taille moins 4> accept-ranges=bytes type=[audio/mpeg] corps=<taille moins 4> octets, pris dans le fichier=true
+Range «   bytes  =  4  -  9   » : 206, content-range=[bytes 4-9/<taille>] content-length=6 accept-ranges=bytes type=[audio/mpeg] corps=6 octets, pris dans le fichier=true
+Range « bytes=-99999999 » : 206, content-range=[bytes 0-<fin>/<taille>] content-length=<taille> accept-ranges=bytes type=[audio/mpeg] corps=<taille> octets, pris dans le fichier=true
+Range « bytes=99999999- » : 416, content-range=[bytes */<taille>] content-length=0 accept-ranges=bytes type=[] corps=0 octets, pris dans le fichier=true
+Range « bytes=-0 » : 416, content-range=[bytes */<taille>] content-length=0 accept-ranges=bytes type=[] corps=0 octets, pris dans le fichier=true
+Range « bytes=999999999999999- » : 416, content-range=[bytes */<taille>] content-length=0 accept-ranges=bytes type=[] corps=0 octets, pris dans le fichier=true
+Range « bytes=1000000000000000- » : 200, content-range=[] content-length=<taille> accept-ranges=bytes type=[audio/mpeg] corps=<taille> octets, pris dans le fichier=true
+Range « bytes= » : 200, content-range=[] content-length=<taille> accept-ranges=bytes type=[audio/mpeg] corps=<taille> octets, pris dans le fichier=true
+Range « bytes=- » : 200, content-range=[] content-length=<taille> accept-ranges=bytes type=[audio/mpeg] corps=<taille> octets, pris dans le fichier=true
+Range « bytes=abc » : 200, content-range=[] content-length=<taille> accept-ranges=bytes type=[audio/mpeg] corps=<taille> octets, pris dans le fichier=true
+Range « items=0-1 » : 200, content-range=[] content-length=<taille> accept-ranges=bytes type=[audio/mpeg] corps=<taille> octets, pris dans le fichier=true
+Range « 0-1 » : 200, content-range=[] content-length=<taille> accept-ranges=bytes type=[audio/mpeg] corps=<taille> octets, pris dans le fichier=true
+Range « bytes=5-2 » : 200, content-range=[] content-length=<taille> accept-ranges=bytes type=[audio/mpeg] corps=<taille> octets, pris dans le fichier=true
+Range « bytes=0-1,3-4 » : 200, content-range=[] content-length=<taille> accept-ranges=bytes type=[audio/mpeg] corps=<taille> octets, pris dans le fichier=true
+Range « bytes=0-1, » : 200, content-range=[] content-length=<taille> accept-ranges=bytes type=[audio/mpeg] corps=<taille> octets, pris dans le fichier=true
+Range « bytes=+1-2 » : 200, content-range=[] content-length=<taille> accept-ranges=bytes type=[audio/mpeg] corps=<taille> octets, pris dans le fichier=true
+Range « bytes=	1-	2 » : 206, content-range=[bytes 1-2/<taille>] content-length=2 accept-ranges=bytes type=[audio/mpeg] corps=2 octets, pris dans le fichier=true
+Range « bytes=１-2 » : 200, content-range=[] content-length=<taille> accept-ranges=bytes type=[audio/mpeg] corps=<taille> octets, pris dans le fichier=true
+Range « bytes= » et 5000 chiffres : 200, content-range=[] content-length=<taille> accept-ranges=bytes type=[audio/mpeg] corps=<taille> octets, pris dans le fichier=true
+Range 8000 espaces puis x : 200, content-range=[] content-length=<taille> accept-ranges=bytes type=[audio/mpeg] corps=<taille> octets, pris dans le fichier=true
