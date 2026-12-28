@@ -1,6 +1,5 @@
 namespace crispasr
 
-const PORT: u16 = 19651
 const HELLO_SHA: str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
 
 test "le nom des scripts choisit la commande" {
@@ -56,10 +55,11 @@ fn ok(body: str) -> str {
 }
 
 test "un modèle n'est installé qu'une fois vérifié" {
-    let address: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(2130706433), port: PORT }
+    let address: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(2130706433), port: 0 }
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
     let listener = std.sys.Net.listen(address, .{ backlog: 8 })?
     defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
     let answers: Vec<str> = [
         "HTTP/1.1 302 Found\r\nlocation: /ailleurs\r\ncontent-length: 0\r\n\r\n",
         "HTTP/1.1 503 Busy\r\ncontent-length: 0\r\n\r\n",
@@ -74,7 +74,7 @@ test "un modèle n'est installé qu'une fois vérifié" {
         defer std.test.TempDir.close_quiet(move dir)
         let folder: str = dir.path().clone()
         for name in ["ASR", "DIAR", "VAD"] {
-            std.sys.Env.Test.set("${name}_MODEL_URL", "http://127.0.0.1:$PORT/m")
+            std.sys.Env.Test.set("${name}_MODEL_URL", "http://127.0.0.1:$port/m")
             std.sys.Env.Test.set("${name}_MODEL_SHA256", HELLO_SHA)
         }
         scope {
