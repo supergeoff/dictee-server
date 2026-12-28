@@ -38,7 +38,10 @@ jobs:
           blood build tools --dev -o bin/tools
           blood build bench --dev -o bin/banc
       - name: Comparer les comportements à ceux de la version Python
-        run: ./bin/banc replay --target blood
+        # Le relais appelle le service sous ce nom ; le banc le remplace par un faux service local.
+        run: |
+          echo "127.0.0.1 conversation" | sudo tee -a /etc/hosts
+          ./bin/banc replay --target blood
 
   images:
     runs-on: ubuntu-latest
