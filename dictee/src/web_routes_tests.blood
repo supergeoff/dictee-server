@@ -71,12 +71,17 @@ test "aucun POST n'agit sans le jeton de sa propre session" {
             Store.File(db), WebCache.Memory, OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
             Crispasr("http://127.0.0.1:1", "cle", "vad-turns"), CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
         } {
+            // WEB-11 : les routes POST de la page sont toutes dans `targets`.
+            for path in ["/", "/login", "/auth/callback", "/voice/preview", "/icon.svg", "/apple-touch-icon.png", "/fonts/Figtree-Variable.ttf", "/htmx.min.js"] {
+                assert page_of(path) is .Some(found) && found.1 == "GET"
+            }
             let anna = Accounts.upsert_user("sub-anna", "anna@exemple.test", "Anna")?
             let bob = Accounts.upsert_user("sub-bob", "bob@exemple.test", "Bob")?
             let _ = Accounts.create_key(anna, "banc")?
             let mine = session_of(anna, "sub-anna", "jeton-anna")
             let targets = ["/keys", "/keys/1/revoke", "/settings", "/settings/reset-instructions", "/logout"]
             for target in targets {
+                assert page_of(target) is .Some(found) && found.1 == "POST"
                 for body in ["label=x&glossary=x", "label=x&csrf=jeton-bob", "label=x&csrf=", "label=x&csrf=jeton-ann"] {
                     let refused = ask_site("POST", target, form_headers(mine), body)?
                     assert refused.status == 403 && refused.header("set-cookie") is .None
@@ -128,6 +133,34 @@ test "les redirections ne quittent pas le site" {
             let failed = ask_site("GET", "/auth/callback?error=x&error_uri=http://autre.exemple.test", [], "")?
             assert failed.status == 400 && failed.header("location") is .None
             assert !std.text.from_utf8_lossy(failed.body).contains("autre.exemple.test")
+        }
+    }
+}
+
+test "WEB-14 les consignes par défaut sont rangées vides et la page les montre dans les deux cas" {
+    provide { SiteHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-web")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = "${dir.path()}/dictee.db"
+        prepare_store(db)?
+        provide {
+            Store.File(db), WebCache.Memory, OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
+            Crispasr("http://127.0.0.1:1", "cle", "vad-turns"), CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+        } {
+            let anna = Accounts.upsert_user("sub-anna", "anna@exemple.test", "Anna")?
+            let mine = session_of(anna, "sub-anna", "jeton-anna")
+            let shown = "aria-label=\"Consignes de reformulation\">You clean up raw speech-to-text transcripts."
+            for (sent, stored) in [("", ""), (DEFAULT_INSTRUCTIONS, ""), ("Court.", "Court.")] {
+                let body = "csrf=jeton-anna&instructions=${form_encode([("x", sent.clone())])[2..]}"
+                assert ask_site("POST", "/settings", form_headers(mine), body)?.status == 303
+                assert Accounts.settings_of(anna)?.instructions == stored
+                let page = std.text.from_utf8_lossy(ask_site("GET", "/", [("cookie", "session=$mine")], "")?.body)
+                if stored.is_empty() {
+                    assert page.contains(shown)
+                } else {
+                    assert page.contains("aria-label=\"Consignes de reformulation\">Court.</textarea>")
+                }
+            }
         }
     }
 }

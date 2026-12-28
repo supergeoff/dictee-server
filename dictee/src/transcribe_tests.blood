@@ -181,3 +181,9 @@ test "TSK-09 et SSE-08 : un moteur saturé donne 429 à la requête qui attend c
         }
     }
 }
+
+test "LOG-10 et LOG-07 : une requête sans statut fixé est journalisée 500, et les contradictions se comptent" {
+    assert trace_line(Trace {}) == "user=- route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=500 task=-"
+    assert trace_line(Trace { mismatch: .Some(2), status: 200, audio_s: .Some(3.04) })
+        == "user=- route=transcriptions model=- mode=- audio_s=3.0 engine_ms=- llm_ms=- decision=- mismatch=2 status=200 task=-"
+}

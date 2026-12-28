@@ -276,3 +276,14 @@ test "speakers and progress readings" {
     let none: Vec<str> = []
     assert run_failure_of(try run_check_readings(none.view_of())) == "/progress n'a jamais répondu 200"
 }
+
+test "CPL-10 : sans HF_TOKEN ou PTTS_MODEL, rien n'est produit et la variable est nommée" {
+    for (missing, present) in [("HF_TOKEN", "PTTS_MODEL"), ("PTTS_MODEL", "HF_TOKEN")] {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Live } {
+            std.sys.Env.Test.set(present, "valeur")
+            assert run_make_env() == 1
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            assert std.sys.Stdio.Capture.stderr_text()? == "variable d'environnement manquante : $missing\n"
+        }
+    }
+}

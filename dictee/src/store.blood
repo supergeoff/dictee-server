@@ -660,7 +660,9 @@ pub fn TaskResult.transcript(r: TaskResult) -> Transcript {
 
 /// Un identifiant de tâche : `trn_`, l'horodatage `ms` sur 48 bits, puis 80 bits aléatoires, en 26 caractères de
 /// Crockford. Les identifiants se trient ainsi dans l'ordre de création.
-pub fn task_id(ms: i64, random: [u8]) -> str {
+pub fn task_id(ms: i64, random: [u8]) -> str fails { StoreError } {
+    // L'horodatage tient sur 48 bits.
+    if ms < 0 || ms >= 281_474_976_710_656 { fail StoreError {} }
     let digits = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
     let bits: Vec<u8> = []
     for shift in [40u64, 32, 24, 16, 8, 0] { bits.push(((ms.to_u64() >> shift) & 255).to_u8()) }
@@ -681,5 +683,5 @@ pub fn task_id(ms: i64, random: [u8]) -> str {
 
 pub fn new_task_id() -> str needs { std.sys.Clock, std.sys.Random } fails { StoreError } {
     let .Ok(random) = try std.sys.Random.bytes(10) else { fail StoreError {} }
-    task_id(unix_ms(), random)
+    task_id(unix_ms(), random)?
 }

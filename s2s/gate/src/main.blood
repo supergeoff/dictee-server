@@ -22,7 +22,7 @@ pub fn main() -> u8 needs {
     std.sys.Dns
 } {
     let args = std.os.args()
-    if args.len() > 0 && args[0] == "healthcheck" { return if healthy() { 0 } else { 1 } }
+    if args.len() > 0 && args[0] == "healthcheck" { return if healthy(PORT) { 0 } else { 1 } }
     let key = std.os.env(KEY_VARIABLE) ?? ""
     if key == "" {
         std.sys.Stdio.eprintln("$KEY_VARIABLE est requise et ne doit pas être vide : le relais refuse de démarrer.")
@@ -32,8 +32,8 @@ pub fn main() -> u8 needs {
 }
 
 /// Vrai si le relais local répond : sans clé, il refuse par un 401.
-fn healthy() -> bool needs { std.sys.Net } {
-    let local: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(0x7f000001), port: PORT }
+fn healthy(port: u16) -> bool needs { std.sys.Net } {
+    let local: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(0x7f000001), port }
     let limit = std.os.Timespec { sec: 5, nsec: 0 }
     let opened: Option<std.os.Fd> = try std.sys.Net.connect(local, .Some(limit))
     let .Some(fd) = move opened else { return false }

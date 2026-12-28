@@ -173,3 +173,84 @@ test "CSP-06 abandonner une réunion ferme la requête avant sa réponse" {
         }
     }
 }
+
+test "CSP-04 une réponse qui ne vient pas avant le délai rend le moteur indisponible" {
+    provide { TestHost } {
+        let (listener, fake) = fake_start([Scripted { delay_ms: 5000, body: CHUNK_JSON }])?
+        defer fake_stop(move listener, move fake)
+        let url = fake.url()
+        scope {
+            let server = fork { fake_serve(listener, fake) }
+            let said = try {
+                let _ = send_engine(Call { method: "GET", url: url.clone(), idle_s: .Some(0.2) })?
+                "answered"
+            } catch {
+                EngineError.Unavailable => "unavailable",
+                EngineError.Overloaded => "overloaded",
+                EngineError.Failed => "failed",
+            }
+            assert said == "unavailable"
+            std.tasks.Task.cancel(move server)
+        }
+    }
+}
+
+test "CSP-05 et CSP-06 un morceau attend 600 s, et un fichier entier part du disque" {
+    provide { std.sys.Random.Live } {
+        let built = try transcription_call("http://moteur", "k", "fr", [], .File("/dossier/audio.wav"))
+        let .Ok(call) = move built else {
+            assert false
+            return
+        }
+        assert call.idle_s == .Some(600.0) && call.connect_s == 10.0
+        // Le fichier n'est pas chargé en mémoire : l'appel n'en porte que le chemin.
+        assert call.body.len() == 3
+        assert call.body[1] is .File(path) && path == "/dossier/audio.wav"
+    }
+}
+
+/// Le nombre de descripteurs de ce programme ouverts sur `path`.
+fn open_on(path: str) -> u64 needs { std.sys.Process } {
+    let listed = std.sys.command("find")
+    listed.args = ["/proc/${std.os.current_pid()}/fd", "-lname", path.clone()]
+    let done: Option<std.sys.Output> = try std.sys.Process.run(listed)
+    match done {
+        .Some(out) => {
+            let count: u64 = 0
+            for _ in out.stdout.lines() { count += 1 }
+            count
+        },
+        .None => std.u64.MAX,
+    }
+}
+
+test "CSP-06 le fichier envoyé est refermé après une erreur du serveur comme après un abandon" {
+    provide { TestHost, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-crispasr")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "audio.wav")
+        std.sys.Fs.write(path, b"RIFF")?
+        let (listener, fake) = fake_start([Scripted { status: 500 }, Scripted { delay_ms: 20000 }])?
+        defer fake_stop(move listener, move fake)
+        let url = fake.url()
+        scope {
+            let server = fork { fake_serve(listener, fake) }
+            provide { Crispasr(url.clone(), "k", "sortformer") } {
+                assert (try FileTranscriber.transcribe_speakers(path, "fr")).is_err()
+            }
+            assert open_on(path) == 0
+            let _ = fake.next()
+            scope {
+                let call = fork {
+                    provide { Crispasr(url.clone(), "k", "sortformer") } {
+                        (try FileTranscriber.transcribe_speakers(path, "fr")).is_ok()
+                    }
+                }
+                let _ = fake.next()
+                std.tasks.Task.cancel(move call)
+            }
+            assert open_on(path) == 0
+            std.tasks.Task.cancel(move server)
+        }
+    }
+}

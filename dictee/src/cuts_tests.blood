@@ -142,3 +142,12 @@ test "un fichier illisible ou une passe trop longue donnent une erreur sans chem
         assert !running(stuck)
     }
 }
+
+test "CUT-03 l'ordre des silences reçus ne change pas les coupes" {
+    let ordered: Vec<Silence> = [
+        Silence { start: 27.0, end: 28.0 }, Silence { start: 58.0, end: 59.0 }, Silence { start: 86.0, end: 87.0 },
+    ]
+    let shuffled: Vec<Silence> = [ordered[2], ordered[0], ordered[1]]
+    assert plan_cuts(120.0, shuffled.view_of()) == plan_cuts(120.0, ordered.view_of())
+    assert plan_cuts(120.0, shuffled.view_of()) == [27.5, 58.5, 86.5]
+}

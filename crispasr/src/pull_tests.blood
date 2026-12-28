@@ -90,3 +90,23 @@ test "un modèle n'est installé qu'une fois vérifié" {
     }
     }
 }
+
+test "CPL-08 : un fichier conforme n'est pas retéléchargé" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Net.Live,
+        std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, http.LiteralLookup,
+        http.tls.Live, std.tasks.PoolTasks
+    } {
+        let dir = std.test.TempDir.new_in("/tmp", "pull")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let folder: str = dir.path().clone()
+        for (name, file) in [("ASR", "asr.gguf"), ("DIAR", "diar.gguf"), ("VAD", "vad.bin")] {
+            // Personne n'écoute à cette adresse : un téléchargement échouerait.
+            std.sys.Env.Test.set("${name}_MODEL_URL", "http://127.0.0.1:1/m")
+            std.sys.Env.Test.set("${name}_MODEL_SHA256", HELLO_SHA)
+            std.sys.Fs.write("$folder/$file", std.bytes.of_str("hello"))?
+        }
+        assert pull_models(folder) == 0
+        assert std.sys.Fs.read_text("$folder/asr.gguf")? == "hello"
+    }
+}

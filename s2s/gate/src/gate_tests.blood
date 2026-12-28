@@ -48,3 +48,37 @@ test "le jugement d'une requête (GAT-01, GAT-03)" {
     assert(judge("Authorization: Bearer cle", "/v1", "cle") == 404)
     assert(judge(good, "http://x/v1", "cle") == 400)
 }
+
+test "CPL-07 et GAT-10 : le port du relais, l'adresse du service et le délai de connexion" {
+    assert(PORT == 8080 && SERVICE_HOST == "conversation" && SERVICE_PORT == 8765)
+    assert(CONNECT_NS == 10_000_000_000)
+}
+
+/// Répond `reply` à la première requête reçue.
+fn say_once(listener: std.os.Fd, reply: str) needs { std.sys.Net } {
+    let .Ok(fd) = move try std.sys.Net.accept(listener) else { return }
+    let request = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv_upto(fd, mut request, 1024)
+    let answer = std.bytes.Bytes.new()
+    answer.push_str(reply)
+    let _ = try std.sys.Net.send_from(fd, answer, 0)
+    std.sys.Net.close_quiet(move fd)
+}
+
+test "ECA-05 : healthcheck ne réussit que si le relais local refuse par un 401" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let any: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(0x7f000001), port: 0 }
+        let listener = std.sys.Net.listen(any, .{ backlog: 4 })?
+        let port: u16 = std.sys.Net.local_port(listener) ?? 0
+        for (status, expected) in [("401 Unauthorized", true), ("200 OK", false)] {
+            scope {
+                let server = fork { say_once(listener, "HTTP/1.1 $status\r\n\r\n") }
+                assert(healthy(port) == expected)
+                std.tasks.Task.join_ok(move server)
+            }
+        }
+        std.sys.Net.close_quiet(move listener)
+        // Plus personne n'écoute.
+        assert(!healthy(port))
+    }
+}

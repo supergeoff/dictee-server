@@ -99,3 +99,13 @@ test "mille mots sans variante s'écartent vite devant deux cents variantes" {
     assert std.perf.now_ns() - start < 500_000_000
     assert out.len() == 1001 && out[1000].text == "T7,"
 }
+
+test "GLO-11 un mot qui ne porte aucune variante n'essaie aucun des motifs" {
+    let entries: Vec<GlossaryEntry> = [GlossaryEntry { term: "Tarvel", heard_as: ["tarvél", "nemo tron"] }]
+    let c = corrector(entries.view_of())
+    let firsts = Map.new<u32, Vec<u64>>()
+    for i in 0..c.variants.len() { add_to(mut firsts, c.variants[i].tokens[0][0], i) }
+    // Ni l'initiale seule, ni une variante collée à un autre mot ne désignent le mot.
+    for word in ["bonjour", "table", "nemours", "xtarvél", "tarvélo"] { assert !candidate(c, firsts, scan(word)) }
+    for word in ["tarvél,", "d'tarvél", "nemo"] { assert candidate(c, firsts, scan(word)) }
+}

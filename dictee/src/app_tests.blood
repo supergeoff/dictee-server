@@ -1,0 +1,243 @@
+/// Ce que le banc ne montre pas des routes : le journal d'une connexion réussie, les pannes imprévues, le dossier
+/// temporaire qu'on ne peut pas effacer et le délai laissé à l'arrêt.
+namespace dictee
+
+bundle AppHost = {
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Dns.Live, http.DnsLookup, std.tasks.PoolTasks,
+}
+
+fn app_settings(db: str, issuer: str = "http://127.0.0.1:1") -> Settings fails { BadSettings } {
+    let env = Map.new<str, str>()
+    for name in ["LITELLM_URL", "LITELLM_API_KEY", "OIDC_CLIENT_SECRET", "CRISPASR_API_KEY"] {
+        env.insert(name.clone(), "x")
+    }
+    env.insert("OPENWEBUI_SERVICE_KEY", "x")
+    env.insert("OIDC_CLIENT_ID", "dictee")
+    env.insert("OIDC_ISSUER", issuer.clone())
+    env.insert("PUBLIC_URL", "https://dictee.exemple.test")
+    env.insert("SESSION_SECRET", "secret-de-session")
+    env.insert("LONG_AUDIO_SECONDS", "100")
+    env.insert("DB_PATH", db.clone())
+    read_settings(env)?
+}
+
+/// Envoie une requête à la route et rend la réponse reçue.
+fn app_ask(
+    listener: std.os.Fd, app: App, method: str, target: str, headers: Vec<(str, str)>, move body: Vec<u8>,
+) -> Answer needs { World } {
+    let port: u16 = std.sys.Net.local_port(listener) ?? 0
+    let call = Call {
+        method: method.clone(), url: "http://127.0.0.1:$port$target", headers: headers.clone(), body: [.Bytes(move body)],
+        idle_s: .Some(10.0),
+    }
+    scope {
+        let serving = fork { tr_serve_one(listener, app) }
+        let got: Option<Answer> = try exchange(call)
+        std.tasks.Task.join_ok(move serving)
+        move got ?? Answer { status: 0, headers: [], body: [] }
+    }
+}
+
+fn app_text(a: Answer) -> str {
+    std.text.from_utf8_lossy(a.body)
+}
+
+fn app_header(a: Answer, name: str) -> str {
+    for h in a.headers {
+        if h.0 == name { return h.1.clone() }
+    }
+    ""
+}
+
+/// Un envoi de `seconds` secondes de silence, en flux.
+fn app_stream_body(seconds: u64) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_str("--b\r\ncontent-disposition: form-data; name=\"stream\"\r\n\r\ntrue\r\n")
+    body.push_str("--b\r\ncontent-disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n")
+    body.push_bytes(wav_header(seconds * 32000).view_of())
+    for _ in 0..seconds * 32000 { body.push_byte(0) }
+    body.push_str("\r\n--b--\r\n")
+    std.bytes.Bytes.into_vec(move body)
+}
+
+fn app_form() -> Vec<(str, str)> {
+    [("authorization", "Bearer x"), ("content-type", "multipart/form-data; boundary=b")]
+}
+
+fn app_loopback() -> std.sys.SocketAddr {
+    .V4 { ip: std.sys.Ipv4Addr.from_bits(2130706433), port: 0 }
+}
+
+/// Le seul dossier temporaire d'un envoi en cours sous `temp`.
+fn app_scratch(temp: str) -> str needs { std.sys.Fs } {
+    let found = ""
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(temp) ?? []
+    for entry in entries {
+        if entry.name.starts_with("dictee-") { found = std.path.join(temp, entry.name) }
+    }
+    found
+}
+
+test "RUN-01 l'arrêt laisse 20 s aux requêtes en cours" {
+    assert GRACE_NS == 20_000_000_000
+}
+
+test "AUTH-10 et LOG-08 une base illisible donne un 500 qui ne dit rien de sa cause" {
+    provide { AppHost, std.sys.Stdio.Capture } {
+        provide {
+            Store.File("/nonexistent/secret-folder/dictee.db"), Crispasr("http://127.0.0.1:1", "x", "sortformer"),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}), WebCache.Memory,
+        } {
+            let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let app = App.new(app_settings("/nonexistent/secret-folder/dictee.db")?, "/tmp")
+            defer app.close()
+            let got = app_ask(listener, app, "GET", "/v1/models", [("authorization", "Bearer dk_inconnue")], [])
+            assert got.status == 500
+            assert app_text(got) == "{\"error\":{\"message\":\"The server failed to process the request.\",\"type\":\"server_error\",\"param\":null,\"code\":null}}"
+            let journal = std.sys.Stdio.CaptureControl.stderr_text()?
+            assert journal.ends_with(" ERROR dictee unexpected error class=OperationalError\n")
+            assert !journal.contains("secret") && !journal.contains("dk_")
+        }
+    }
+}
+
+test "SSE-08 une panne imprévue d'un flux est un 500 avant le premier delta, un événement après, sans rien dire" {
+    provide { AppHost, std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-app")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide {
+            Store.File(settings.db_path), RnFake, WebCache.Memory,
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+        } {
+            let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let app = App.new(settings, dir.path(), rn_tuning())
+            defer app.close()
+            // Le premier morceau se tait ou parle ; le WAV disparaît avant que le second soit lu.
+            for (said, before) in [("", true), ("bonjour", false)] {
+                RnControl.says([said.clone()])
+                RnControl.hold(true)
+                let calls = RnControl.calls()
+                let got = scope {
+                    let asking = fork { app_ask(listener, app, "POST", "/v1/audio/transcriptions", app_form(), app_stream_body(20)) }
+                    rn_until_calls(calls + 1)
+                    let _ = try std.sys.Fs.remove(std.path.join(app_scratch(dir.path()), "audio.wav"))
+                    RnControl.hold(false)
+                    std.tasks.Task.join_ok(move asking)
+                }
+                let body = app_text(got)
+                if before {
+                    assert got.status == 500
+                    assert body == "{\"error\":{\"message\":\"The server failed to process the request.\",\"type\":\"server_error\",\"param\":null,\"code\":null}}"
+                } else {
+                    assert got.status == 200
+                    assert body.contains("\"delta\": \"bonjour\"")
+                    assert body.contains("{\"type\": \"error\", \"error\": {\"message\": \"The server failed to process the request.\", \"type\": \"server_error\", \"param\": null, \"code\": null}}")
+                    assert !body.contains("transcript.text.done")
+                }
+                assert !body.contains("audio.wav")
+            }
+            let journal = std.sys.Stdio.CaptureControl.stderr_text()?
+            assert journal.contains(" ERROR dictee unexpected error class=")
+            assert !journal.contains("audio.wav") && !journal.contains("bonjour")
+        }
+    }
+}
+
+test "ENV-11 un dossier temporaire impossible à effacer ne change ni la réponse ni le journal" {
+    provide { AppHost, std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-app")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide {
+            Store.File(settings.db_path), RnFake, WebCache.Memory,
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+        } {
+            let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let app = App.new(settings, dir.path(), rn_tuning())
+            defer app.close()
+            RnControl.says(["bonjour"])
+            RnControl.hold(true)
+            let moved = std.path.join(dir.path(), "ailleurs")
+            let got = scope {
+                let asking = fork { app_ask(listener, app, "POST", "/v1/audio/transcriptions", app_form(), app_stream_body(1)) }
+                rn_until_calls(1)
+                // Un fichier prend la place du dossier : ni listage ni effacement de dossier n'y sont possibles.
+                let scratch = app_scratch(dir.path())
+                let _ = try std.sys.Fs.rename(scratch, moved)
+                let _ = try std.sys.Fs.write(scratch, std.bytes.of_str("x"))
+                RnControl.hold(false)
+                std.tasks.Task.join_ok(move asking)
+            }
+            assert got.status == 200 && app_text(got).contains("transcript.text.done")
+            let journal = std.sys.Stdio.CaptureControl.stderr_text()?
+            assert journal.contains("status=200 task=-\n") && !journal.contains("ERROR")
+        }
+    }
+}
+
+/// Une connexion complète : `/login`, puis le retour avec le `state` demandé et le cookie reçu.
+fn app_sign_in(listener: std.os.Fd, app: App) -> Answer needs { World } {
+    let asked = app_ask(listener, app, "GET", "/login", [], [])
+    let location = app_header(asked, "location")
+    let at = location.find("&state=") ?? location.len()
+    let tail: str = location[at..].clone().replace("&state=", "").clone()
+    let state: str = tail[0..tail.find("&") ?? tail.len()].clone()
+    let cookie = app_header(asked, "set-cookie")
+    let pair: str = cookie[0..cookie.find(";") ?? cookie.len()].clone()
+    app_ask(listener, app, "GET", "/auth/callback?state=$state&code=c", [("cookie", pair)], [])
+}
+
+test "LOG-09 une connexion réussie n'écrit que « login user=N », et WEB-03 met le compte à jour" {
+    provide { AppHost, std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-app")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = "${dir.path()}/dictee.db"
+        prepare_store(db)?
+        let (provider, fake) = fake_start([])?
+        defer fake_stop(move provider, move fake)
+        let url = fake.url()
+        let metadata = "{\"authorization_endpoint\":\"$url/authorize\",\"token_endpoint\":\"$url/token\",\"userinfo_endpoint\":\"$url/userinfo\"}"
+        let token = "{\"access_token\":\"jeton-secret\",\"token_type\":\"Bearer\"}"
+        let anna = "{\"sub\":\"s1\",\"email\":\"anna@exemple.test\",\"name\":\"Anna\"}"
+        let renamed = "{\"sub\":\"s1\",\"email\":\"Anna2@Exemple.test\",\"name\":\"Anna B\"}"
+        fake.script = [
+            Scripted { body: metadata }, Scripted { body: token.clone() }, Scripted { body: anna }, Scripted { body: token },
+            Scripted { body: renamed },
+        ]
+        provide {
+            Store.File(db), Crispasr("http://127.0.0.1:1", "x", "sortformer"),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}), WebCache.Memory,
+        } {
+            let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let app = App.new(app_settings(db, url)?, "/tmp")
+            defer app.close()
+            scope {
+                let serving = fork { fake_serve(provider, fake) }
+                for _ in 0..2 {
+                    let back = app_sign_in(listener, app)
+                    assert back.status == 303 && app_header(back, "location") == "/"
+                }
+                std.tasks.Task.cancel(move serving)
+            }
+            assert Accounts.user_by_email("anna2@exemple.test")? == .Some(1)
+            assert Accounts.user_by_email("anna@exemple.test")? == .None
+            let journal = std.sys.Stdio.CaptureControl.stderr_text()?
+            let lines: Vec<str> = []
+            for line in journal.lines() {
+                let at = line.find(" INFO ") ?? line.len()
+                lines.push(line[at..].clone())
+            }
+            assert lines == [" INFO dictee login user=1", " INFO dictee login user=1"]
+        }
+    }
+}

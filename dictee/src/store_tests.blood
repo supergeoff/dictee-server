@@ -127,6 +127,46 @@ test "an identical upload joins an unfinished or a good task" {
 test "the digest and the ids keep the original's form" {
     // Calculé par l'original : sha256 du JSON trié des quatre champs.
     assert sample("t", .None, .Raw).params.digest() == "d6cca7b80f9ec5f6ded81e29830b07c004e88dc69fc7eb9ee2dfc5eabcdbbdf7"
-    assert task_id(0, [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == "trn_00000000000000000000000000"
-    assert task_id(1_700_000_000_123, [255u8, 0, 1, 2, 3, 4, 5, 6, 7, 8]) == "trn_01HF7YAT3VZW0020G30G2GC1R8"
+    assert task_id(0, [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0])? == "trn_00000000000000000000000000"
+    assert task_id(1_700_000_000_123, [255u8, 0, 1, 2, 3, 4, 5, 6, 7, 8])? == "trn_01HF7YAT3VZW0020G30G2GC1R8"
+}
+
+test "TSK-15 un horodatage hors de 48 bits est refusé pour un identifiant" {
+    let random: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert task_id(281_474_976_710_655, random.view_of())? == "trn_7ZZZZZZZZZ0000000000000000"
+    assert (try task_id(281_474_976_710_656, random.view_of())).is_err()
+    assert (try task_id(-1, random.view_of())).is_err()
+}
+
+test "TSK-17 et DB-06 : l'empreinte suit les réglages, des coupes vides diffèrent d'aucune, la voix s'efface" {
+    let base = sample("t", .None, .Raw).params
+    let digests = Set.new<str>()
+    let english = sample("t", .None, .Raw).params
+    english.language = "en"
+    let guided = sample("t", .None, .Raw).params
+    guided.instructions = .Some("Court.")
+    let bare = sample("t", .None, .Raw).params
+    bare.glossary = []
+    for params in [base, english, sample("t", .None, .Clean).params, guided, bare] {
+        let digest = params.digest()
+        assert digest.len() == 64 && digests.insert(digest)
+    }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "t.db")
+        prepare_store(path)?
+        provide { Store.File(path) } {
+            let made = Tasks.create(sample("t1", .None, .Raw), 100)?
+            assert made.cuts is .None
+            Tasks.set_cuts("t1", [])?
+            let .Some(found) = Tasks.find("t1")? else { fail StoreError {} }
+            assert found.cuts is .Some(kept) && kept.is_empty()
+
+            let anna = Accounts.upsert_user("s1", "anna@exemple.test", "Anna")?
+            Accounts.save_settings(anna, .Some("a"), .None, .Some("Sofia"))?
+            Accounts.save_settings(anna, .None, .None, .Some(""))?
+            assert Accounts.settings_of(anna)? == StoredSettings { glossary: "a" }
+        }
+    }
 }

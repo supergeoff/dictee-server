@@ -728,3 +728,119 @@ test "CSP-08 : le flux découpe le fichier et rend chaque morceau corrigé, aux 
         }
     }
 }
+
+test "EXE-05, EXE-06, EXE-12 et EXE-13 : les délais réels" {
+    let tuning = Tuning {}
+    assert tuning.retry_delays_ms == [2000, 5000, 10000]
+    assert tuning.ready_poll_ms == 2000 && tuning.ready_wait_ms == 300000
+    assert tuning.progress_every_ms == 5000
+    assert tuning.cleanup_every_ms == 600000 && tuning.orphan_age_s == 3600.0
+}
+
+test "EXE-05 et EXE-06 : chaque reprise attend sa pause, et un moteur jamais prêt n'en compte aucune" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-runner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            let task = rn_task(r, "t1", 3.0)?
+            for (ready, delays, calls, retries, least_ms) in [
+                (true, (20u64, 80u64, 200u64), 4u64, 3u64, 300u64), (false, (20, 80, 200), 1, 0, 100),
+            ] {
+                RnControl.says(["!unavailable"])
+                RnControl.ready_answers([ready])
+                let tuning = rn_tuning()
+                tuning.retry_delays_ms = [delays.0, delays.1, delays.2]
+                let stats = std.sync.Mutex.new(RunStats {})
+                let before = RnControl.calls()
+                let started = std.sys.Clock.now()
+                let done: Option<()> = try { let _ = process_task(task, settings, tuning, stats)? }
+                assert done is .None
+                // La pause de chaque rang, ou l'attente de la disponibilité.
+                assert (std.sys.Clock.now() - started) / 1_000_000 >= least_ms
+                assert RnControl.calls() - before == calls
+                assert (stats.with { mut s => s.retries }) == retries
+                let _ = std.sync.Mutex.into_inner(move stats)
+            }
+        }
+    }
+}
+
+test "EXE-13 : l'avancement d'une réunion ne s'écrit pas avant sa période" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-runner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            RnControl.says(["a"])
+            RnControl.hold(true)
+            let tuning = rn_tuning()
+            tuning.progress_every_ms = 60000
+            let r = Runner.new(settings, tuning)
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    r.submit(rn_task(r, "m1", 5.0, .Diarize)?, .None)
+                    rn_until_calls(1)
+                    // Le faux moteur estimerait déjà un avancement.
+                    rn_pause(100)
+                    let found = Tasks.find("m1")?
+                    assert found is .Some(now) && now.progress == 0.0
+                    RnControl.hold(false)
+                    assert rn_end(r, "m1") == "completed:-"
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "EXE-12 : le ménage survit à une erreur et reprend à la période suivante" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, http.DnsLookup, std.tasks.PoolTasks,
+        std.sys.Stdio.Capture
+    } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-runner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            let _ = rn_task(r, "old", 1.0)?
+            let _ = Tasks.cancel("old", 100, 200)?
+            // Un dossier à la place de la base : chaque ménage échoue jusqu'à son retour.
+            let aside = "${settings.db_path}.aside"
+            std.sys.Fs.rename(settings.db_path, aside)?
+            std.sys.Fs.make_dir_all(settings.db_path)?
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    let failures: u64 = 0
+                    for _ in 0..1000 {
+                        let journal = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
+                        failures = std.text.split(journal, "unexpected error class=OperationalError").len() - 1
+                        if failures >= 2 { break }
+                        rn_pause(5)
+                    }
+                    assert failures >= 2
+                    let _ = try std.sys.Fs.remove(settings.db_path)
+                    let _ = try std.sys.Fs.rename(aside, settings.db_path)
+                    for _ in 0..1000 {
+                        if rn_status("old")? == "?" { break }
+                        rn_pause(5)
+                    }
+                    assert rn_status("old")? == "?"
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}

@@ -40,3 +40,41 @@ test "LIVE_STREAM_ARGS se découpe comme une ligne de shell" {
     assert shell_words("--keep 'a b' \"c \\\" d\"  e\\ f ''")? == ["--keep", "a b", "c \" d", "e f", ""]
     assert (try shell_words("--keep 'a")).is_err()
 }
+
+test "CFG-04 et CFG-05 chaque variable remplace sa valeur par défaut" {
+    let env = required()
+    let values: Vec<(str, str)> = [
+        ("CLEANUP_MODEL", "autre"), ("DEFAULT_VOICE", "Sofia"), ("LONG_AUDIO_SECONDS", "120"), ("MAX_UPLOAD_MB", "50"),
+        ("MAX_QUEUED_LONG", "5"), ("TASK_RETENTION_HOURS", "1.5"), ("DB_PATH", "/var/lib/dictee/main.db"),
+        ("CRISPASR_URL", "http://moteur.exemple.test:9000"), ("DIAR_METHOD", "pyannote"),
+        ("LIVE_COMMAND", "/opt/crispasr/crispasr"), ("LIVE_MODEL_PATH", "/m/live.gguf"),
+        ("LIVE_VAD_MODEL_PATH", "/m/v.bin"), ("LIVE_MAX_SESSIONS", "3"), ("LIVE_THREADS", "2"),
+        ("LIVE_STREAM_ARGS", "--stream-length 8000 --keep 'a b'"), ("TTS_URL", "http://voix.exemple.test:8880"),
+        ("TTS_SAMPLE_RATE", "16000"), ("TTS_MAX_CONCURRENT", "4"),
+    ]
+    for v in values { env.insert(v.0.clone(), v.1.clone()) }
+    let s = read_settings(env)?
+    assert s.cleanup_model == "autre" && s.default_voice == "Sofia" && s.long_audio_seconds == 120.0
+    assert s.max_upload_mb == 50 && s.max_queued_long == 5 && s.task_retention_hours == 1.5
+    assert s.db_path == "/var/lib/dictee/main.db" && s.tasks_dir() == "/var/lib/dictee/tasks"
+    assert s.crispasr_url == "http://moteur.exemple.test:9000" && s.diar_method == "pyannote"
+    assert s.live_command == "/opt/crispasr/crispasr" && s.live_model_path == "/m/live.gguf"
+    assert s.live_vad_model_path == "/m/v.bin" && s.live_max_sessions == 3 && s.live_threads == 2
+    // CFG-09 : les guillemets gardent « a b » en un seul argument.
+    assert s.live_stream_args == ["--stream-length", "8000", "--keep", "a b"]
+    assert s.tts_url == "http://voix.exemple.test:8880" && s.tts_sample_rate == 16000 && s.tts_max_concurrent == 4
+}
+
+test "CFG-04 les variables obligatoires sont lues, et toutes les absentes sont nommées à la fois" {
+    let s = read_settings(required())?
+    for value in [
+        s.litellm_url, s.litellm_api_key, s.openwebui_service_key, s.oidc_issuer, s.oidc_client_id,
+        s.oidc_client_secret, s.public_url, s.session_secret, s.crispasr_api_key,
+    ] { assert value == "x" }
+    let said = try { let _ = read_settings(Map.new<str, str>())?; "" } catch { BadSettings { message } => message }
+    for name in required().keys() { assert said.contains(name) }
+    for name in ["STT_ENGINE", "LIVE_ENGINE", "TTS_ENGINE"] {
+        assert refusal(name, "nemo").starts_with("$name must be one of ")
+    }
+    assert refusal("LIVE_MAX_SESSIONS", "deux") == "LIVE_MAX_SESSIONS must be a int, got 'deux'"
+}
