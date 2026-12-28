@@ -145,7 +145,7 @@ fn tr_send(listener: std.os.Fd, app: App, fields: Vec<(str, str)>) -> str needs 
         let got: Option<Answer> = try exchange(call)
         std.tasks.Task.join_ok(move serving)
         match got {
-            .Some(a) => "${a.status} ${a.text()}",
+            .Some(a) => "${a.status} ${std.text.from_utf8_lossy(a.body)}",
             .None => "no answer",
         }
     }

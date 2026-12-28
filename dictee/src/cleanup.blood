@@ -21,11 +21,6 @@ pub struct CleanResult {
     pub decision: str
 }
 
-/// Vrai pour une décision qu'un nouvel essai ne changerait pas. Toute autre est un repli sur le texte brut.
-pub fn settled_decision(decision: str) -> bool {
-    decision == "cleaned" || decision == "short" || decision == "long"
-}
-
 /// Fait reformuler `raw` avec les consignes `instructions`, suivies du bloc `glossary` s'il n'est pas vide.
 pub fn clean(raw: str, instructions: str, glossary: str, settings: Settings) -> CleanResult
     needs {

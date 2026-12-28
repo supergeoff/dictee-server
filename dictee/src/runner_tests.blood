@@ -196,7 +196,7 @@ fn rn_end(r: Runner, id: str) -> str needs { Tasks, std.tasks.Tasks } {
 }
 
 /// Les réglages d'un dossier neuf, avec sa base préparée.
-fn rn_prepare(folder: str, max_queued: i64 = 3) -> Settings needs { std.sys.Fs } fails { BadSettings, StoreError } {
+fn rn_prepare(folder: str, max_queued: i64 = 3) -> Settings needs { std.sys.Fs, std.sys.Clock } fails { BadSettings, StoreError } {
     let settings = rn_settings(folder)?
     settings.max_queued_long = max_queued
     prepare_store(settings.db_path)?

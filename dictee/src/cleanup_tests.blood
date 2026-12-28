@@ -111,7 +111,6 @@ test "CLN-06 chaque échec rend le texte brut" {
         let slow = cleaned_by(Scripted { delay_ms: 2000 }, RAW)?
         assert slow.text == RAW && slow.decision == "llm_timeout"
         assert clean(RAW, "Be brief.", "", llm_settings("http://127.0.0.1:1")?).decision == "llm_failed"
-        assert settled_decision("short") && settled_decision("cleaned") && !settled_decision("ratio")
     }
 }
 

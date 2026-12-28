@@ -269,11 +269,6 @@ fn pcm_size(path: str) -> u64 needs { std.sys.Fs } fails { MediaError } {
     st.len - WAV_HEADER_SIZE
 }
 
-/// La durée en secondes d'un WAV écrit par `decode_wav16k`.
-pub fn wav_seconds(path: str) -> f64 needs { std.sys.Fs } fails { MediaError } {
-    pcm_size(path)?.to_f64() / BYTES_PER_SECOND.to_f64()
-}
-
 /// Un WAV canonique des échantillons de `start` à `end` secondes d'un fichier écrit par `decode_wav16k`.
 ///
 /// Les bornes deviennent les échantillons `[round(start * 16000), round(end * 16000))`, et la fin est ramenée à celle

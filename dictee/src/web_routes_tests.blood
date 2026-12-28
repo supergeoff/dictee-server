@@ -127,7 +127,7 @@ test "les redirections ne quittent pas le site" {
             // Une erreur du fournisseur d'identité ne renvoie nulle part ailleurs.
             let failed = ask_site("GET", "/auth/callback?error=x&error_uri=http://autre.exemple.test", [], "")?
             assert failed.status == 400 && failed.header("location") is .None
-            assert !failed.text().contains("autre.exemple.test")
+            assert !std.text.from_utf8_lossy(failed.body).contains("autre.exemple.test")
         }
     }
 }

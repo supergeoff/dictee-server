@@ -26,7 +26,11 @@ pub fn main() -> u8 needs {
             return 1
         },
     }
-    if (try prepare_store(settings.db_path)).is_err() || (try std.sys.Fs.make_dir_all(settings.tasks_dir())).is_err() {
+    if (try prepare_store(settings.db_path)) is .Err(e) {
+        std.sys.Stdio.eprintln("startup error: the database cannot be opened (${e.cause})")
+        return 1
+    }
+    if (try std.sys.Fs.make_dir_all(settings.tasks_dir())).is_err() {
         std.sys.Stdio.eprintln("startup error: the database folder is not writable")
         return 1
     }
@@ -46,11 +50,11 @@ pub fn main() -> u8 needs {
     } {
         let app = App.new(settings, std.sys.temp_dir())
         // La reprise passe avant la première requête.
-        let code: u8 = if (try app.runner.resume()).is_ok() {
-            serve(app)
-        } else {
-            std.sys.Stdio.eprintln("startup error: the database cannot be read")
+        let code: u8 = if (try app.runner.resume()) is .Err(e) {
+            std.sys.Stdio.eprintln("startup error: the database cannot be read (${e.cause})")
             1
+        } else {
+            serve(app)
         }
         app.close()
         code

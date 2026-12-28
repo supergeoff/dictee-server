@@ -2,9 +2,10 @@
 /// transaction ; un verrou les met à la suite les unes des autres.
 namespace dictee
 
-/// La base n'a pas répondu ou refuse une écriture.
-@derive(Copy)
-pub struct StoreError {}
+/// La base n'a pas répondu ou refuse une écriture. `cause` ne porte que le nom de l'erreur, jamais une valeur.
+pub struct StoreError {
+    pub cause: str = ""
+}
 
 /// Version du schéma, rangée dans `pragma user_version`. La version 1 porte les comptes, les clés et les réglages ; la
 /// version 2 ajoute les tâches.
@@ -360,7 +361,7 @@ status = 'failed', error_code = ?, error_message = ?, completed_at = ?, expires_
 
 /// Crée la base et son dossier s'ils manquent, et ajoute les tables des tâches à une base de la version 1. Une version
 /// plus récente n'est pas touchée.
-pub fn prepare_store(path: str) needs { std.sys.Fs } fails { StoreError } {
+pub fn prepare_store(path: str) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let folder = std.path.parent(path) ?? "."
     if (try std.sys.Fs.make_dir_all(folder)).is_err() { fail StoreError {} }
     try {
@@ -377,18 +378,33 @@ pub fn prepare_store(path: str) needs { std.sys.Fs } fails { StoreError } {
     }
 }
 
-/// Une panne de la base ne garde pas sa cause, qui pourrait citer une valeur.
-fn store_error(_e: bsqlite.Error) -> StoreError {
-    StoreError {}
+/// Une panne de la base ne garde que le nom de sa cause.
+fn store_error(e: bsqlite.Error) -> StoreError {
+    StoreError { cause: "$e" }
 }
 
 fn free_lock(move lock: std.sync.Mutex<bool>) {
     let _ = std.sync.Mutex.into_inner(move lock)
 }
 
-/// Ouvre la base, clés étrangères actives : effacer une tâche efface ses morceaux.
-fn open_store(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_writer(path, "")?
+/// Combien de fois l'ouverture attend une base occupée, et combien de temps à chaque fois.
+const OPEN_TRIES: u64 = 100
+const OPEN_WAIT_MS: i64 = 50
+
+/// Ouvre la base, clés étrangères actives : effacer une tâche efface ses morceaux. Le délai d'attente de la base ne vaut
+/// qu'une fois celle-ci ouverte, donc l'ouverture attend elle-même son tour.
+fn open_store(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let tries: u64 = 0
+    let db = loop {
+        match move try bsqlite.Database.open_writer(path, "") {
+            .Ok(opened) => break move opened,
+            .Err(e) => {
+                tries += 1
+                if !(e is .Busy) || tries == OPEN_TRIES { fail e }
+                std.time.sleep(std.time.millis(OPEN_WAIT_MS))
+            },
+        }
+    }
     errdefer db.close()
     db.set_busy_timeout(std.time.millis(5000))
     let _ = db.exec("pragma foreign_keys = on")?
@@ -397,7 +413,7 @@ fn open_store(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlit
 
 /// Exécute une instruction sur sa propre connexion et rend ses lignes. Une écriture finit par `returning`.
 fn run(path: str, statement: str, params: Vec<bsqlite.OwnedVal>) -> bsqlite.RowSet
-    needs { std.sys.Fs } fails { StoreError } {
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     try {
         let db = open_store(path)?
         defer db.close()
@@ -413,13 +429,13 @@ fn run(path: str, statement: str, params: Vec<bsqlite.OwnedVal>) -> bsqlite.RowS
 
 /// `run`, sous le verrou de la base.
 fn ask(lock: std.sync.Mutex<bool>, path: str, statement: str, params: Vec<bsqlite.OwnedVal>) -> bsqlite.RowSet
-    needs { std.sys.Fs } fails { StoreError } {
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     lock.with { mut _held => run(path, statement, params)? }
 }
 
 /// Modifie une tâche si elle n'est pas finie, puis la rend telle qu'elle est ; `None` si elle n'existe pas.
 fn change(lock: std.sync.Mutex<bool>, path: str, id: str, assignments: str, values: Vec<bsqlite.OwnedVal>) -> Option<Task>
-    needs { std.sys.Fs } fails { StoreError } {
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let params = values.clone()
     params.push(text(id))
     lock.with { mut _held =>

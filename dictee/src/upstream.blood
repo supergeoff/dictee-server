@@ -229,6 +229,3 @@ pub fn Answer.header(a: Answer, name: str) -> Option<str> {
     .None
 }
 
-pub fn Answer.text(a: Answer) -> str {
-    std.text.from_utf8_lossy(a.body)
-}
