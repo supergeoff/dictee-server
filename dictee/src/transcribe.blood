@@ -10,8 +10,6 @@
 /// elle s'est terminée et quelle tâche elle a servie.
 namespace dictee
 
-/// Le statut que le journal donne à une requête dont le client a raccroché.
-const CLIENT_CLOSED: u16 = 499
 /// La durée la plus longue d'un envoi, tous modes confondus, en secondes.
 const MAX_AUDIO_SECONDS: f64 = 7200.0
 
@@ -48,21 +46,6 @@ fn trace_line(t: Trace) -> str {
         .None => "-",
     }
     "user=${t.user} route=transcriptions model=${t.model} mode=${t.mode} audio_s=$audio engine_ms=$engine llm_ms=$llm decision=${t.decision} mismatch=$mismatch status=${t.status} task=${t.task}"
-}
-
-/// Une valeur venue du client, sûre pour une ligne de journal : seuls les lettres, les chiffres et `_.:/-` restent, sur
-/// 64 caractères au plus.
-pub fn loggable(value: str) -> str {
-    let words = corrector([])
-    let out = ""
-    let count: u64 = 0
-    for c: u32 in value.chars() {
-        if count == 64 { break }
-        let kept = c == '.' || c == ':' || c == '/' || c == '-' || is_word_char(words, c)
-        out.push_scalar(if kept { c } else { 63 })
-        count += 1
-    }
-    if out.is_empty() { "-" } else { out }
 }
 
 /// Les champs du formulaire qui pilotent la transcription, une fois validés. `model` est le nom envoyé, vide sans lui.

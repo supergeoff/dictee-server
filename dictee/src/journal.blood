@@ -37,3 +37,17 @@ fn stamp(t: std.time.Timestamp) -> str {
     let civil = std.time.format_civil(std.time.utc(t), "%Y-%m-%d %H:%M:%S,%N")
     civil[0..23].clone()
 }
+
+/// Une valeur venue du client, sûre pour une ligne de journal : seuls les lettres, les chiffres et `_.:/-` restent, sur
+/// 64 caractères au plus, pour qu'il ne puisse pas y forger de ligne. Une valeur vide s'écrit `-`.
+pub fn loggable(value: str) -> str {
+    let alnum = Alnum.load()
+    let out = ""
+    let count: u64 = 0
+    for c: u32 in value.chars() {
+        if count == 64 { break }
+        out.push_scalar(if alnum.has(c) || c == '_' || c == '.' || c == ':' || c == '/' || c == '-' { c } else { 63 })
+        count += 1
+    }
+    if out.is_empty() { "-" } else { out }
+}

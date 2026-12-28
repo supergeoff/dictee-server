@@ -7,8 +7,6 @@ namespace dictee
 
 /// Le texte fixe de l'aperçu d'une voix.
 pub const PREVIEW_TEXT: str = "Bonjour, voici la voix qui lira vos textes."
-/// La langue de la synthèse, toujours le français.
-const LANGUAGE: str = "fr"
 const MAX_INSTRUCTIONS_CHARS: u64 = 20_000
 const MAX_LABEL_CHARS: u64 = 100
 const MAX_FORM_BYTES: u64 = 256 * 1024

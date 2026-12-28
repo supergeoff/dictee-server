@@ -156,10 +156,17 @@ fn send(input: std.sync.Channel<LiveIn>, move message: LiveIn) {
 }
 
 /// Vrai si le processus noté dans `path` n'existe plus, même à l'état de zombie.
-fn gone(path: str) -> bool needs { std.sys.Fs } {
+fn gone(path: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let pid: str = std.sys.Fs.read_text(path) ?? ""
     let trimmed = py_strip(pid)
-    !trimmed.is_empty() && !(std.sys.Fs.exists("/proc/$trimmed") ?? true)
+    if trimmed.is_empty() { return false }
+    // Sur une machine chargée, le noyau met un instant à retirer un processus arrêté.
+    let until = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Fs.exists("/proc/$trimmed") ?? true {
+        if std.sys.Clock.now() > until { return false }
+        let _ = try std.tasks.sleep(std.time.millis(10))
+    }
+    true
 }
 
 fn fake_engine(dir: str, max: u64) -> (str, str, str, u64, i64, Vec<str>, str) {

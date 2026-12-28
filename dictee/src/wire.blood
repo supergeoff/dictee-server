@@ -67,20 +67,24 @@ pub fn write_fd(fd: std.os.Fd, mut poll: std.sys.Poller, bytes: std.bytes.Bytes,
 /// Rend la main quand l'autre côté raccroche, ou quand la tâche est annulée. Rien n'est lu : ce que le client envoie
 /// d'avance reste pour la connexion.
 pub fn wait_gone(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
-    match move try watch(fd) {
-        .Ok(poll) => {
-            let events: Vec<std.sys.PollEvent> = []
-            loop {
-                events.clear()
-                if std.tasks.scope_cancelled() { break }
-                let waited: Option<u64> = try std.sys.Poll.wait(mut poll, mut events, .None)
-                if waited is .None { break }
-                if (events.any { e => e.hangup || e.error }) { break }
-                // Des octets attendent déjà : on guette le départ sans boucler à vide.
-                let _ = try std.tasks.sleep(std.time.millis(50))
-            }
-            unwatch(mut poll)
-        },
-        .Err(_) => {},
+    wait_hangup(fd.borrow())
+}
+
+/// `wait_gone` sur l'emprunt d'un descripteur déjà non bloquant, qu'une tâche concurrente peut recevoir.
+pub fn wait_hangup(fd: std.os.BorrowedFd) needs { std.sys.Poll, std.tasks.Tasks } {
+    let .Ok(poll) = move try std.sys.Poll.open() else { return }
+    let token = std.sys.Token { raw: 1 }
+    if (try std.sys.Poll.register_fd(mut poll, fd, token, std.sys.Interest.of(.Readable))).is_ok() {
+        let events: Vec<std.sys.PollEvent> = []
+        loop {
+            events.clear()
+            if std.tasks.scope_cancelled() { break }
+            let waited: Option<u64> = try std.sys.Poll.wait(mut poll, mut events, .None)
+            if waited is .None { break }
+            if (events.any { e => e.hangup || e.error }) { break }
+            // Des octets attendent déjà : on guette le départ sans boucler à vide.
+            let _ = try std.tasks.sleep(std.time.millis(50))
+        }
     }
+    unwatch(mut poll)
 }

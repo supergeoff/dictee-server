@@ -20,11 +20,11 @@ pub fn resolve_voice(requested: str, profile_voice: str, available: Vec<str>, de
     if engine_name(requested, available) is .Some(name) { return name }
     if engine_name(profile_voice, available) is .Some(name) { return name }
     if !profile_voice.is_empty() && !available.is_empty() {
-        warning("voice unknown to engine name=${loggable_name(profile_voice)}")
+        warning("voice unknown to engine name=${loggable(profile_voice)}")
     }
     if engine_name(default_voice, available) is .Some(name) { return name }
     if !default_voice.is_empty() && default_voice != profile_voice && !available.is_empty() {
-        warning("default voice unknown to engine name=${loggable_name(default_voice)}")
+        warning("default voice unknown to engine name=${loggable(default_voice)}")
     }
     default_voice.clone()
 }
@@ -37,18 +37,4 @@ fn engine_name(voice: str, available: Vec<str>) -> Option<str> {
         if casefold(available[i]) == wanted { return .Some(available[i].clone()) }
     }
     .None
-}
-
-/// Un nom venu d'un réglage, sûr pour une ligne de journal : lettres, chiffres et `_.:/-`, sur 64 caractères au plus.
-fn loggable_name(value: str) -> str {
-    let out = ""
-    let count: u64 = 0
-    for c: u32 in value.chars() {
-        if count == 64 { break }
-        let punctuation = c == '_' || c == '.' || c == ':' || c == '/' || c == '-'
-        let mark: u32 = '?'
-        out.push_scalar(if punctuation || std.text.is_alphanumeric(std.text.Char(c)) { c } else { mark })
-        count += 1
-    }
-    if out.is_empty() { "-" } else { out }
 }

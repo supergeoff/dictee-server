@@ -34,6 +34,7 @@ pub fn App.close(move app: App) {
 enum Route {
     Health,
     Models,
+    Speech,
     Web(Page),
     Transcriptions,
     Task(str),
@@ -46,6 +47,7 @@ fn route_of(path: str) -> Option<(Route, str)> {
         "/health" => .Some((.Health, "GET")),
         "/v1/models" => .Some((.Models, "GET")),
         "/v1/audio/transcriptions" => .Some((.Transcriptions, "POST")),
+        "/v1/audio/speech" => .Some((.Speech, "POST")),
         _ => match page_of(path) {
             .Some((page, method)) => .Some((.Web(page), method)),
             .None => task_route(path),
@@ -111,6 +113,7 @@ fn dispatch(mut c: Conn, r: Request, app: App) -> Option<Reply> needs { World } 
     match route {
         .Health => .Some(json_reply(200, .Obj([("status", .Str("ok"))]))),
         .Models => .Some(list_models(r, app)?),
+        .Speech => speech_route(mut c, r, app)?,
         .Web(page) => .Some(web_reply(mut c, r, page, app.settings)?),
         .Transcriptions => transcriptions(mut c, r, app)?,
         .Task(id) => .Some(get_task(r, id, app.settings)?),
