@@ -24,13 +24,16 @@ priv fn token_family(t: str) -> str {
     for p in ["trn", "dk", "sess", "event", "_state_oidc"] {
         if t.starts_with("${p}_") && t.len() >= p.len() + 8 { return p.clone() }
     }
+    // Un nom écrit à la main, comme `gpt-4o-transcribe-diarize`, n'a pas de majuscule et n'est pas hexadécimal.
     let digits = false
-    let letters = false
+    let upper = false
+    let hex = true
     for i in 0..t.len() {
         let b = t.byte(i)
-        if is_digit(b) { digits = true } else if b != '_' && b != '-' { letters = true }
+        if is_digit(b) { digits = true } else if b < 'a' || b > 'f' { hex = false }
+        if b >= 'A' && b <= 'Z' { upper = true }
     }
-    if t.len() >= 22 && digits && letters { "jeton" } else { "" }
+    if t.len() >= 22 && digits && (upper || hex) { "jeton" } else { "" }
 }
 
 /// Remplace chaque identifiant aléatoire par un nom stable, numéroté dans l'ordre d'apparition du cas.
