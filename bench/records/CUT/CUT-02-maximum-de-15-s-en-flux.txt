@@ -1,0 +1,21 @@
+silences à 10 s, 12,5 s, 17,4 s et 32,4 s, maximum de 15 s
+> POST /v1/audio/transcriptions {stream=true, file=46000 ms}
+< 200
+< cache-control: no-cache
+< content-type: text/event-stream; charset=utf-8
+< transfer-encoding: chunked
+data: {"type": "transcript.text.delta", "delta": "Bonjour à tous. Salut."}
+
+data: {"type": "transcript.text.delta", "delta": " Bonjour à tous. Salut."}
+
+data: {"type": "transcript.text.delta", "delta": " Bonjour à tous. Salut."}
+
+data: {"type": "transcript.text.delta", "delta": " Bonjour à tous. Salut."}
+
+data: {"type": "transcript.text.done", "text": "Bonjour à tous. Salut. Bonjour à tous. Salut. Bonjour à tous. Salut. Bonjour à tous. Salut."}
+
+
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 320044 octets crc=507378195]
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 360044 octets crc=1149987132]
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 356844 octets crc=558074107]
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 435244 octets crc=3130599483]

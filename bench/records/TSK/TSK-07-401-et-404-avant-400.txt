@@ -1,0 +1,35 @@
+> POST /v1/audio/transcriptions {background=true, file=4700 ms}
+< 200
+< content-length: 223
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"queued","model":"","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":4.7,"progress":0.0,"error":null,"output":null}
+> GET /v1/audio/transcriptions/<trn 1>?response_format=xml&timestamp_granularities=mot
+< 401
+< content-length: 178
+< content-type: application/json
+{"error":{"message":"You didn't provide an API key. Send it in the Authorization header as 'Bearer <key>'.","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}
+> GET /v1/audio/transcriptions/trn_x?response_format=xml&timestamp_granularities=mot
+< 401
+< content-length: 178
+< content-type: application/json
+{"error":{"message":"You didn't provide an API key. Send it in the Authorization header as 'Bearer <key>'.","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}
+> GET /v1/audio/transcriptions/<trn 1>?response_format=xml&timestamp_granularities=mot
+< 401
+< content-length: 120
+< content-type: application/json
+{"error":{"message":"Incorrect API key provided.","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}
+> GET /v1/audio/transcriptions/<trn 1>?response_format=xml&timestamp_granularities=mot
+< 404
+< content-length: 156
+< content-type: application/json
+{"error":{"message":"No transcription task found with id '<trn 1>'.","type":"invalid_request_error","param":null,"code":"not_found"}}
+> GET /v1/audio/transcriptions/trn_x?response_format=xml&timestamp_granularities=mot
+< 404
+< content-length: 131
+< content-type: application/json
+{"error":{"message":"No transcription task found with id 'trn_x'.","type":"invalid_request_error","param":null,"code":"not_found"}}
+> POST /v1/audio/transcriptions/<trn 1>/cancel
+< 401
+< content-length: 178
+< content-type: application/json
+{"error":{"message":"You didn't provide an API key. Send it in the Authorization header as 'Bearer <key>'.","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}

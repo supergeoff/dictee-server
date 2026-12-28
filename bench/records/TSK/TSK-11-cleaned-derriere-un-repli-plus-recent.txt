@@ -1,0 +1,10 @@
+> POST /v1/audio/transcriptions {model=dictee-clean, file=5800 ms}
+< 200
+< content-length: 42
+< content-type: application/json
+{"text":"Un deux trois quatre cinq six !"}
+> POST /v1/audio/transcriptions {model=dictee-clean, file=5800 ms}
+< 200
+< content-length: 42
+< content-type: application/json
+{"text":"Un deux trois quatre cinq six !"}

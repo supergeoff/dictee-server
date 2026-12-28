@@ -1,0 +1,8 @@
+> POST /keys compte 1 {label=Android}
+< 200
+> POST /keys compte 1 {label=Android}
+< 200
+préfixe dk_ : true ; au moins 40 caractères : true ; deux clés différentes : true
+base lignes au bon hachage et au préfixe de 10 caractères : 1
+base lignes qui gardent la clé en clair : 0
+la clé neuve ouvre /v1 : 200

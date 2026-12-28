@@ -1,0 +1,7 @@
+> POST /v1/audio/transcriptions {file=4900 ms}
+< 502
+< content-length: 126
+< content-type: application/json
+{"error":{"message":"The speech engine did not answer correctly.","type":"server_error","param":null,"code":"upstream_error"}}
+journal <date et heure> INFO dictee task=<trn 1> user=2 mode=raw audio_s=4.9 chunks=1 starts=1 retries=0 engine_ms=<durée> llm_ms=- status=failed error=upstream_error
+journal <date et heure> INFO dictee user=2 route=transcriptions model=- mode=raw audio_s=4.9 engine_ms=- llm_ms=- decision=- mismatch=- status=502 task=<trn 1>

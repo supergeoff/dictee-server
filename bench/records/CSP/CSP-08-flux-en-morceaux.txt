@@ -1,0 +1,18 @@
+> POST /v1/audio/transcriptions {stream=true, language=fr, file=35000 ms}
+< 200
+< cache-control: no-cache
+< content-type: text/event-stream; charset=utf-8
+< transfer-encoding: chunked
+data: {"type": "transcript.text.delta", "delta": "un"}
+
+data: {"type": "transcript.text.delta", "delta": " deux"}
+
+data: {"type": "transcript.text.delta", "delta": " trois"}
+
+data: {"type": "transcript.text.done", "text": "un deux trois"}
+
+
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = fr] [name="file"; filename="audio.wav" audio/wav 360044 octets crc=4004934290]
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = fr] [name="file"; filename="audio.wav" audio/wav 360044 octets crc=4004934290]
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = fr] [name="file"; filename="audio.wav" audio/wav 400044 octets crc=4213530737]
+base tâches de ce son : 0

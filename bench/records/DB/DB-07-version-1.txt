@@ -1,0 +1,29 @@
+> GET /v1/models
+< 200
+< content-length: 235
+< content-type: application/json
+{"object":"list","data":[{"id":"dictee","object":"model","created":0,"owned_by":"dictee"},{"id":"dictee-clean","object":"model","created":0,"owned_by":"dictee"},{"id":"dictee-diarize","object":"model","created":0,"owned_by":"dictee"}]}
+base user_version : 2
+base objet : index api_keys_user_id
+base objet : index automatique sur api_keys
+base objet : index automatique sur task_chunks
+base objet : index automatique sur tasks
+base objet : index tasks_identical
+base objet : index automatique sur users
+base objet : index automatique sur users
+base objet : table api_keys
+base objet : table settings
+base objet : table task_chunks
+base objet : table tasks
+base objet : table users
+base définition : create table task_chunks(task_id text not null references tasks(id) on delete cascade,idx integer not null,start real not null,"end" real not null,text text not null,words text not null,primary key(task_id,idx))
+base définition : create table tasks(id text primary key,owner integer,model text not null,mode text not null,language text not null,response_format text not null,granularities text not null,upload_sha256 text not null,params_sha256 text not null,params text not null,status text not null,error_code text,error_message text,duration real not null,progress real not null default 0,cuts text,result text,attempts integer not null default 0,created_at integer not null,started_at integer,completed_at integer,expires_at integer)
+base définition : create index tasks_identical on tasks(owner,upload_sha256,params_sha256)
+base compte : 1 sub-anna Anna
+base compte : 2 sub-bob Bob
+base nombre de clés : 2
+> POST /v1/audio/transcriptions {file=2100 ms}
+< 200
+< content-length: 34
+< content-type: application/json
+{"text":"Bonjour à tous. Salut."}

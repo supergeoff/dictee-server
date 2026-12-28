@@ -1,0 +1,6 @@
+> POST /v1/audio/transcriptions {model=dictee-diarize, response_format=diarized_json, language=fr, file=3600 ms}
+< 200
+< content-length: 353
+< content-type: application/json
+{"task":"transcribe","duration":3.6,"text":"a b c d","segments":[{"type":"transcript.text.segment","id":"seg_0","start":0.0,"end":2.0,"speaker":"A","text":"a b"},{"type":"transcript.text.segment","id":"seg_1","start":2.0,"end":2.5,"speaker":"B","text":"c"},{"type":"transcript.text.segment","id":"seg_2","start":2.5,"end":3.0,"speaker":"A","text":"d"}]}
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = fr] [name="diarize" = true] [name="diarize_method" = sortformer] [name="file"; filename="audio.wav" audio/wav 115244 octets crc=3859135988]

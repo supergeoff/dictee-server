@@ -1,0 +1,40 @@
+> POST /v1/audio/transcriptions {background=true, file=4600 ms}
+< 200
+< content-length: 223
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"queued","model":"","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":4.6,"progress":0.0,"error":null,"output":null}
+> GET /v1/audio/transcriptions/<trn 1>?response_format=verbose_json&timestamp_granularities%5B%5D=phrase
+< 400
+< content-length: 137
+< content-type: application/json
+{"error":{"message":"Unsupported timestamp granularities.","type":"invalid_request_error","param":"timestamp_granularities","code":null}}
+> GET /v1/audio/transcriptions/<trn 1>?timestamp_granularities%5B%5D=word
+< 400
+< content-length: 137
+< content-type: application/json
+{"error":{"message":"Unsupported timestamp granularities.","type":"invalid_request_error","param":"timestamp_granularities","code":null}}
+> GET /v1/audio/transcriptions/<trn 1>?response_format=text&timestamp_granularities=segment
+< 400
+< content-length: 137
+< content-type: application/json
+{"error":{"message":"Unsupported timestamp granularities.","type":"invalid_request_error","param":"timestamp_granularities","code":null}}
+> GET /v1/audio/transcriptions/<trn 1>?response_format=xml&timestamp_granularities=mot
+< 400
+< content-length: 190
+< content-type: application/json
+{"error":{"message":"Unsupported response_format 'xml'. Use one of: json, text, srt, vtt, verbose_json, diarized_json.","type":"invalid_request_error","param":"response_format","code":null}}
+> POST /v1/audio/transcriptions {response_format=verbose_json, background=true, file=4650 ms}
+< 200
+< content-length: 224
+< content-type: application/json
+{"id":"<trn 2>","object":"audio.transcription.task","status":"queued","model":"","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":4.65,"progress":0.0,"error":null,"output":null}
+> GET /v1/audio/transcriptions/<trn 2>?timestamp_granularities=word
+< 200
+< content-length: 488
+< content-type: application/json
+{"id":"<trn 2>","object":"audio.transcription.task","status":"completed","model":"","created_at":<instant>,"completed_at":<instant>,"expires_at":<instant>,"duration":4.65,"progress":1.0,"error":null,"output":{"task":"transcribe","language":"und","duration":4.65,"text":"Bonjour à tous. Salut.","words":[{"word":"Bonjour","start":0.0,"end":0.4},{"word":"à","start":0.5,"end":0.6},{"word":"tous.","start":0.6,"end":1.2},{"word":"Salut.","start":2.0,"end":2.5}]}}
+> GET /v1/audio/transcriptions/<trn 2>?timestamp_granularities=
+< 400
+< content-length: 137
+< content-type: application/json
+{"error":{"message":"Unsupported timestamp granularities.","type":"invalid_request_error","param":"timestamp_granularities","code":null}}

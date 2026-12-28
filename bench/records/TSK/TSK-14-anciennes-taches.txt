@@ -1,0 +1,16 @@
+> GET /v1/audio/transcriptions/<trn 1>
+< 200
+< content-length: 257
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"completed","model":"dictee","created_at":<instant>,"completed_at":<instant>,"expires_at":<instant>,"duration":3.0,"progress":0.0,"error":null,"output":{"text":"ancien"}}
+> GET /v1/audio/transcriptions/<trn 1>?response_format=verbose_json
+< 200
+< content-length: 471
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"completed","model":"dictee","created_at":<instant>,"completed_at":<instant>,"expires_at":<instant>,"duration":3.0,"progress":0.0,"error":null,"output":{"task":"transcribe","language":"und","duration":3.0,"text":"ancien","segments":[{"id":0,"seek":0,"start":1.0,"end":1.5,"text":"ancien","tokens":[],"temperature":0.0,"avg_logprob":0.0,"compression_ratio":0.0,"no_speech_prob":0.0}]}}
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = fr] [name="file"; filename="audio.wav" audio/wav 96044 octets crc=566894892]
+> GET /v1/audio/transcriptions/<trn 2>?response_format=verbose_json
+< 200
+< content-length: 471
+< content-type: application/json
+{"id":"<trn 2>","object":"audio.transcription.task","status":"completed","model":"dictee","created_at":<instant>,"completed_at":<instant>,"expires_at":<instant>,"duration":3.0,"progress":1.0,"error":null,"output":{"task":"transcribe","language":"fr","duration":3.0,"text":"dictee","segments":[{"id":0,"seek":0,"start":1.0,"end":1.5,"text":"dix té","tokens":[],"temperature":0.0,"avg_logprob":0.0,"compression_ratio":0.0,"no_speech_prob":0.0}]}}

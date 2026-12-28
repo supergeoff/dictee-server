@@ -1,0 +1,9 @@
+> POST /v1/audio/transcriptions {model=dictee-diarize, file=3400 ms}
+< 200
+< content-length: 45
+< content-type: application/json
+{"text":"A : Bonjour à tous.\n\nB : Salut."}
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="diarize" = true] [name="diarize_method" = sortformer] [name="file"; filename="audio.wav" audio/wav 108844 octets crc=3693974849]
+reçu asr GET /health auth=[] type=[] 
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="diarize" = true] [name="diarize_method" = sortformer] [name="file"; filename="audio.wav" audio/wav 108844 octets crc=3693974849]
+journal <date et heure> INFO dictee task=<trn 1> user=2 mode=diarize audio_s=3.4 chunks=- starts=1 retries=1 engine_ms=<durée> llm_ms=- status=completed error=-

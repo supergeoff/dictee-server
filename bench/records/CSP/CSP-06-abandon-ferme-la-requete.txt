@@ -1,0 +1,11 @@
+> POST /v1/audio/transcriptions {model=dictee-diarize, background=true, file=4300 ms}
+< 200
+< content-length: 237
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"queued","model":"dictee-diarize","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":4.3,"progress":0.0,"error":null,"output":null}
+> POST /v1/audio/transcriptions/<trn 1>/cancel
+< 200
+< content-length: 252
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"cancelled","model":"dictee-diarize","created_at":<instant>,"completed_at":<instant>,"expires_at":<instant>,"duration":4.3,"progress":0.0,"error":null,"output":null}
+asr raccroché avant la réponse
