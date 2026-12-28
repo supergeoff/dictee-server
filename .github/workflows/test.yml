@@ -8,12 +8,53 @@ on:
 permissions:
   contents: read
 
+env:
+  BLOOD_VERSION: 0.0.25
+  BLOOD_SHA256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Construire l'image de test
-        run: docker build --target test -t dictee-test dictee
-      - name: Lancer pytest
-        run: docker run --rm dictee-test
+      - name: Installer ffmpeg et l'éditeur de liens
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg clang lld
+      - name: Installer Blood
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          echo "${BLOOD_SHA256}  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$HOME/blood"
+          echo "$HOME/blood" >> "$GITHUB_PATH"
+      - name: Récupérer les paquets
+        run: blood pkg fetch
+      - name: Contrôler et tester
+        run: blood check && blood lint && blood test
+      - name: Construire les programmes
+        run: |
+          blood build dictee --dev -o bin/dictee
+          blood build gate.main --dev -o bin/gate
+          blood build tools --dev -o bin/tools
+          blood build bench --dev -o bin/banc
+      - name: Comparer les comportements à ceux de la version Python
+        run: ./bin/banc replay --target blood
+
+  images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Construire l'image du relais
+        run: docker build -t gate:blood s2s/gate
+      # Le binaire de CrispASR n'est pas utile ici : un contexte vide remplace l'étape qui le télécharge.
+      - name: Construire l'image de dictee
+        run: |
+          mkdir -p "$RUNNER_TEMP/crispasr/opt/crispasr"
+          docker build --build-arg CRISPASR_VERSION=0 --build-context crispasr="$RUNNER_TEMP/crispasr" -t dictee:blood dictee
+      - name: Démarrer le relais et vérifier sa santé
+        run: |
+          docker run -d --name gate -e CONVERSATION_GATE_KEY=essai gate:blood
+          sleep 2
+          docker exec gate gate healthcheck
+          docker rm -f gate

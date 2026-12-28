@@ -1,9 +1,6 @@
 .DS_Store
 .env
 .integration/
-__pycache__/
-.pytest_cache/
-.venv/
 
 # Blood
 /bin/
