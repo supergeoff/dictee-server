@@ -464,7 +464,7 @@ priv fn silent_get(mut b: Bench, path: str, cookie: str) -> Reply
 }
 
 /// Note tout le journal du cas : dictee l'écrit avant de répondre, il est donc complet à ce point.
-priv fn note_journal(mut b: Bench) needs { std.sys.Fs, std.sys.Clock } {
+priv fn note_web_journal(mut b: Bench) needs { std.sys.Fs, std.sys.Clock } {
     let lines = b.case_log().len()
     if lines == 0 {
         b.note("journal : rien")
@@ -481,7 +481,7 @@ priv fn login_with(mut b: Bench, how: str, changes: Vec<(str, str)>) -> Reply
     let token = jwt_of(b, how, claims(flow.nonce, changes))
     token_answer(mut b, token)
     let r = come_back(mut b, flow, "code=code-du-banc&state=${flow.state}")
-    note_journal(mut b)
+    note_web_journal(mut b)
     r
 }
 
@@ -598,7 +598,7 @@ priv fn web_callback_cases(mut b: Bench)
         token_answer(mut b, jwt_of(b, "es", claims("nonce-du-banc", [])))
         b.note("cookie envoyé : un état dont l'échéance est passée")
         let _ = web(mut b, with_cookie(get("/auth/callback?code=code-du-banc&state=etat-du-banc"), cookie))
-        note_journal(mut b)
+        note_web_journal(mut b)
     }
     if fresh(mut b, "WEB-04/retour-rejoue") {
         jwks(mut b)
@@ -686,7 +686,7 @@ priv fn userinfo_case(mut b: Bench, id: str, changes: Vec<(str, str)>, body: str
         let flow = start_login(mut b, "")
         token_answer(mut b, jwt_of(b, "es", claims(flow.nonce, changes)))
         let _ = come_back(mut b, flow, "code=code-du-banc&state=${flow.state}")
-        note_journal(mut b)
+        note_web_journal(mut b)
     }
 }
 
@@ -873,7 +873,7 @@ priv fn web_page_cases(mut b: Bench)
     let hostile = "insert into api_keys (user_id, label, prefix, hash, created_at, last_used_at, revoked_at) values (1, '<b>gras</b> & \"guillemets'' é', 'dk_<i>&\"', 'h1', '2025-05-06T07:08:09+00:00', '2025-06-07T07:08:09+00:00', null); update settings set glossary = char(10) || 'premier  terme' || char(10) || char(10) || '</textarea><script>alert(1)</script> & \"x\" ''y''', instructions = '  Sois   bref. {{ 7*7 }}  ', voice = 'inconnue' where user_id = 1;"
     if fresh_with(mut b, "WEB-08/echappement", [("PUBLIC_URL", "https://dictee.banc.test/<a&\"'>/")], hostile) {
         let _ = page(mut b, "/", anna(), "session d'Anna")
-        note_journal(mut b)
+        note_web_journal(mut b)
     }
     if fresh(mut b, "WEB-08/moteur-de-voix-en-panne") {
         b.always("tts /v1/audio/voices", Answer.status(500))
