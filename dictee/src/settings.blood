@@ -79,7 +79,17 @@ pub fn read_settings(env: Map<str, str>) -> Settings fails { BadSettings } {
     if !missing.is_empty() {
         fail BadSettings { message: "missing required environment variables: ${std.text.join(missing, ", ")}" }
     }
+    let live_max_sessions = int_of(env, "LIVE_MAX_SESSIONS", 2)?
+    let live_threads = int_of(env, "LIVE_THREADS", 4)?
+    let tts_sample_rate = int_of(env, "TTS_SAMPLE_RATE", 24000)?
+    let tts_max_concurrent = int_of(env, "TTS_MAX_CONCURRENT", 1)?
+    let long_audio_seconds = float_of(env, "LONG_AUDIO_SECONDS", 600.0)?
+    let max_upload_mb = int_of(env, "MAX_UPLOAD_MB", 300)?
+    let max_queued_long = int_of(env, "MAX_QUEUED_LONG", 3)?
+    let task_retention_hours = float_of(env, "TASK_RETENTION_HOURS", 24.0)?
     Settings {
+        tts_max_concurrent: at_least_one("TTS_MAX_CONCURRENT", tts_max_concurrent)?,
+        live_max_sessions: at_least_one("LIVE_MAX_SESSIONS", live_max_sessions)?,
         litellm_url: text_of(env, "LITELLM_URL", ""),
         litellm_api_key: text_of(env, "LITELLM_API_KEY", ""),
         openwebui_service_key: text_of(env, "OPENWEBUI_SERVICE_KEY", ""),
@@ -94,18 +104,16 @@ pub fn read_settings(env: Map<str, str>) -> Settings fails { BadSettings } {
         live_command: text_of(env, "LIVE_COMMAND", "crispasr"),
         live_model_path: text_of(env, "LIVE_MODEL_PATH", "/models/current/asr.gguf"),
         live_vad_model_path: text_of(env, "LIVE_VAD_MODEL_PATH", "/models/current/vad.bin"),
-        live_max_sessions: at_least_one(env, "LIVE_MAX_SESSIONS", 2)?,
-        live_threads: int_of(env, "LIVE_THREADS", 4)?,
+        live_threads,
         live_stream_args: shell_words(text_of(env, "LIVE_STREAM_ARGS", ""))?,
         tts_url: text_of(env, "TTS_URL", "http://phonon:8880"),
-        tts_sample_rate: int_of(env, "TTS_SAMPLE_RATE", 24000)?,
-        tts_max_concurrent: at_least_one(env, "TTS_MAX_CONCURRENT", 1)?,
+        tts_sample_rate,
         cleanup_model: text_of(env, "CLEANUP_MODEL", "simple"),
         default_voice: text_of(env, "DEFAULT_VOICE", "Lucien"),
-        long_audio_seconds: float_of(env, "LONG_AUDIO_SECONDS", 600.0)?,
-        max_upload_mb: int_of(env, "MAX_UPLOAD_MB", 300)?,
-        max_queued_long: int_of(env, "MAX_QUEUED_LONG", 3)?,
-        task_retention_hours: float_of(env, "TASK_RETENTION_HOURS", 24.0)?,
+        long_audio_seconds,
+        max_upload_mb,
+        max_queued_long,
+        task_retention_hours,
         db_path: text_of(env, "DB_PATH", "/data/dictee.db"),
     }
 }
@@ -136,8 +144,7 @@ fn float_of(env: Map<str, str>, name: str, default: f64) -> f64 fails { BadSetti
 }
 
 /// Une file bornée à 0 ou moins ferait attendre tout appel sans fin.
-fn at_least_one(env: Map<str, str>, name: str, default: i64) -> u64 fails { BadSettings } {
-    let n = int_of(env, name, default)?
+fn at_least_one(name: str, n: i64) -> u64 fails { BadSettings } {
     if n < 1 { fail BadSettings { message: "$name must be at least 1, got $n" } }
     n.to_u64()
 }
