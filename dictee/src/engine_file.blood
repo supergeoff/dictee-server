@@ -1,0 +1,185 @@
+/// Le moteur de fichiers : le serveur CrispASR, appelé en HTTP pour un morceau d'audio ou pour un fichier entier avec
+/// les personnes. Rien n'est journalisé ici.
+namespace dictee
+
+/// Un morceau d'une transcription en continu dure 15 secondes au plus.
+const STREAM_CHUNK_S: f64 = 15.0
+/// Délai de lecture de la réponse d'un morceau, en secondes. CrispASR met en file les requêtes simultanées, et l'attente
+/// compte dans ce délai.
+const CHUNK_TIMEOUT_S: f64 = 600.0
+/// Secondes de calcul attendues par seconde d'audio d'un fichier avec personnes, pour estimer son avancement.
+const WHOLE_SPEED_FACTOR: f64 = 0.25
+/// La part du fichier que l'estimation ne dépasse pas tant que la réponse manque.
+const WHOLE_PROGRESS_CAP: f64 = 0.95
+/// L'en-tête d'un WAV PCM, et les octets d'une seconde en PCM16 mono à 16 kHz.
+const WAV_HEADER_BYTES: u64 = 44
+const WAV_SECOND_BYTES: f64 = 32000.0
+
+/// Le serveur CrispASR à l'adresse `url`, avec sa clé et la méthode qui sépare les personnes.
+pub layer Crispasr(url: str, api_key: str, diar_method: str): FileTranscriber
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup
+    } {
+    fn marks_speakers() -> bool {
+        true
+    }
+
+    fn stream_chunk_s() -> f64 {
+        STREAM_CHUNK_S
+    }
+
+    fn transcribe_chunk(wav: [u8], language: str) -> Final fails { EngineError } {
+        let audio = std.bytes.Bytes.new()
+        audio.push_bytes(wav)
+        let call = transcription_call(url, api_key, language, [], .Bytes(std.bytes.Bytes.into_vec(move audio)))?
+        read_transcription(send_engine(call)?, false)?
+    }
+
+    fn transcribe_speakers(path: str, language: str) -> Final fails { EngineError } {
+        let .Ok(stat) = try std.sys.Fs.stat(path) else { fail EngineError.Failed }
+        let extra: Vec<(str, str)> = [("diarize", "true"), ("diarize_method", diar_method.clone())]
+        let call = transcription_call(url, api_key, language, extra, .File(path.clone()))?
+        call.idle_s = .Some(whole_timeout_s(stat.len))
+        read_transcription(send_engine(call)?, true)?
+    }
+
+    fn speakers_progress(elapsed: f64, duration: f64) -> f64 {
+        (elapsed / WHOLE_SPEED_FACTOR).min(duration * WHOLE_PROGRESS_CAP)
+    }
+
+    fn ready() -> bool {
+        let call = Call {
+            method: "GET", url: "${base_url(url)}/health", connect_s: 10.0, idle_s: .Some(5.0),
+        }
+        let answer: Option<Answer> = try exchange(call)
+        let .Some(a) = answer else { return false }
+        if a.status != 200 { return false }
+        let status: Option<std.json.Value> = try json_field(a.body, "status")
+        status is .Some(.Str { value: "ok" })
+    }
+}
+
+/// L'adresse d'un service sans ses barres finales.
+fn base_url(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    url[0..end].clone()
+}
+
+/// Le délai de lecture d'un fichier entier de `size` octets : le serveur ne répond rien avant la fin, et le délai vaut
+/// la durée de l'audio, avec le délai d'un morceau pour plancher.
+fn whole_timeout_s(size: u64) -> f64 {
+    let pcm = if size > WAV_HEADER_BYTES { size - WAV_HEADER_BYTES } else { 0 }
+    CHUNK_TIMEOUT_S.max(pcm.to_f64() / WAV_SECOND_BYTES)
+}
+
+/// Le code ISO-639-1 d'une langue avec ou sans région, ou `auto`.
+fn chunk_language(language: str) -> str {
+    let code = language.lower()
+    let cut = code.find("-") ?? code.len()
+    if code.is_empty() || code == "auto" { "auto" } else { code[0..cut].clone() }
+}
+
+/// `POST /v1/audio/transcriptions` d'un WAV, avec les champs `extra` avant le fichier.
+fn transcription_call(url: str, api_key: str, language: str, extra: Vec<(str, str)>, move audio: Part) -> Call
+    needs { std.sys.Random } fails { EngineError } {
+    let .Ok(seed) = try std.sys.Random.bytes(16) else { fail EngineError.Failed }
+    let boundary = std.enc.base64_str(seed, .UrlNoPad)
+    let head = ""
+    let fields: Vec<(str, str)> = [
+        ("response_format", "verbose_json"), ("timestamp_granularities[]", "word"),
+        ("language", chunk_language(language)),
+    ]
+    for field in extra { fields.push((field.0.clone(), field.1.clone())) }
+    for field in fields {
+        head.push("--$boundary\r\ncontent-disposition: form-data; name=\"${field.0}\"\r\n\r\n${field.1}\r\n")
+    }
+    head.push("--$boundary\r\ncontent-disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n")
+    head.push("content-type: audio/wav\r\n\r\n")
+    Call {
+        method: "POST",
+        url: "${base_url(url)}/v1/audio/transcriptions",
+        headers: [
+            ("authorization", "Bearer $api_key"), ("content-type", "multipart/form-data; boundary=$boundary"),
+        ],
+        body: [text_part(head), move audio, text_part("\r\n--$boundary--\r\n")],
+        connect_s: 10.0,
+        idle_s: .Some(CHUNK_TIMEOUT_S),
+    }
+}
+
+fn text_part(text: str) -> Part {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(std.bytes.of_str(text))
+    .Bytes(std.bytes.Bytes.into_vec(move bytes))
+}
+
+/// Envoie un appel à un moteur et rend sa réponse réussie. Une panne ou un 503 (modèle en chargement) le dit
+/// indisponible, un 429 saturé, tout autre statut d'erreur en échec.
+fn send_engine(call: Call) -> Answer
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup
+    } fails { EngineError } {
+    let got: Option<Answer> = try exchange(call)
+    let answer = move got ?? fail EngineError.Unavailable
+    if answer.status == 503 { fail EngineError.Unavailable }
+    if answer.status == 429 { fail EngineError.Overloaded }
+    if answer.status >= 400 { fail EngineError.Failed }
+    answer
+}
+
+/// Le champ `key` d'un corps JSON qui est un objet.
+fn json_field(body: [u8], key: str) -> std.json.Value fails { EngineError } {
+    let .Ok(value) = try std.json.decode_value_bytes(body, 64) else { fail EngineError.Failed }
+    let .Ok(field) = try value.get(key) else { fail EngineError.Failed }
+    field.clone()
+}
+
+/// La phrase finale d'une réponse `verbose_json` : son texte sans espaces autour et les mots de tous ses segments. Avec
+/// `with_speakers`, chaque mot porte la personne de son segment.
+fn read_transcription(answer: Answer, with_speakers: bool) -> Final fails { EngineError } {
+    let .Str { value: text } = json_field(answer.body, "text")? else { fail EngineError.Failed }
+    let .List { items: segments } = json_field(answer.body, "segments")? else { fail EngineError.Failed }
+    let words: Vec<Word> = []
+    for i in 0..segments.len() {
+        let .Object { .. } = segments[i] else { fail EngineError.Failed }
+        let speaker: Option<str> = if with_speakers { speaker_of(segments[i]) } else { .None }
+        let listed: Option<std.json.Value> = try segments[i].get("words")
+        match listed {
+            .Some(.List { items }) => {
+                for j in 0..items.len() { words.push(read_word(items[j], speaker.clone())?) }
+            },
+            .Some(.Null) => {},
+            .Some(_) => fail EngineError.Failed,
+            .None => {},
+        }
+    }
+    Final { text: py_strip(text), words }
+}
+
+/// La personne d'un segment, écrite en texte.
+fn speaker_of(segment: std.json.Value) -> Option<str> {
+    let found: Option<std.json.Value> = try segment.get("speaker")
+    match found {
+        .Some(.Str { value }) => .Some(value.clone()),
+        .Some(.Number { value }) => .Some(value.text.clone()),
+        _ => .None,
+    }
+}
+
+fn read_word(word: std.json.Value, move speaker: Option<str>) -> Word fails { EngineError } {
+    let .Ok(text) = try word.get("word") else { fail EngineError.Failed }
+    let .Str { value } = text else { fail EngineError.Failed }
+    Word { text: value.clone(), start: seconds_of(word, "start")?, end: seconds_of(word, "end")?, speaker }
+}
+
+fn seconds_of(word: std.json.Value, key: str) -> f64 fails { EngineError } {
+    let .Ok(found) = try word.get(key) else { fail EngineError.Failed }
+    // Un instant écrit en texte se lit comme un nombre.
+    let text: str = match found {
+        .Number { value } => value.text.clone(),
+        .Str { value } => py_strip(value),
+        _ => { fail EngineError.Failed },
+    }
+    std.num.parse_f64(text) ?? fail EngineError.Failed
+}

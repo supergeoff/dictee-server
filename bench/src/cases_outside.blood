@@ -1,0 +1,1454 @@
+/// Les cas du relais s2s/gate (GAT) et des outils d'intégration (OUT).
+namespace bench
+
+const OUT_DICTEE_PORT: u16 = 18000
+const OUT_ASR_PORT: u16 = 18002
+const OUT_VOICE_PORT: u16 = 18003
+
+const GATE_CLEAR: str = "{\"type\": \"input_audio_buffer.clear\"}"
+const GATE_APPEND: str = "{\"type\": \"input_audio_buffer.append\", \"audio\": \"AAAA\"}"
+const DIALOGUE_TEXT: str = "Bonjour, je teste la transcription de Nemotron et de Sortformer ce matin. Très bien, parlons maintenant de la synthèse vocale en français."
+
+pub fn outside_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    gate_cases(mut b)
+    out_cases(mut b)
+}
+
+// ---------------------------------------------------------------- relais
+
+/// Envoie une requête HTTP au relais et note la réponse.
+priv fn gate_http(mut b: Bench, r: Req, shown: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    b.note("> ${r.method} ${r.path}$shown")
+    let .Ok(w) = move try Wire.open(GATE_PORT) else {
+        b.note("! connexion refusée")
+        return
+    }
+    let before = b.seen("amont").len()
+    let head = std.bytes.Bytes.new()
+    head.push_str(head_text(r.method, r.path, r.headers, .Some(r.body.len())))
+    head.push_bytes(r.body)
+    w.send(head)
+    let until = std.sys.Clock.now() + 20_000_000_000
+    let .Some(reply) = w.read_head(until) else {
+        b.note("< connexion fermée sans réponse")
+        w.close()
+        return
+    }
+    // Une ouverture acceptée n'a pas de corps : raccrocher, puis attendre que le service en voie la fin.
+    let upgraded = reply.status == 101
+    if !upgraded && !w.read_body(mut reply, r.method == "HEAD", until) { b.note("! flux coupé avant sa fin") }
+    w.close()
+    reply.body = mask_sdp(std.text.from_utf8_lossy(reply.body))
+    b.note_reply(reply)
+    if upgraded { b.wait_seen("amont", before + 2) }
+}
+
+/// Remplace ce qu'une réponse SDP tire au sort par sa forme, et note si toutes ses sections portent la même empreinte.
+priv fn mask_sdp(body: str) -> Vec<u8> {
+    if !body.contains("a=ice-ufrag:") { return std.bytes.of_str(body) }
+    let lines: Vec<str> = []
+    let prints: Vec<str> = []
+    for line in body.split("\n") {
+        let at = line.find(":") ?? line.len()
+        let name: str = line[0..at].clone()
+        let shown: str = line.clone()
+        if name == "a=ice-ufrag" || name == "a=ice-pwd" {
+            let value = std.text.trim(line[at + 1..])
+            let plain = true
+            for c in std.bytes.of_str(value) {
+                if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { plain = false }
+            }
+            shown = "$name:<${value.len()} caractères, ${if plain { "lettres et chiffres" } else { "autres signes" }}>\r"
+        }
+        if name == "a=fingerprint" {
+            let value = std.text.trim(line[at + 1..])
+            let upper = value == "sha-256 ${(value.strip_prefix("sha-256 ") ?? "").upper()}"
+            if prints.len() == 0 || prints[0] != line { prints.push(line.clone()) }
+            shown = "$name:<${value.len()} caractères, majuscules : $upper, empreinte ${prints.len()}>\r"
+        }
+        lines.push(shown)
+    }
+    std.bytes.of_str(std.text.join(lines, "\n"))
+}
+
+priv fn upgrade_headers(extra: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for h in extra { out.push((h.0.clone(), h.1.clone())) }
+    out.push(("Connection", "Upgrade"))
+    out.push(("Upgrade", "websocket"))
+    out.push(("Sec-WebSocket-Version", "13"))
+    out.push(("Sec-WebSocket-Key", "YmFuYy1kaWN0ZWUtMDAwMQ=="))
+    out
+}
+
+/// Ouvre une WebSocket vers le relais ; `shown` résume les en-têtes dans l'enregistrement.
+priv fn gate_dial(mut b: Bench, path: str, extra: Vec<(str, str)>, shown: str) -> Option<Wire>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    b.note("> WS $path$shown")
+    let r = get(path)
+    r.headers = upgrade_headers(extra)
+    ws_dial(mut b, GATE_PORT, r)
+}
+
+priv fn gate_open(mut b: Bench, path: str) -> Option<Wire>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    gate_dial(mut b, path, [("Authorization", "Bearer $GATE_KEY")], " [avec la clé]")
+}
+
+priv fn put(mut b: Bench, mut w: Wire, opcode: u8, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    b.note("» ${frame_text(opcode, data)}")
+    if !w.frame(opcode, data) { b.note("! envoi impossible") }
+}
+
+priv fn put_text(mut b: Bench, mut w: Wire, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    put(mut b, mut w, 1, std.bytes.of_str(text))
+}
+
+/// Note le prochain message du relais ; rend faux à la fermeture, à la coupure ou au silence.
+priv fn take(mut b: Bench, mut w: Wire, ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match read_frame(mut w, ms) {
+        .Frame { opcode, data } => {
+            b.note("« ${frame_text(opcode, data)}")
+            if opcode == 8 {
+                let _ = w.frame(8, data)
+                return false
+            }
+            true
+        },
+        .Lost => {
+            b.note("« connexion coupée")
+            false
+        },
+        .Quiet => {
+            b.note("« rien")
+            false
+        },
+    }
+}
+
+/// Note les messages jusqu'à l'écho du texte `fin`.
+priv fn drain(mut b: Bench, mut w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    put_text(mut b, mut w, "fin")
+    loop {
+        match read_frame(mut w, 20_000) {
+            .Frame { opcode, data } => {
+                b.note("« ${frame_text(opcode, data)}")
+                if opcode == 8 || std.text.from_utf8_lossy(data) == "fin" { return }
+            },
+            _ => {
+                b.note("! écho attendu")
+                return
+            },
+        }
+    }
+}
+
+/// Ferme par le code 1000 et note la réponse, puis ce que le service a reçu.
+priv fn gate_hang_up(mut b: Bench, move w: Wire, seen: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    put(mut b, mut w, 8, close_payload(1000, ""))
+    take(mut b, mut w, 5000)
+    w.close()
+    b.wait_seen("amont", seen)
+    b.note_seen("amont")
+}
+
+priv fn gate_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("GAT", []) { return }
+    b.manual = true
+    // Le service absent se joue en premier : le faux service n'écoute qu'à partir du premier `b.upstream`.
+    b.start_gate()
+    if b.case("GAT-07/service-injoignable") {
+        if gate_open(mut b, "/v1/realtime") is .Some(w) {
+            take(mut b, mut w, 15_000)
+            w.close()
+        }
+    }
+    gate_access(mut b)
+    gate_startup(mut b)
+    gate_routes(mut b)
+    gate_calls(mut b)
+    gate_frames(mut b)
+    gate_clear(mut b)
+    gate_ends(mut b)
+    gate_logs(mut b)
+    let _ = b.stop()
+}
+
+priv fn gate_access(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("GAT-01/sans-cle") {
+        b.upstream("echo")
+        for m in ["GET", "HEAD", "OPTIONS", "DELETE"] {
+            gate_http(mut b, Req { method: m.clone(), path: "/v1/realtime" }, "")
+        }
+        gate_http(mut b, Req { method: "POST", path: "/", body: std.bytes.of_str("x") }, " x")
+        if gate_dial(mut b, "/v1/realtime", [], "") is .Some(w) { ws_bye(move w) }
+        gate_http(mut b, get("http://exemple.invalid/v1/realtime"), "")
+        b.note("demandes reçues par le service : ${b.seen("amont").len()}")
+    }
+    if b.case("GAT-01/mauvaises-cles") {
+        b.upstream("echo")
+        for value in [
+            "Bearer ${GATE_KEY}x", "Bearer ${GATE_KEY[0..GATE_KEY.len() - 1]}", "Bearer autre", "bearer $GATE_KEY",
+            "BEARER $GATE_KEY", GATE_KEY, "Bearer ", "Basic $GATE_KEY", "Bearer  $GATE_KEY", "Bearer $GATE_KEY ",
+            "  Bearer $GATE_KEY",
+        ] {
+            gate_http(mut b, get("/").header("Authorization", value), " [Authorization: « $value »]")
+        }
+        if gate_dial(mut b, "/v1/realtime", [("Authorization", "Bearer autre")], " [mauvaise clé]") is .Some(w) {
+            ws_bye(move w)
+        }
+        b.note("demandes reçues par le service : ${b.seen("amont").len()}")
+    }
+    if b.case("GAT-01/deux-en-tetes") {
+        b.upstream("echo")
+        let good = "Bearer $GATE_KEY"
+        gate_http(mut b, get("/").header("Authorization", "Bearer faux").header("Authorization", good), " [faux, puis clé]")
+        gate_http(mut b, get("/").header("Authorization", good).header("Authorization", "Bearer faux"), " [clé, puis faux]")
+        gate_http(mut b, get("/").header("authorization", good), " [nom en minuscules]")
+        let twice: Vec<(str, str)> = [("Authorization", "Bearer faux"), ("Authorization", good.clone())]
+        if gate_dial(mut b, "/v1/realtime", twice, " [faux, puis clé]") is .Some(w) { ws_bye(move w) }
+        b.note("demandes reçues par le service : ${b.seen("amont").len()}")
+    }
+}
+
+priv fn gate_startup(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    for pair in [("GAT-02/cle-absente", ""), ("GAT-02/cle-vide", "CONVERSATION_GATE_KEY=")] {
+        if b.case(pair.0) {
+            b.note("> lancement du relais avec « ${pair.1} »")
+            let env: Vec<str> = []
+            if pair.1 != "" { env.push(pair.1.clone()) }
+            let ran = b.run_to_end(gate_command(b.target, env, "banc-gate-refus"))
+            b.note("code ${ran.code}")
+            for line in ran.out.lines() { b.note("sortie $line") }
+            for line in ran.err.lines() { b.note("erreur $line") }
+        }
+    }
+}
+
+priv fn gate_routes(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let key = "Bearer $GATE_KEY"
+    if b.case("GAT-03/pas-une-websocket") {
+        b.upstream("echo")
+        for m in ["GET", "HEAD", "OPTIONS", "PUT"] {
+            gate_http(mut b, Req { method: m.clone(), path: "/v1/realtime" }.header("Authorization", key), " [avec la clé]")
+        }
+        gate_http(mut b, post("/").header("Authorization", key), " [avec la clé]")
+        gate_http(mut b, get("/health").header("Authorization", key), " [avec la clé]")
+        b.note("demandes reçues par le service : ${b.seen("amont").len()}")
+    }
+    if b.case("GAT-03/ouverture-incomplete") {
+        b.upstream("echo")
+        let drops = ["Connection", "Upgrade", "Sec-WebSocket-Version", "Sec-WebSocket-Key"]
+        for drop in drops {
+            let r = get("/v1/realtime").header("Authorization", key)
+            for h in upgrade_headers([]) {
+                if h.0 != drop { r.headers.push((h.0.clone(), h.1.clone())) }
+            }
+            gate_http(mut b, r, " [ouverture sans $drop]")
+        }
+        let r = get("/v1/realtime").header("Authorization", key)
+        for h in upgrade_headers([]) {
+            let value = if h.0 == "Sec-WebSocket-Version" { "7" } else { h.1.clone() }
+            r.headers.push((h.0.clone(), value))
+        }
+        gate_http(mut b, r, " [ouverture en version 7]")
+        let p = post("/v1/realtime").header("Authorization", key)
+        for h in upgrade_headers([]) { p.headers.push((h.0.clone(), h.1.clone())) }
+        gate_http(mut b, p, " [ouverture en POST]")
+        b.note_seen("amont")
+    }
+    if b.case("GAT-03/cible-sans-barre") {
+        b.upstream("echo")
+        gate_http(mut b, get("http://exemple.invalid/v1/realtime").header("Authorization", key), " [avec la clé]")
+        let r = get("http://exemple.invalid/v1/realtime")
+        r.headers = upgrade_headers([("Authorization", key)])
+        gate_http(mut b, r, " [ouverture, avec la clé]")
+        gate_http(mut b, Req { method: "OPTIONS", path: "*" }.header("Authorization", "Bearer $GATE_KEY"), " [avec la clé]")
+        b.note("demandes reçues par le service : ${b.seen("amont").len()}")
+    }
+}
+
+const SDP_OFFER: str = "v=0\r\no=- 461 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\na=extmap-allow-mixed\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111 126\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=ice-ufrag:offreufrag\r\na=ice-pwd:offrepwd123456789012\r\na=fingerprint:sha-256 AA:BB:CC\r\na=setup:actpass\r\na=mid:0\r\na=sendonly\r\na=rtcp-mux\r\na=rtcp-rsize\r\na=rtpmap:111 opus/48000/2\r\na=rtcp-fb:111 transport-cc\r\na=fmtp:111 minptime=10;useinbandfec=1\r\na=rtpmap:126 telephone-event/8000\r\na=candidate:1 1 udp 2113937151 192.0.2.10 53421 typ host\r\nm=application 9 DTLS/SCTP 5000\r\na=ice-ufrag:offreufrag\r\na=mid:1\r\na=sctp-port:5000\r\n"
+
+/// Une requête d'appel WebRTC autorisée, avec son corps.
+priv fn calls(kind: str, body: str) -> Req {
+    let r = post("/v1/realtime/calls").header("Authorization", "Bearer $GATE_KEY")
+    if kind != "" { r = r.header("Content-Type", kind) }
+    r.body = std.bytes.of_str(body)
+    r
+}
+
+/// Une partie de formulaire, après sa frontière `lim`.
+priv fn part(head: str, body: str) -> str {
+    "--lim\r\n$head\r\n\r\n$body\r\n"
+}
+
+priv fn gate_calls(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let form = "multipart/form-data; boundary=lim"
+    let url = "application/x-www-form-urlencoded"
+    let sdp = "Content-Disposition: form-data; name=\"sdp\""
+    let session = part("Content-Disposition: form-data; name=\"session\"", "{}")
+    let offer = part(sdp, SDP_OFFER)
+    if b.case("GAT-11/offre") {
+        b.upstream("echo")
+        let r = calls(form, "$offer$session--lim--\r\n")
+        r.headers = [("Content-Type", form.clone())]
+        gate_http(mut b, r, " [offre sans clé]")
+        gate_http(mut b, calls(form, "$offer$session--lim--\r\n"), " [formulaire en parties]")
+        gate_http(mut b, calls(form, "avant\r\n$session$offer${part(sdp, "seconde")}--lim--"), " [offre en deuxième, puis répétée]")
+        gate_http(mut b, calls("Multipart/Form-Data; charset=utf-8; boundary=\"lim\"", "$offer--lim--\r\n"), " [frontière entre guillemets]")
+        let r = calls(form, "$offer--lim--\r\n")
+        r.path = "/v1/realtime/calls?model=x"
+        gate_http(mut b, r, " [avec une query string]")
+        let r = calls(form, "$offer--lim--\r\n")
+        for h in upgrade_headers([]) { r.headers.push((h.0.clone(), h.1.clone())) }
+        gate_http(mut b, r, " [avec une ouverture WebSocket]")
+        b.note("demandes reçues par le service : ${b.seen("amont").len()}")
+    }
+    if b.case("GAT-11/formes-de-l-offre") {
+        let shapes = [
+            ("fins de ligne LF, sans mid", "v=0\nm=audio 9 RTP/AVP 0\na=mid:\nm=video 9 RTP/AVP 96  \na=rtpmap:96 VP8/90000\n"),
+            ("sections incomplètes", "m=\r\nm=audio\r\nm=audio 9\r\na=mid:x\r\na=mid:y\r\n"),
+            ("texte accentué", "m=audio 9 é à\r\na=mid:été\r\na=fmtp:1 ça\r\n"),
+            ("canal de données aux ports modernes", "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:data\r\na=max-message-size:1\r\n"),
+        ]
+        for shape in shapes { gate_http(mut b, calls(form, "${part(sdp, shape.1)}--lim--\r\n"), " [${shape.0}]") }
+    }
+    if b.case("GAT-11/formulaire-encode") {
+        for body in [
+            "sdp=v%3D0%0D%0Am%3Daudio+9+RTP%2FAVP+0%0D%0Aa%3Dmid%3Aa&session=%7B%7D", "session=1&sdp=m%3Daudio&sdp=x\r\n",
+            "sdp=m%3Daudio+9+x+%25+%zz+%E9+%", "sdp=v%3D0", "sdp=", "sdp", "", "autre=m%3Daudio",
+        ] { gate_http(mut b, calls(url, body), " [$body]".replace("\r\n", "<fin de ligne>")) }
+    }
+    if b.case("GAT-11/offres-refusees") {
+        for bad in [
+            ("sans section", "${part(sdp, "v=0\r\ns=-m=\r\n")}--lim--\r\n"), ("sans offre", "$session--lim--\r\n"),
+            ("offre en fichier", "${part("$sdp; filename=\"o\"", SDP_OFFER)}--lim--\r\n"),
+            ("offre en fichier au nom étendu", "${part("$sdp; filename*=utf-8''o", SDP_OFFER)}--lim--\r\n"),
+            ("offre d'un autre type", "${part("$sdp\r\nContent-Type: application/sdp", SDP_OFFER)}--lim--\r\n"),
+            ("offre en texte", "${part("$sdp\r\nContent-Type: text/plain", "m=audio 9 a 0")}--lim--\r\n"),
+            ("partie sans nom", "$offer${part("Content-Disposition: form-data", "x")}--lim--\r\n"),
+            ("autre frontière", "--autre\r\n$sdp\r\n\r\nm=audio\r\n--autre--\r\n"),
+        ] { gate_http(mut b, calls(form, bad.1), " [${bad.0}]") }
+        gate_http(mut b, calls("multipart/form-data", "$offer--lim--\r\n"), " [sans frontière]")
+        gate_http(mut b, calls("application/sdp", SDP_OFFER), " [corps SDP]")
+        gate_http(mut b, calls("", SDP_OFFER), " [sans type]")
+    }
+    if b.case("GAT-11/corps-trop-grand") {
+        let big = std.text.join(Vec.filled(1_100_000, "a"), "")
+        gate_http(mut b, calls(form, "${part(sdp, "m=audio $big")}--lim--\r\n"), " [1,1 Mo en parties]")
+        gate_http(mut b, calls(url, "sdp=m%3Daudio$big"), " [1,1 Mo encodé]")
+    }
+    if b.case("GAT-11/autres-methodes") {
+        for m in ["GET", "HEAD", "PUT", "OPTIONS"] {
+            gate_http(mut b, Req { method: m.clone(), path: "/v1/realtime/calls" }.header("Authorization", "Bearer $GATE_KEY"), " [avec la clé]")
+        }
+        let r = post("/v1/realtime/calls/").header("Authorization", "Bearer $GATE_KEY")
+        gate_http(mut b, r, " [barre finale]")
+    }
+}
+
+priv fn pattern_bytes(size: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..size { out.push_byte(((i * 31 + 7) % 251).to_u8()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Envoie une trame avec l'octet de tête `first`, pour les fragments.
+priv fn raw_frame(mut w: Wire, first: u8, payload: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(first)
+    out.push_byte(128 | payload.len().to_u8())
+    out.push_bytes([0, 0, 0, 0])
+    out.push_str(payload)
+    w.send(out)
+}
+
+priv fn gate_frames(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("GAT-04/chemins") {
+        b.upstream("echo")
+        let opened: u64 = 0
+        for path in [
+            "/v1/realtime?model=medium&x=a%20b", "/autre/chemin", "/", "/a%2Fb/%c3%a9?q=%26&q=2&vide=", "//deux//barres",
+            "/a/../b/./c", "/a%2e%2e/b+c?x=+", "/?",
+        ] {
+            if gate_open(mut b, path) is .Some(w) {
+                put_text(mut b, mut w, "bonjour")
+                take(mut b, mut w, 10_000)
+                put(mut b, mut w, 8, close_payload(1000, ""))
+                take(mut b, mut w, 5000)
+                w.close()
+            }
+            // La demande suivante attend que le service ait vu la fin de celle-ci, pour un ordre stable.
+            opened += 1
+            b.wait_seen("amont", 3 * opened)
+        }
+        b.note_seen("amont")
+    }
+    if b.case("GAT-04/trames") {
+        b.upstream("echo")
+        if gate_open(mut b, "/v1/realtime") is .Some(w) {
+            put_text(mut b, mut w, "premier")
+            put(mut b, mut w, 2, [0, 1, 255, 254])
+            put_text(mut b, mut w, "{\n   \"type\": \"session.update\",\n   \"session\": {\"a\": [1, 2]}\n}")
+            put(mut b, mut w, 2, b"")
+            put_text(mut b, mut w, "")
+            put_text(mut b, mut w, "é 日本語")
+            put(mut b, mut w, 2, pattern_bytes(10240))
+            for _ in 0..7 { take(mut b, mut w, 10_000) }
+            put_text(mut b, mut w, "{\"type\": \"input_audio_buffer.append\", \"audio\": \"${"A".repeat(60000)}\"}")
+            take(mut b, mut w, 10_000)
+            put(mut b, mut w, 2, pattern_bytes(5 * 1024 * 1024))
+            take(mut b, mut w, 20_000)
+            gate_hang_up(mut b, move w, 11)
+        }
+    }
+    if b.case("GAT-04/fragments-et-pings") {
+        b.upstream("echo")
+        if gate_open(mut b, "/v1/realtime") is .Some(w) {
+            b.note("» texte en trois fragments")
+            raw_frame(mut w, 1, "un ")
+            raw_frame(mut w, 0, "deux ")
+            raw_frame(mut w, 128, "trois")
+            take(mut b, mut w, 10_000)
+            put(mut b, mut w, 9, b"du client")
+            take(mut b, mut w, 10_000)
+            put_text(mut b, mut w, "ping")
+            b.hear_nothing(mut w, 500)
+            gate_hang_up(mut b, move w, 5)
+        }
+    }
+    if b.case("GAT-04/sous-protocole") {
+        b.upstream("echo")
+        let headers: Vec<(str, str)> = [("Authorization", "Bearer $GATE_KEY"), ("Sec-WebSocket-Protocol", "realtime"), ("Origin", "https://exemple.test"), ("Cookie", "a=1"), ("X-Essai", "oui")]
+        if gate_dial(mut b, "/v1/realtime", headers, " [clé, sous-protocole, origine, cookie, en-tête libre]") is .Some(w) {
+            put_text(mut b, mut w, "bonjour")
+            take(mut b, mut w, 10_000)
+            gate_hang_up(mut b, move w, 3)
+        }
+    }
+    if b.case("GAT-04/trame-trop-grande") {
+        b.upstream("echo")
+        if gate_open(mut b, "/v1/realtime") is .Some(w) {
+            let big = pattern_bytes(17 * 1024 * 1024)
+            b.note("» ${frame_text(2, big)}")
+            let _ = w.frame(2, big)
+            take(mut b, mut w, 10_000)
+            w.close()
+            b.wait_seen("amont", 2)
+            b.note_seen("amont")
+        }
+    }
+    if b.case("GAT-04/texte-non-utf8") {
+        b.upstream("echo")
+        if gate_open(mut b, "/v1/realtime") is .Some(w) {
+            b.note("» texte de deux octets non UTF-8")
+            let _ = w.frame(1, [255, 254])
+            take(mut b, mut w, 10_000)
+            w.close()
+            b.wait_seen("amont", 2)
+            b.note_seen("amont")
+        }
+    }
+}
+
+priv fn gate_clear(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("GAT-05/remplacement") {
+        b.upstream("echo")
+        if gate_open(mut b, "/v1/realtime") is .Some(w) {
+            put_text(mut b, mut w, GATE_APPEND)
+            put_text(mut b, mut w, GATE_CLEAR)
+            put_text(mut b, mut w, "{\"type\": \"input_audio_buffer.append\", \"audio\": \"BBBB\"}")
+            drain(mut b, mut w)
+            gate_hang_up(mut b, move w, 7)
+        }
+    }
+    if b.case("GAT-05/formes-remplacees") {
+        b.upstream("echo")
+        if gate_open(mut b, "/v1/realtime") is .Some(w) {
+            put_text(mut b, mut w, "{ \"type\" :  \"input_audio_buffer.clear\" , \"event_id\": \"x\" }")
+            put_text(mut b, mut w, " \n{\"a\": NaN, \"type\": \"input_audio_buffer.clear\"} \n")
+            put_text(mut b, mut w, "{\"type\": \"autre\", \"type\": \"input_audio_buffer.clear\"}")
+            drain(mut b, mut w)
+            gate_hang_up(mut b, move w, 9)
+        }
+    }
+    if b.case("GAT-05/passent-tels-quels") {
+        b.upstream("echo")
+        if gate_open(mut b, "/v1/realtime") is .Some(w) {
+            put_text(mut b, mut w, "{\"type\": \"conversation.item.create\", \"item\": {\"text\": \"input_audio_buffer.clear\"}}")
+            put_text(mut b, mut w, "pas du json input_audio_buffer.clear")
+            put_text(mut b, mut w, "[\"input_audio_buffer.clear\"]")
+            put_text(mut b, mut w, "\"input_audio_buffer.clear\"")
+            put_text(mut b, mut w, "{\"session\": {\"type\": \"input_audio_buffer.clear\"}}")
+            put_text(mut b, mut w, "{\"type\": \"input_audio_buffer.clear\", \"type\": \"autre\"}")
+            put_text(mut b, mut w, "{\"type\": \"input_audio_buffer\\u002eclear\"}")
+            put_text(mut b, mut w, "{\"type\": \"input_audio_buffer.clear\"} reste")
+            put_text(mut b, mut w, "{\"type\": \"input_audio_buffer.clear\",}")
+            put_text(mut b, mut w, "{\"type\": \"input_audio_buffer.clear2\"}")
+            put(mut b, mut w, 2, std.bytes.of_str(GATE_CLEAR))
+            put_text(mut b, mut w, "${"[".repeat(200000)}input_audio_buffer.clear")
+            drain(mut b, mut w)
+            gate_hang_up(mut b, move w, 15)
+        }
+    }
+    if b.case("GAT-06/clear-du-service") {
+        b.upstream("echo")
+        if gate_open(mut b, "/v1/realtime") is .Some(w) {
+            put_text(mut b, mut w, "emets-clear")
+            take(mut b, mut w, 10_000)
+            gate_hang_up(mut b, move w, 3)
+        }
+    }
+}
+
+priv fn gate_ends(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    for pair in [("GAT-07/service-refuse", "refus"), ("GAT-07/service-coupe-avant-de-repondre", "coupe-avant")] {
+        if b.case(pair.0) {
+            b.upstream(pair.1)
+            if gate_open(mut b, "/v1/realtime") is .Some(w) {
+                take(mut b, mut w, 10_000)
+                w.close()
+            }
+            b.wait_seen("amont", 1)
+            // aiohttp redemande de lui-même quand le service coupe avant de répondre : seul le code 1011 est promis,
+            // le nombre d'essais ne l'est pas.
+            let seen: Vec<str> = []
+            for line in b.seen("amont") {
+                if !seen.contains(line) { seen.push(line.clone()) }
+            }
+            for line in seen { b.note("reçu $line") }
+        }
+    }
+    for pair in [
+        ("GAT-07/service-ferme-4001", "ferme:4001"), ("GAT-07/service-ferme-1000", "ferme:1000"),
+        ("GAT-07/service-ferme-1001", "ferme:1001"), ("GAT-07/service-ferme-1008", "ferme:1008"),
+        ("GAT-07/service-ferme-sans-code", "ferme-sans-code"), ("GAT-07/service-coupe-net", "coupe-net"),
+    ] {
+        if b.case(pair.0) {
+            b.upstream("echo")
+            if gate_open(mut b, "/v1/realtime") is .Some(w) {
+                put_text(mut b, mut w, pair.1)
+                take(mut b, mut w, 10_000)
+                w.close()
+                b.wait_seen("amont", if pair.1 == "coupe-net" { 2 } else { 3 })
+                b.note_seen("amont")
+            }
+        }
+    }
+    if b.case("GAT-07/client-ferme-4002") { client_close(mut b, close_payload(4002, "raison du client")) }
+    if b.case("GAT-07/client-ferme-1001") { client_close(mut b, close_payload(1001, "")) }
+    if b.case("GAT-10/client-ferme-sans-code") { client_close(mut b, []) }
+    if b.case("GAT-07/client-coupe-net") {
+        b.upstream("echo")
+        if gate_open(mut b, "/v1/realtime") is .Some(w) {
+            put_text(mut b, mut w, "bonjour")
+            take(mut b, mut w, 10_000)
+            b.note("» coupure de la connexion")
+            w.close()
+            b.wait_seen("amont", 3)
+            b.note_seen("amont")
+        }
+    }
+    if b.case("GAT-08/connexion-muette") {
+        b.upstream("echo")
+        if gate_open(mut b, "/v1/realtime") is .Some(w) {
+            b.hear_nothing(mut w, 3000)
+            put_text(mut b, mut w, "toujours la")
+            take(mut b, mut w, 10_000)
+            gate_hang_up(mut b, move w, 3)
+        }
+    }
+    if b.case("GAT-10/service-qui-ne-repond-pas") {
+        b.upstream("muet")
+        if gate_open(mut b, "/v1/realtime") is .Some(w) {
+            b.note("douze secondes d'attente")
+            take(mut b, mut w, 12_000)
+            w.close()
+        }
+        b.note_seen("amont")
+    }
+}
+
+priv fn client_close(mut b: Bench, payload: Vec<u8>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    b.upstream("echo")
+    if gate_open(mut b, "/v1/realtime") is .Some(w) {
+        put_text(mut b, mut w, "bonjour")
+        take(mut b, mut w, 10_000)
+        put(mut b, mut w, 8, payload)
+        take(mut b, mut w, 5000)
+        w.close()
+        b.wait_seen("amont", 3)
+        b.note_seen("amont")
+    }
+}
+
+/// Un relais neuf : les numéros de connexion du journal partent de 1.
+priv fn gate_logs(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let _ = b.stop()
+    b.start_gate()
+    if b.case("GAT-09/journal") {
+        b.upstream("echo")
+        if gate_open(mut b, "/v1/realtime?model=medium") is .Some(w) {
+            put_text(mut b, mut w, GATE_CLEAR)
+            put_text(mut b, mut w, GATE_CLEAR)
+            put_text(mut b, mut w, "contenu-de-trame-secret")
+            drain(mut b, mut w)
+            put(mut b, mut w, 8, close_payload(1000, ""))
+            take(mut b, mut w, 5000)
+            w.close()
+        }
+        b.note_log("close id=", 1)
+        gate_http(mut b, calls("application/x-www-form-urlencoded", "sdp=m%3Daudio"), " [offre]")
+        b.note_log("realtime calls", 1)
+        gate_http(mut b, get("/secret"), "")
+        gate_http(mut b, get("/secret").header("Authorization", "Bearer $GATE_KEY"), " [avec la clé]")
+        if gate_open(mut b, "/v1/realtime") is .Some(w) {
+            put_text(mut b, mut w, "ferme:4001")
+            take(mut b, mut w, 10_000)
+            w.close()
+        }
+        b.note_log("close id=", 2)
+        b.upstream("refus")
+        if gate_open(mut b, "/v1/realtime") is .Some(w) {
+            take(mut b, mut w, 10_000)
+            w.close()
+        }
+        b.note_log("", 7)
+    }
+}
+
+// ---------------------------------------------------------------- outils
+
+pub struct Ran {
+    pub code: str
+    pub out: str
+    pub err: str
+}
+
+/// Lance une commande, l'attend 90 s au plus et rend son code et ses sorties.
+pub fn Bench.run_to_end(mut b: Bench, move cmd: std.sys.Command) -> Ran needs { std.sys.Fs, std.sys.Process } {
+    let _ = try std.sys.Fs.make_dir_all(b.dir)
+    let _ = try std.sys.Fs.remove("${b.dir}/sortie")
+    let _ = try std.sys.Fs.remove("${b.dir}/erreur")
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: "${b.dir}/sortie", append: true },
+        stderr: .File { path: "${b.dir}/erreur", append: true },
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let code = match move try std.sys.spawn_io(cmd, options) {
+        .Ok(child) => {
+            let c = move child
+            let end = c.wait_within(90_000_000_000) ?? .None
+            c.abort()
+            match end {
+                .Some(.Code { code }) => "$code",
+                .Some(.Signal { number }) => "signal $number",
+                _ => "toujours en marche",
+            }
+        },
+        .Err(e) => "lancement impossible : ${e.path}",
+    }
+    Ran {
+        code,
+        out: std.sys.Fs.read_text("${b.dir}/sortie") ?? "",
+        err: std.sys.Fs.read_text("${b.dir}/erreur") ?? "",
+    }
+}
+
+priv fn script_of(sub: str) -> str {
+    match sub {
+        "compat" => "s2s/compat_test.py",
+        "probe" => "s2s/probe_litellm.py",
+        "run" => "integration/run.py",
+        "check-crispasr" => "integration/check_crispasr.py",
+        _ => "integration/live_words.py",
+    }
+}
+
+/// Le dossier de travail des outils : une copie neuve des scripts, avec le `.env` du cas.
+priv fn tools_dir(mut b: Bench, env_file: str) -> str needs { std.sys.Fs } {
+    let dir = "${b.dir}/outils"
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let _ = try std.sys.Fs.make_dir_all("$dir/s2s")
+    let _ = try std.sys.Fs.make_dir_all("$dir/integration")
+    let _ = try std.sys.write_text("$dir/.env", env_file)
+    if b.target is .Python(root) {
+        for name in [
+            "s2s/compat_test.py", "s2s/probe_litellm.py", "integration/run.py", "integration/common.py",
+            "integration/check_crispasr.py", "integration/live_words.py",
+        ] {
+            let _ = try std.sys.Fs.copy_file("$root/../$name", "$dir/$name")
+        }
+    }
+    dir
+}
+
+/// Lance la sous-commande `sub` des outils : le script Python d'origine, ou le programme de `TOOLS_BLOOD`.
+priv fn tool(mut b: Bench, sub: str, args: Vec<str>, env: Vec<str>) -> Ran
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let dir = "${b.dir}/outils"
+    let cmd = match b.target {
+        .Python(root) => {
+            let c = std.sys.command("$root/.venv/bin/python")
+            c.args = ["$dir/${script_of(sub)}"]
+            c
+        },
+        _ => {
+            let given = std.sys.Env.var("TOOLS_BLOOD") ?? "bin/tools"
+            let here = std.sys.Env.var("PWD") ?? "."
+            let c = std.sys.command(if given.starts_with("/") { given.clone() } else { "$here/$given" })
+            c.args = [sub.clone()]
+            c
+        },
+    }
+    let shown = "> tools $sub"
+    for a in args {
+        shown.push(" ${a.replace(b.dir, "<dossier>")}")
+        cmd.args.push(a.clone())
+    }
+    b.note(shown)
+    let all = env.clone()
+    all.push("PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}")
+    all.push("HOME=${std.sys.Env.var("HOME") ?? "/root"}")
+    all.push("PYTHONDONTWRITEBYTECODE=1")
+    cmd.env = .Some(move all)
+    cmd.cwd = dir
+    b.run_to_end(move cmd)
+}
+
+/// Masque les durées mesurées, écrites avec des décimales ; les durées d'un audio et les délais fixes restent.
+priv fn hide_timed(line: str) -> str {
+    let s = line.clone()
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let from = i
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+        if i == from {
+            let next = i + 1
+            while next < s.len() && !s.is_char_boundary(next) { next += 1 }
+            out.push(s[i..next])
+            i = next
+            continue
+        }
+        let decimal = i + 1 < s.len() && s.byte(i) == '.' && s.byte(i + 1) >= '0' && s.byte(i + 1) <= '9'
+        if decimal {
+            i += 1
+            while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+        }
+        let rest: str = s[i..].clone()
+        let before: str = s[0..from].clone()
+        let unit = rest.starts_with(" s") && !rest.starts_with(" s) après") && !rest.starts_with(" s d'audio") && !rest.starts_with(" s à ") && !rest.starts_with(" s de ")
+        let timed = before.ends_with("(") || before.ends_with("après ") || before.ends_with(" en ") || before.ends_with("total ") || before.ends_with("octet ") || before.ends_with("), ") || before.ends_with("s d'audio, ")
+        if decimal && ((unit && timed) || before.ends_with("(premier/total ")) {
+            out.push("<durée>")
+        } else {
+            out.push(s[from..i])
+        }
+    }
+    out
+}
+
+/// Note le code de sortie, la sortie standard et la sortie d'erreur. Une erreur d'usage et une exception Python sont
+/// réduites à leur message : le nom du programme et la pile d'appels changent avec le portage (ECA-08).
+priv fn note_ran(mut b: Bench, ran: Ran) {
+    b.note("code ${ran.code}")
+    for line in ran.out.lines() { b.note("sortie ${hide_timed(line.replace(b.dir, "<dossier>"))}") }
+    let lines: Vec<str> = []
+    for line in ran.err.lines() { lines.push(line.clone()) }
+    if ran.err.contains("Traceback") && lines.len() > 0 {
+        let last = lines[lines.len() - 1].clone()
+        // ECA-08 : la commande conseillée a changé de nom.
+        let shown = last.replace("RuntimeError: ", "").replace("`make integration`", "`blood run tools.main -- integration`")
+        b.note("erreur $shown")
+        return
+    }
+    for line in lines {
+        if line.starts_with("usage:") || line.starts_with(" ") { continue }
+        match (try line.find("error: ")).ok() {
+            .Some(i) => b.note("erreur d'usage : ${line[i + 7..]}"),
+            .None => b.note("erreur ${line.replace(b.dir, "<dossier>")}"),
+        }
+    }
+}
+
+/// Le JSON avec les clés triées : seul le contenu des messages compte (ECA-07), pas la mise en forme.
+priv fn canon(v: std.json.Value) -> str {
+    match v {
+        .List { items } => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                out.push(canon(items[i]))
+            }
+            out.push("]")
+            out
+        },
+        .Object { keys, values } => {
+            let lines: Vec<str> = []
+            for i in 0..keys.len() { lines.push("${std.json.encode(keys[i])}:${canon(values[i])}") }
+            lines.sort()
+            "{${std.text.join(lines, ",")}}"
+        },
+        _ => "$v",
+    }
+}
+
+pub fn canon_text(text: str) -> str {
+    match try std.json.decode_value_bytes(std.bytes.of_str(text), 64) {
+        .Ok(v) => canon(v),
+        .Err(_) => text.clone(),
+    }
+}
+
+/// Note les requêtes reçues par un faux service, leurs corps JSON mis en ordre.
+priv fn note_requests(mut b: Bench, service: str, only: str) {
+    for line in b.seen(service) {
+        if !line.contains(only) { continue }
+        match (try line.find("type=[application/json] ")).ok() {
+            .Some(at) => {
+                let head: str = line[0..at].clone()
+                let body: str = line[at + 24..].clone()
+                b.note("reçu ${head}type=[application/json] ${canon_text(body)}")
+            },
+            .None => b.note("reçu $line"),
+        }
+    }
+}
+
+priv fn out_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("OUT", []) { return }
+    b.manual = true
+    compat_cases(mut b)
+    compat_session_cases(mut b)
+    probe_cases(mut b)
+    run_cases_health(mut b)
+    run_cases_checks(mut b)
+    crispasr_cases(mut b)
+    live_words_cases(mut b)
+}
+
+// ---------------------------------------------------------------- compat_test.py
+
+priv fn compat_env(url_path: str, key: str) -> Vec<str> {
+    let out = [
+        "CONVERSATION_URL=ws://127.0.0.1:$UPSTREAM_PORT$url_path",
+        "LITELLM_URL=http://127.0.0.1:$LLM_PORT/v1/",
+        "LITELLM_KEY=cle-llm-des-outils",
+    ]
+    if key != "" { out.push("CONVERSATION_GATE_KEY=$key") }
+    out
+}
+
+/// La synthèse du faux la passerelle : toujours deux secondes de PCM à 24 kHz.
+priv fn fake_voice(mut b: Bench, move pcm: Vec<u8>) {
+    b.always("llm /v1/audio/speech", Answer.pcm(move pcm))
+}
+
+/// Les messages d'échec de la synthèse citent une exception Python : seul leur début est comparé.
+priv fn note_prefixed(mut b: Bench, ran: Ran, prefixes: Vec<str>) {
+    b.note("code ${ran.code}")
+    for line in "${ran.out}${ran.err}".lines() {
+        // La suite d'une exception Python sur plusieurs lignes n'est pas comparée.
+        if !line.starts_with("ECHEC") { continue }
+        let kept = line.clone()
+        for p in prefixes {
+            if line.starts_with(p) { kept = p.clone() }
+        }
+        b.note("sortie $kept")
+    }
+}
+
+priv fn compat_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if b.case("OUT-04/points-mal-formes") {
+        let _ = tools_dir(mut b, "")
+        note_ran(mut b, tool(mut b, "compat", ["--points"], []))
+        note_ran(mut b, tool(mut b, "compat", ["--points", "a,b"], []))
+        note_ran(mut b, tool(mut b, "compat", ["--points", "1,,2"], []))
+        note_ran(mut b, tool(mut b, "compat", ["--skip-gate", "--points"], []))
+    }
+    if b.case("OUT-04/variables-manquantes") {
+        let _ = tools_dir(mut b, "")
+        note_ran(mut b, tool(mut b, "compat", [], []))
+        note_ran(mut b, tool(mut b, "compat", [], compat_env("/v1/realtime", "")))
+        note_ran(mut b, tool(mut b, "compat", ["--skip-gate"], ["CONVERSATION_URL=ws://127.0.0.1:1"]))
+    }
+    if b.case("OUT-04/skip-gate") {
+        let _ = tools_dir(mut b, "")
+        fake_voice(mut b, triangle_pcm(24000, 2000, 8000))
+        note_ran(mut b, tool(mut b, "compat", ["--points", "1", "--skip-gate"], compat_env("/v1/realtime", "")))
+        note_requests(mut b, "llm", "")
+        note_ran(mut b, tool(mut b, "compat", ["--points", "11", "--skip-gate"], compat_env("/v1/realtime", "")))
+    }
+    if b.case("OUT-04/synthese-en-echec") {
+        let _ = tools_dir(mut b, "")
+        let args: Vec<str> = ["--points", "1", "--skip-gate"]
+        let prefix: Vec<str> = ["ECHEC : audio d'entrée par l'alias speech :"]
+        b.queue("llm", Answer.status(500))
+        note_prefixed(mut b, tool(mut b, "compat", args.clone(), compat_env("/v1/realtime", "")), prefix.clone())
+        b.queue("llm", Answer.pcm([]))
+        note_prefixed(mut b, tool(mut b, "compat", args, compat_env("/v1/realtime", "")), prefix)
+    }
+}
+
+priv fn compat_session_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if b.case("OUT-04/point-1-refus") {
+        let _ = tools_dir(mut b, "")
+        fake_voice(mut b, triangle_pcm(24000, 2000, 8000))
+        b.upstream("realtime-cle")
+        note_ran(mut b, tool(mut b, "compat", ["--points", "1,2"], compat_env("/v1/realtime?a=1", GATE_KEY)))
+        b.note_seen("amont")
+    }
+    if b.case("OUT-04/point-1-accepte-sans-cle") {
+        let _ = tools_dir(mut b, "")
+        fake_voice(mut b, triangle_pcm(24000, 2000, 8000))
+        b.upstream("realtime")
+        note_ran(mut b, tool(mut b, "compat", ["--points", "1"], compat_env("/v1/realtime", GATE_KEY)))
+    }
+    if b.case("OUT-04/point-sans-sa-dependance") {
+        let _ = tools_dir(mut b, "")
+        fake_voice(mut b, triangle_pcm(24000, 2000, 8000))
+        note_ran(mut b, tool(mut b, "compat", ["--points", "3,4", "--skip-gate"], compat_env("/v1/realtime", "")))
+    }
+    if b.case("OUT-01/session-et-reponses") {
+        let _ = tools_dir(mut b, "")
+        fake_voice(mut b, triangle_pcm(24000, 2000, 8000))
+        b.upstream("realtime")
+        note_ran(mut b, tool(mut b, "compat", ["--points", "2,3,4,5,6", "--skip-gate"], compat_env("/v1/realtime", "")))
+        b.note_seen("amont")
+    }
+    if b.case("OUT-01/appel-d-outil") {
+        let _ = tools_dir(mut b, "")
+        fake_voice(mut b, triangle_pcm(24000, 2000, 8000))
+        b.upstream("realtime")
+        note_ran(mut b, tool(mut b, "compat", ["--points", "7", "--skip-gate"], compat_env("/v1/realtime", "")))
+        b.note_seen("amont")
+    }
+    if b.case("OUT-03/transcriptions-vides-et-silence-final") {
+        let _ = tools_dir(mut b, "")
+        fake_voice(mut b, speech_with_tail())
+        b.upstream("realtime-vide")
+        note_ran(mut b, tool(mut b, "compat", ["--points", "10", "--skip-gate"], compat_env("/v1/realtime", "")))
+        b.note_seen("amont")
+    }
+    if b.case("OUT-03/micro-coupe-sans-remplacement") {
+        let _ = tools_dir(mut b, "")
+        fake_voice(mut b, triangle_pcm(24000, 1000, 8000))
+        b.upstream("realtime-clear-refuse")
+        note_ran(mut b, tool(mut b, "compat", ["--points", "10", "--skip-gate"], compat_env("/v1/realtime", "")))
+    }
+}
+
+/// Une seconde de son, un bloc de 20 ms d'amplitude 501, un de 500, puis une demi-seconde de silence : le silence
+/// final retiré s'arrête au bloc de 501.
+priv fn speech_with_tail() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(triangle_pcm(24000, 1000, 8000))
+    for _ in 0..480 { out.push_u16_le(501) }
+    for _ in 0..480 { out.push_u16_le(500) }
+    for _ in 0..12000 { out.push_u16_le(0) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// La valeur texte qui suit `"key":` dans un JSON mis en ordre, ou une chaîne vide.
+priv fn value_after(text: str, key: str) -> str {
+    let mark = "\"$key\":\""
+    let .Some(at) = (try text.find(mark)).ok() else { return "" }
+    let rest: str = text[at + mark.len()..].clone()
+    let end = rest.find("\"") ?? 0
+    rest[0..end].clone()
+}
+
+priv struct Turn {
+    received: u64
+    silent: u64
+    speech: bool
+    items: u64
+    responses: u64
+}
+
+priv fn emit_event(mut w: Wire, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = send_plain(mut w, 1, std.bytes.of_str(text))
+}
+
+priv fn emit_transcript(mut w: Wire, mode: str, mut turn: Turn, state: Shared<Mutex<FakeState>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    upstream_note(state, "audio de ${turn.received} octets")
+    turn.items += 1
+    turn.received = 0
+    turn.silent = 0
+    turn.speech = false
+    let kind = "conversation.item.input_audio_transcription.completed"
+    let head = "{\"type\": \"$kind\", \"item_id\": \"item_${turn.items}\", \"transcript\": "
+    if mode == "realtime-vide" {
+        emit_event(mut w, "${head}null}")
+        emit_event(mut w, "${head}\"   \"}")
+        emit_event(mut w, "{\"type\": \"$kind\", \"item_id\": \"item_0\"}")
+    }
+    emit_event(mut w, "${head}\"Bonjour, peux-tu me dire quelle heure il est à Tokyo ?\"}")
+}
+
+/// Répond à un `response.create` : la metadata revient, avec un appel d'outil pour la première question d'une session
+/// à outils, sinon une seconde de son et son texte.
+priv fn emit_response(mut w: Wire, event: str, tools: bool, mut turn: Turn)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    turn.responses += 1
+    let id = "resp_${turn.responses}"
+    let metadata = match (try event.find("\"metadata\":{")).ok() {
+        .Some(at) => {
+            let rest: str = event[at + 11..].clone()
+            let end = rest.find("}") ?? 0
+            rest[0..end + 1].clone()
+        },
+        .None => "{}",
+    }
+    emit_event(mut w, "{\"type\": \"response.created\", \"response\": {\"id\": \"$id\", \"metadata\": $metadata}}")
+    let output = ""
+    if tools && turn.responses == 1 {
+        emit_event(mut w, "{\"type\": \"response.output_item.done\", \"item\": {\"type\": \"function_call\", \"name\": \"generate_chat_completion\", \"status\": \"completed\", \"call_id\": \"appel_1\", \"arguments\": \"{\\\"request\\\": \\\"Heure à Tokyo\\\"}\"}}")
+        output = "{\"type\": \"function_call\", \"name\": \"generate_chat_completion\"}"
+    } else {
+        let audio = std.enc.base64_str(triangle_pcm(24000, 2000, 8000), .Standard)
+        emit_event(mut w, "{\"type\": \"response.output_audio.delta\", \"item_id\": \"out_$id\", \"content_index\": 0, \"response_id\": \"$id\", \"delta\": \"$audio\"}")
+        emit_event(mut w, "{\"type\": \"response.output_audio_transcript.done\", \"transcript\": \"Il est vingt et une heures à Tokyo.\"}")
+        output = "{\"type\": \"message\"}"
+    }
+    emit_event(mut w, "{\"type\": \"response.done\", \"response\": {\"id\": \"$id\", \"status\": \"completed\", \"output\": [$output]}}")
+}
+
+/// Un faux speech-to-speech : il suit les messages du bridge et note chacun d'eux, mis en ordre. Les ajouts d'audio
+/// ne sont notés que par leur total, à la fin du tour (une seconde de silence, ou un `clear`).
+priv fn realtime_session(mut w: Wire, state: Shared<Mutex<FakeState>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let mode = upstream_mode(state)
+    let tools = false
+    let turn = Turn { received: 0, silent: 0, speech: false, items: 0, responses: 0 }
+    emit_event(mut w, "{\"type\": \"session.created\"}")
+    loop {
+        let read = read_frame(mut w, 60_000)
+        let .Frame { opcode, data } = move read else { return }
+        if opcode == 8 {
+            let _ = send_plain(mut w, 8, data)
+            return
+        }
+        if opcode != 1 { continue }
+        let text = canon_text(std.text.from_utf8_lossy(data))
+        if text.contains("\"type\":\"input_audio_buffer.append\"") {
+            let pcm = std.enc.base64_decode_vec(std.bytes.of_str(value_after(text, "audio")), .Standard) ?? []
+            turn.received += pcm.len()
+            if is_speech(pcm) {
+                turn.speech = true
+                turn.silent = 0
+            } else if turn.speech {
+                turn.silent += pcm.len()
+                if turn.silent >= 48000 && mode != "realtime-vide" { emit_transcript(mut w, mode, mut turn, state) }
+            }
+            continue
+        }
+        upstream_note(state, text)
+        if text.contains("\"type\":\"session.update\"") {
+            tools = text.contains("appelle toujours generate_chat_completion")
+            turn.responses = 0
+            emit_event(mut w, "{\"type\": \"session.updated\"}")
+        } else if text.contains("\"type\":\"response.create\"") {
+            emit_response(mut w, text, tools, mut turn)
+        } else if text.contains("\"type\":\"input_audio_buffer.clear\"") {
+            if mode == "realtime-clear-refuse" {
+                emit_event(mut w, "{\"type\": \"error\", \"error\": {\"type\": \"invalid_request_error\"}}")
+            } else {
+                emit_transcript(mut w, mode, mut turn, state)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- probe_litellm.py
+
+priv fn probe_env() -> Vec<str> {
+    ["LITELLM_URL=http://127.0.0.1:$LLM_PORT/v1/", "LITELLM_KEY=cle-llm-des-outils"]
+}
+
+priv fn probe_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if b.case("OUT-05/variables-manquantes") {
+        let _ = tools_dir(mut b, "")
+        note_ran(mut b, tool(mut b, "probe", [], []))
+        note_ran(mut b, tool(mut b, "probe", [], ["LITELLM_URL=http://127.0.0.1:1/v1"]))
+        note_ran(mut b, tool(mut b, "probe", [], ["LITELLM_KEY=x"]))
+    }
+    if b.case("OUT-05/reussite") {
+        let _ = tools_dir(mut b, "")
+        fake_voice(mut b, triangle_pcm(24000, 500, 8000))
+        b.always("llm /v1/audio/transcriptions", Answer.json("{\"text\": \"Bonjour, ceci est un Essai « réussi ».\"}"))
+        note_ran(mut b, tool(mut b, "probe", [], probe_env()))
+        note_requests(mut b, "llm", "")
+    }
+    if b.case("OUT-05/texte-sans-essai") {
+        let _ = tools_dir(mut b, "")
+        fake_voice(mut b, triangle_pcm(24000, 500, 8000))
+        b.always("llm /v1/audio/transcriptions", Answer.json("{\"text\": \"l'autre chose\"}"))
+        note_ran(mut b, tool(mut b, "probe", [], probe_env()))
+    }
+    if b.case("OUT-05/echecs") {
+        let _ = tools_dir(mut b, "")
+        let prefixes: Vec<str> = ["ECHEC : appel speech en pcm : HTTP", "ECHEC : appel transcriptions :"]
+        b.queue("llm", Answer.status(500))
+        note_prefixed(mut b, tool(mut b, "probe", [], probe_env()), prefixes.clone())
+        b.queue("llm", Answer.pcm([]))
+        note_prefixed(mut b, tool(mut b, "probe", [], probe_env()), prefixes.clone())
+        b.queue("llm", Answer.pcm([1, 2, 3]))
+        let ran = tool(mut b, "probe", [], probe_env())
+        b.note("code ${ran.code}")
+        for line in ran.err.lines() { b.note("erreur $line") }
+    }
+}
+
+// ---------------------------------------------------------------- run.py
+
+const RUN_ENV: str = "OPENWEBUI_SERVICE_KEY=cle-du-env\nDEFAULT_VOICE=Lucien\n"
+
+priv fn run_tool(mut b: Bench, only: str) -> Ran needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let args: Vec<str> = if only == "" { [] } else { ["--only", only.clone()] }
+    tool(mut b, "run", args, ["COMPOSE=true"])
+}
+
+priv fn speech_answer(ms: u64) -> Answer {
+    Answer { content_type: "audio/wav", body: wav_of(triangle_pcm(24000, ms, 8000), 24000) }
+}
+
+priv fn run_cases_health(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if b.case("OUT-06/arguments") {
+        let _ = tools_dir(mut b, "")
+        note_ran(mut b, run_tool(mut b, "health,inconnu,autre"))
+        note_ran(mut b, run_tool(mut b, "health"))
+    }
+    if b.case("OUT-06/health") {
+        let _ = tools_dir(mut b, RUN_ENV)
+        note_ran(mut b, run_tool(mut b, "health"))
+        note_requests(mut b, "dictee", "")
+    }
+    if b.case("OUT-06/cle-de-l-environnement") {
+        let _ = tools_dir(mut b, RUN_ENV)
+        note_ran(mut b, tool(mut b, "run", ["--only", " health ,"], ["COMPOSE=true", "OPENWEBUI_SERVICE_KEY=cle-exportee"]))
+        note_requests(mut b, "dictee", "")
+    }
+    if b.case("OUT-06/health-en-echec") {
+        let _ = tools_dir(mut b, RUN_ENV)
+        b.queue("dictee /health", Answer.status(503))
+        note_ran(mut b, run_tool(mut b, "voice"))
+        note_requests(mut b, "dictee", "")
+    }
+    if b.case("OUT-06/premier-echec") {
+        let _ = tools_dir(mut b, RUN_ENV)
+        b.queue("dictee", Answer.status(503))
+        note_ran(mut b, run_tool(mut b, "voice"))
+        note_requests(mut b, "dictee", "")
+    }
+    if b.case("OUT-06/dependances") {
+        let _ = tools_dir(mut b, RUN_ENV)
+        b.queue("dictee", speech_answer(1500))
+        note_ran(mut b, run_tool(mut b, "voice"))
+        note_requests(mut b, "dictee", "")
+    }
+    if b.case("OUT-06/sans-only-arret-au-premier-echec") {
+        let _ = tools_dir(mut b, RUN_ENV)
+        b.queue("dictee", speech_answer(500))
+        note_ran(mut b, run_tool(mut b, ""))
+    }
+}
+
+/// Oublie les réponses qu'un lancement arrêté au premier échec a laissées en file.
+priv fn clear_queues(mut b: Bench) {
+    Shared.with_mutex(b.fakes) { mut s => s.queues = Map.new() }
+}
+
+/// Les deux phrases synthétisées ; `/health` a sa propre réponse, `ok` par défaut.
+priv fn queue_synthesis(mut b: Bench) {
+    clear_queues(mut b)
+    b.queue("dictee", speech_answer(2000))
+    b.queue("dictee", speech_answer(1500))
+}
+
+priv fn text_answer(text: str, language: str) -> Answer {
+    Answer.json("{\"text\": ${std.json.encode(text)}, \"language\": \"$language\"}")
+}
+
+priv fn run_cases_checks(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    // 23 mots attendus : 14 en font 61 %, 13 en font 57 %.
+    let just = "bonjour je teste la transcription de nemotron et de sortformer ce matin très bien"
+    let under = "bonjour je teste la transcription de nemotron et de sortformer ce matin très"
+    if b.case("OUT-07/reussite") {
+        let _ = tools_dir(mut b, RUN_ENV)
+        queue_synthesis(mut b)
+        b.queue("dictee", text_answer(DIALOGUE_TEXT, "und"))
+        b.queue("dictee", text_answer(just, "fr"))
+        note_ran(mut b, run_tool(mut b, "language"))
+    }
+    if b.case("OUT-07/mots-insuffisants") {
+        let _ = tools_dir(mut b, RUN_ENV)
+        queue_synthesis(mut b)
+        b.queue("dictee", text_answer(under, "und"))
+        note_ran(mut b, run_tool(mut b, "transcription"))
+    }
+    if b.case("OUT-07/mauvaise-langue") {
+        let _ = tools_dir(mut b, RUN_ENV)
+        queue_synthesis(mut b)
+        b.queue("dictee", text_answer(DIALOGUE_TEXT, "fr"))
+        note_ran(mut b, run_tool(mut b, "language"))
+        queue_synthesis(mut b)
+        b.queue("dictee", text_answer(DIALOGUE_TEXT, "und"))
+        b.queue("dictee", text_answer(DIALOGUE_TEXT, "und"))
+        note_ran(mut b, run_tool(mut b, "language"))
+    }
+    if b.case("OUT-09/flux") {
+        let _ = tools_dir(mut b, RUN_ENV)
+        stream_case(mut b, ["Bonjour ", " à tous."], "Bonjour à tous.")
+        stream_case(mut b, ["Bonjour à tous."], "Bonjour à tous.")
+        stream_case(mut b, ["Bonjour ", "à tous"], "Bonjour à tous.")
+    }
+    if b.case("OUT-10/dictee-clean") {
+        let _ = tools_dir(mut b, RUN_ENV)
+        for clean in [text_answer(DIALOGUE_TEXT, "und"), text_answer("Autre texte.", "und"), Answer.status(502)] {
+            queue_synthesis(mut b)
+            b.queue("dictee", text_answer(DIALOGUE_TEXT, "und"))
+            b.queue("dictee", clean.clone())
+            let ran = run_tool(mut b, "clean")
+            b.note("code ${ran.code}")
+            for line in ran.out.lines() {
+                if line.contains("dictee-clean") || line.contains("contrôle(s)") { b.note("sortie ${hide_timed(line)}") }
+            }
+        }
+    }
+    if b.case("OUT-11/formats") {
+        let _ = tools_dir(mut b, RUN_ENV)
+        formats_case(mut b, ["ID3", "OggS", "xx", "fLaC"], 1000)
+        formats_case(mut b, ["ID3", "OggS", "ID3", "fLaC"], 1000)
+        formats_case(mut b, ["ID3", "xxxx", "aac", "fLaC"], 1000)
+    }
+    if b.case("OUT-11/vitesse") {
+        let _ = tools_dir(mut b, RUN_ENV)
+        for fast in [1000u64, 1100, 1101, 900, 899] {
+            formats_case(mut b, ["ID3", "OggS", "aac", "fLaC"], fast)
+        }
+    }
+}
+
+priv fn stream_case(mut b: Bench, deltas: [str], done: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    queue_synthesis(mut b)
+    let body = std.bytes.Bytes.new()
+    for d in deltas { body.push_str("data: {\"type\": \"transcript.text.delta\", \"delta\": ${std.json.encode(d)}}\n\n") }
+    body.push_str("data: {\"type\": \"transcript.text.done\", \"text\": ${std.json.encode(done)}}\n\n")
+    b.queue("dictee", Answer { content_type: "text/event-stream", body: std.bytes.Bytes.into_vec(move body) })
+    let ran = run_tool(mut b, "stream")
+    b.note("code ${ran.code}")
+    for line in ran.out.lines() {
+        if line.contains("stream=true") || line.contains("contrôle(s)") { b.note("sortie ${hide_timed(line)}") }
+    }
+}
+
+/// Les quatre signatures puis les deux PCM, le rapide de `fast` millisecondes pour 2000 à la vitesse 1.
+priv fn formats_case(mut b: Bench, magics: [str], fast: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    clear_queues(mut b)
+    for i in 0..4u64 {
+        // La signature AAC commence par deux octets qui ne sont pas du texte.
+        let body: Vec<u8> = if magics[i] == "aac" { [255, 241, 0, 0] } else { std.bytes.of_str(magics[i]) }
+        b.queue("dictee", Answer { content_type: "audio/mpeg", body: move body })
+    }
+    b.queue("dictee", Answer.pcm(triangle_pcm(24000, 2000, 8000)))
+    b.queue("dictee", Answer.pcm(triangle_pcm(24000, fast, 8000)))
+    let ran = run_tool(mut b, "formats")
+    b.note("code ${ran.code}")
+    for line in ran.out.lines() {
+        if line.contains("Synthèse en") || line.contains("contrôle(s)") { b.note("sortie ${hide_timed(line)}") }
+    }
+}
+
+// ---------------------------------------------------------------- check_crispasr.py
+
+const CRISPASR_ENV: str = "CRISPASR_API_KEYS= cle-une ,cle-deux\nDEFAULT_VOICE=Lucien\n"
+
+priv fn fake_crispasr(mut b: Bench, transcription: str, progress: str) {
+    b.always("phonon /v1/audio/speech", Answer.pcm(triangle_pcm(24000, 700, 8000)))
+    b.always("crispasr /v1/audio/transcriptions", Answer.json(transcription).delayed(1200))
+    b.always("crispasr /progress", Answer.json(progress))
+}
+
+priv fn check_tool(mut b: Bench, only: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let args: Vec<str> = if only == "" { [] } else { ["--only", only.clone()] }
+    let ran = tool(mut b, "check-crispasr", args, [])
+    b.note("code ${ran.code}")
+    for line in ran.out.lines() {
+        let text = hide_timed(line)
+        // Le nombre de relevés de /progress dépend de la vitesse.
+        if text.contains("relevés, busy vu") {
+            text = hide_number(hide_number(text, ") : ", "<n>"), "busy vu ", "<n>")
+        }
+        b.note("sortie $text")
+    }
+    for line in ran.err.lines() {
+        if (try line.find("error: ")).ok() is .Some(i) { b.note("erreur d'usage : ${line[i + 7..]}") }
+    }
+}
+
+priv fn crispasr_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let busy = "{\"busy\": true, \"progress\": 40}"
+    if b.case("OUT-16/check-reussite") {
+        let _ = tools_dir(mut b, CRISPASR_ENV)
+        fake_crispasr(mut b, ASR_DEFAULT, busy)
+        check_tool(mut b, "")
+        note_requests(mut b, "phonon", "")
+        note_requests(mut b, "crispasr", "POST")
+    }
+    if b.case("OUT-16/check-arguments") {
+        let _ = tools_dir(mut b, CRISPASR_ENV)
+        check_tool(mut b, "words,zut")
+    }
+    if b.case("OUT-16/check-health") {
+        let _ = tools_dir(mut b, CRISPASR_ENV)
+        b.queue("crispasr /health", Answer.json("{\"status\": \"loading\"}"))
+        check_tool(mut b, "")
+        b.queue("crispasr /health", Answer.status(503))
+        check_tool(mut b, "health")
+    }
+    if b.case("OUT-16/check-mots") {
+        let _ = tools_dir(mut b, CRISPASR_ENV)
+        for bad in [
+            "{\"segments\": []}", "{\"segments\": [{\"words\": []}]}", "{\"segments\": [{\"words\": [{\"start\": 1.0}]}]}",
+            "{\"segments\": [{\"words\": [{\"start\": 1.0, \"end\": 1.5}, {\"start\": 0.5, \"end\": 0.8}]}]}",
+            "{\"segments\": [{\"words\": [{\"start\": 0.0, \"end\": 9.0}]}]}",
+        ] {
+            fake_crispasr(mut b, bad, busy)
+            check_tool(mut b, "words")
+        }
+    }
+    if b.case("OUT-16/check-personnes") {
+        let _ = tools_dir(mut b, CRISPASR_ENV)
+        fake_crispasr(mut b, "{\"segments\": [{\"speaker\": \"0\"}, {\"text\": \"x\"}]}", busy)
+        check_tool(mut b, "speakers")
+    }
+    if b.case("OUT-16/check-progress") {
+        let _ = tools_dir(mut b, CRISPASR_ENV)
+        for bad in ["{\"busy\": true, \"progress\": 140}", "{\"busy\": false, \"progress\": 40}", "{\"progress\": 4}"] {
+            fake_crispasr(mut b, ASR_DEFAULT, bad)
+            check_tool(mut b, "progress")
+        }
+        fake_crispasr(mut b, ASR_DEFAULT, "{\"busy\": false, \"progress\": -1}")
+        check_tool(mut b, "progress")
+    }
+}
+
+// ---------------------------------------------------------------- live_words.py
+
+/// Écrit la fausse commande `crispasr` : la passe en direct est le faux CrispASR du banc, la passe hors direct écrit
+/// `words` mots, ou sort avec `code`. Elle prépare aussi l'audio d'essai.
+priv fn live_setup(mut b: Bench, words: u64, code: u64) needs { std.sys.Fs, std.sys.Process } {
+    let dir = tools_dir(mut b, "")
+    let banc = std.sys.Process.self_path() ?? "banc"
+    let text = "mot ".repeat(words)
+    let write = if words == 0 { ":" } else { "printf '%s' '$text' > \"$$out.txt\"" }
+    let script = "#!/bin/sh\ncase \" $$* \" in *\" -otxt \"*) ;; *) exec '$banc' \"$$@\" ;; esac\necho \"$$*\" > '$dir/argv-hors'\nwhile [ $$# -gt 1 ]; do [ \"$$1\" = -of ] && out=$$2; shift; done\n$write\nexit $code\n"
+    let _ = try std.sys.write_text("$dir/faux-crispasr", script)
+    let _ = try std.sys.Fs.write("$dir/essai.wav", tone_wav(1500))
+}
+
+priv fn live_tool(mut b: Bench, args: Vec<str>) -> Ran needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    tool(mut b, "live-words", args, ["BENCH_LIVE_DIR=${b.dir}"])
+}
+
+priv fn live_args(b: Bench) -> Vec<str> {
+    [
+        "--audio", "essai.wav", "--model", "/modeles/asr.gguf", "--command", "sh ${b.dir}/outils/faux-crispasr",
+        "--stream-step", "500",
+    ]
+}
+
+/// Note les lignes `clé=valeur`, les mesures de temps masquées.
+priv fn note_live(mut b: Bench, ran: Ran) {
+    b.note("code ${ran.code}")
+    for line in ran.out.lines() {
+        let key: str = line[0..line.find("=") ?? line.len()].clone()
+        if key.contains("delay") || key.ends_with("_s") || key == "partial_events" {
+            b.note("sortie $key=<mesure>")
+        } else {
+            b.note("sortie $line")
+        }
+    }
+    for line in ran.err.lines() { b.note("erreur ${line.replace(b.dir, "<dossier>")}") }
+}
+
+priv fn out_note_argv(mut b: Bench) needs { std.sys.Fs } {
+    for name in ["live-argv", "outils/argv-hors"] {
+        let text = std.sys.Fs.read_text("${b.dir}/$name") ?? "(absent)"
+        let line = text.trim().replace(b.dir, "<dossier>")
+        if (try line.find(".live_words_")).ok() is .Some(at) {
+            let rest: str = line[at + 12..].clone()
+            let end = rest.find(" ") ?? rest.len()
+            line = "${line[0..at]}.live_words_<hex>${rest[end..]}"
+        }
+        b.note("$name : $line")
+    }
+}
+
+priv fn live_words_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let plan = Scenario { utterances: [Utterance { partials: ["mot"], final_text: "mot ".repeat(19) }] }
+    if b.case("OUT-16/live-arguments") {
+        let _ = tools_dir(mut b, "")
+        for one in ["", "--audio a.wav", "--model m"] {
+            let given: Vec<str> = []
+            for a in one.split(" ") { if a != "" { given.push(a.clone()) } }
+            let ran = live_tool(mut b, given)
+            b.note("code ${ran.code}")
+            b.note("nomme --audio : ${ran.err.contains("required") && ran.err.contains("--audio")}, --model : ${ran.err.contains("--model")}")
+        }
+    }
+    for pair in [("OUT-16/live-ratio-atteint", 20u64), ("OUT-16/live-ratio-insuffisant", 21)] {
+        if b.case(pair.0) {
+            live_setup(mut b, pair.1, 0)
+            b.live_plan(Scenario { utterances: [Utterance { partials: ["mot"], final_text: "mot ".repeat(19) }] })
+            note_live(mut b, live_tool(mut b, live_args(b)))
+            out_note_argv(mut b)
+        }
+    }
+    if b.case("OUT-16/live-options") {
+        live_setup(mut b, 19, 0)
+        b.live_plan(plan)
+        let args = live_args(b)
+        for a in ["--threads", "2", "--language", "en", "--stream-length", "8000", "--verbose"] { args.push(a.clone()) }
+        note_live(mut b, live_tool(mut b, args))
+        out_note_argv(mut b)
+    }
+    if b.case("OUT-16/live-commandes-en-echec") {
+        live_setup(mut b, 5, 3)
+        b.live_plan(Scenario {})
+        note_live(mut b, live_tool(mut b, live_args(b)))
+        live_setup(mut b, 0, 0)
+        b.live_plan(Scenario {})
+        note_live(mut b, live_tool(mut b, live_args(b)))
+        // Le texte d'une commande introuvable vient de Python : seul son début est comparé.
+        let ran = live_tool(mut b, ["--audio", "essai.wav", "--model", "m", "--command", "commande-absente"])
+        b.note("code ${ran.code}")
+        b.note("erreur annoncée : ${ran.err.starts_with("erreur : ")}")
+        note_live(mut b, live_tool(mut b, ["--audio", "absent.wav", "--model", "m"]))
+    }
+}

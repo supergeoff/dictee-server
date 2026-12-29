@@ -1,0 +1,448 @@
+/// Tests de la route de dictée en direct, de bout en bout sur une vraie connexion, avec un moteur scripté.
+namespace dictee
+
+/// Un moteur scripté. Il note dans `log` ce qu'il reçoit et la fin de chaque session. `script` choisit sa conduite :
+/// `normal`, `slow` (le texte d'un commit tarde), `silent` (il ne s'ouvre jamais), `failed` ou `overloaded`.
+layer ScriptedLive(log: std.sync.Channel<str>, vad: bool, many: bool, script: str): LiveTranscriber
+    needs { std.sys.Clock, std.tasks.Tasks } {
+    let turns: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn server_vad() -> bool {
+        vad
+    }
+
+    fn many_commits() -> bool {
+        many
+    }
+
+    fn session(options: LiveOptions, input: std.sync.Channel<LiveIn>, output: std.sync.Channel<LiveOut>) {
+        let silence = options.endpointing_ms ?? 0
+        let terms = std.text.join(options.phrases, ",")
+        let _ = log.try_send("options:${options.sample_rate}:${options.language}:$terms:$silence")
+        if script != "silent" { let _ = output.send(.Opened) }
+        if script == "failed" { let _ = output.send(.Failed(.Failed)) }
+        let heard = false
+        loop {
+            let .Ok(message) = move try input.recv() else { break }
+            match move message {
+                .Audio(pcm) => {
+                    let _ = log.try_send("audio:${pcm.len()}")
+                    // Sans s'être ouvert, le moteur muet montre au client que sa session tourne.
+                    if script == "silent" { let _ = output.send(.Partial("muet")) }
+                    if script == "overloaded" { let _ = output.send(.Overloaded) }
+                    if script == "normal" && !heard {
+                        heard = true
+                        let _ = output.send(.Partial("Bonjour"))
+                        // Avec `server_vad`, le moteur ferme seul la prise de parole.
+                        if options.endpointing_ms is .Some(_) { let _ = output.send(.Final("Bonjour à tous.")) }
+                    }
+                },
+                .Commit => {
+                    let _ = log.try_send("commit")
+                    if script == "slow" { let _ = try std.tasks.sleep(std.time.millis(100)) }
+                    if turns.fetch_add(1, .AcqRel) == 0 {
+                        let _ = output.send(.Final("le projet tarvél"))
+                        let _ = output.send(.Final(""))
+                        let _ = output.send(.Final("et nemo tron"))
+                    } else {
+                        let _ = output.send(.Final("Salut."))
+                    }
+                    let _ = output.send(.Committed)
+                    heard = false
+                },
+                .Clear => {
+                    let _ = log.try_send("clear")
+                    let _ = output.send(.Cleared)
+                    heard = false
+                },
+            }
+        }
+        let _ = log.try_send("closed")
+        std.sync.Channel.close(output)
+    }
+}
+
+/// Le côté client d'une connexion d'essai.
+linear struct Peer {
+    fd: std.os.Fd
+    poll: std.sys.Poller
+    rx: std.bytes.Bytes
+}
+
+fn test_settings(db: str) -> Settings fails { BadSettings } {
+    let env = Map.new<str, str>()
+    for name in [
+        "LITELLM_URL", "LITELLM_API_KEY", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "PUBLIC_URL",
+        "SESSION_SECRET", "CRISPASR_API_KEY",
+    ] { env.insert(name.clone(), "x") }
+    env.insert("OPENWEBUI_SERVICE_KEY", "service")
+    env.insert("DB_PATH", db.clone())
+    read_settings(env)?
+}
+
+/// Sert une seule connexion par la route.
+fn serve_one(listener: std.os.Fd, app: App, limits: LiveLimits) needs { LiveWorld } {
+    let .Ok(fd) = move try std.sys.Net.accept(listener) else { return }
+    let .Some(c) = move Conn.open(move fd, std.bytes.Bytes.new()) else { return }
+    if first_request(mut c) is .Some(request) { let _ = try realtime(mut c, request, app, limits) }
+    c.close()
+}
+
+/// Demande la connexion, avec la clé `key`, avant que le serveur ne tourne.
+fn request_live(listener: std.os.Fd, query: str, key: str) -> Peer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Gone } {
+    let port = std.sys.Net.local_port(listener)?
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let .Ok(watched) = move try watch(fd) else {
+        std.sys.Net.close_quiet(move fd)
+        fail Gone {}
+    }
+    let poll = move watched
+    let head = "GET /v1/realtime?$query HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nAuthorization: Bearer $key\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: YmFuYy1kaWN0ZWUtMDAwMQ==\r\n\r\n"
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(head)
+    let _ = try write_fd(fd, mut poll, tx, std.sys.Clock.now() + IO_NS)
+    Peer { fd: move fd, poll: move poll, rx: std.bytes.Bytes.new() }
+}
+
+fn Peer.more(mut p: Peer) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let got: Option<u64> = try read_fd(p.fd, mut p.poll, mut p.rx, 65536, std.sys.Clock.now() + 5_000_000_000)
+    (got ?? 0) > 0
+}
+
+/// Lit la réponse à l'ouverture.
+fn Peer.upgraded(mut p: Peer) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let text = std.text.from_utf8_lossy(p.rx.view_of())
+        let at = text.find("\r\n\r\n") ?? 0
+        if at > 0 {
+            p.rx.consume(at + 4)
+            return text.starts_with("HTTP/1.1 101")
+        }
+        if !p.more() { return false }
+    }
+}
+
+fn Peer.frame(mut p: Peer, opcode: u8, payload: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let tx = std.bytes.Bytes.new()
+    let key: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    http.ws_encode_frame_into(mut tx, true, opcode, payload, .Some(key))
+    let _ = try write_fd(p.fd, mut p.poll, tx, std.sys.Clock.now() + IO_NS)
+}
+
+fn Peer.say(mut p: Peer, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let bytes = std.bytes.of_str(text)
+    p.frame(1, bytes.view_of())
+}
+
+fn Peer.append(mut p: Peer, bytes: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let zeros: Vec<u8> = Vec.filled(bytes, 0u8)
+    let audio = std.enc.base64_str(zeros, .Standard)
+    p.say("{\"type\":\"input_audio_buffer.append\",\"audio\":\"$audio\"}")
+}
+
+fn Peer.update(mut p: Peer, input: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    p.say("{\"type\":\"session.update\",\"session\":{\"audio\":{\"input\":$input}}}")
+}
+
+/// La trame suivante : le texte d'un événement, `close CODE RAISON`, `ping` ou `eof`.
+fn Peer.hear(mut p: Peer) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        match http.ws_decode_frame(p.rx.view_of(), 1_000_000) {
+            .Frame { frame, consumed } => {
+                p.rx.consume(consumed)
+                let v = frame.payload.view_of()
+                if frame.opcode == 8 {
+                    let code: u16 = if v.len >= 2 { v[0].to_u16() * 256 + v[1].to_u16() } else { 0 }
+                    let reason = if v.len > 2 { std.text.from_utf8_lossy(v[2..v.len]) } else { "" }
+                    return "close $code $reason"
+                }
+                if frame.opcode == 9 { return "ping" }
+                return std.text.from_utf8_lossy(v)
+            },
+            _ => { if !p.more() { return "eof" } },
+        }
+    }
+}
+
+/// Lit jusqu'à l'événement ou la trame qui contient `part`, et rend ce qui a été lu.
+fn Peer.until(mut p: Peer, part: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let seen = ""
+    loop {
+        let next = p.hear()
+        seen.push(next)
+        seen.push("\n")
+        if next.contains(part) || next == "eof" { return seen }
+    }
+}
+
+fn Peer.leave(move p: Peer) needs { std.sys.Net, std.sys.Poll } {
+    let Peer { fd, poll, .. } = move p
+    unwatch(mut poll)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Le prochain fait noté par le moteur, ou `rien` après 5 s.
+fn noted(log: std.sync.Channel<str>) -> str {
+    match move log.recv_timeout(5_000_000_000) {
+        .Ok(line) => line,
+        .Err(_) => "rien",
+    }
+}
+
+/// Tout ce que le moteur a noté jusqu'à la fin d'une session.
+fn until_closed(log: std.sync.Channel<str>) -> Vec<str> {
+    let lines: Vec<str> = []
+    loop {
+        let line = noted(log)
+        lines.push(line.clone())
+        if line == "closed" || line == "rien" { return lines }
+    }
+}
+
+test "le moteur reçoit les réglages, les termes sans doublon et l'audio ; le journal n'a aucun texte" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-realtime")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = "${dir.path()}/dictee.db"
+        prepare_store(db)?
+        let log = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move log)
+        provide { Store.File(db), ScriptedLive(log, false, true, "normal"), std.sys.Stdio.Capture } {
+            let user = Accounts.upsert_user("s", "anna@exemple.test", "Anna")?
+            Accounts.save_settings(user, .Some("Nemotron\nTarvel (souvent entendu : tarvél)"), .None, .None)?
+            let key = Accounts.create_key(user, "banc")?
+            let settings = test_settings(db)?
+        let app = App.new(settings, "/tmp")
+        defer app.close()
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+            let peer = request_live(listener, "intent=transcription", key)?
+            scope {
+                let server = fork { serve_one(listener, app, LiveLimits {}) }
+                assert peer.upgraded()
+                assert peer.hear().contains("session.created")
+                peer.update(
+                    "{\"format\":{\"type\":\"audio/pcm\",\"rate\":16000},\"transcription\":{\"languages\":[\"en\"],\"keywords\":[\"Kubernetes\",\"Nemotron\",\"Magpie\"],\"prompt\":\"Magpie\\nNemotron (souvent entendu : nemo tron)\",\"delay\":\"low\"}}",
+                )
+                assert peer.hear().contains("\"rate\":16000},\"transcription\":{\"model\":\"dictee\",\"language\":\"en\"}")
+                peer.append(1000)
+                assert peer.until("delta").contains("\"item_id\":\"item_1\",\"content_index\":0,\"delta\":\"Bonjour\"")
+                peer.say("{\"type\":\"input_audio_buffer.commit\"}")
+                let done = peer.until("completed")
+                assert done.contains("\"transcript\":\"le projet Tarvel et Nemotron\"")
+                assert done.contains("\"usage\":{\"type\":\"duration\",\"seconds\":0.031}")
+                peer.frame(8, [3u8, 232u8])
+                assert peer.until("close") != ""
+                let _ = std.tasks.Task.join(move server)
+            }
+            assert until_closed(log) == [
+                "options:16000:en:Nemotron,Tarvel,Magpie,Kubernetes:0", "audio:1000", "commit", "closed",
+            ]
+            peer.leave()
+            let journal = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
+            assert journal.ends_with(" INFO dictee route=realtime user=$user audio_s=0.0 turns=1 status=closed\n")
+            for text in ["Bonjour", "Nemotron", "Kubernetes", "Magpie", "Tarvel"] { assert !journal.contains(text) }
+        }
+    }
+}
+
+/// Une connexion avec la clé d'Open WebUI : `talk` la mène, puis la ligne du journal est rendue avec ce que le moteur
+/// a noté quand `talk` rend `true`, et rien sinon.
+@inline
+fn session_with(
+    vad: bool,
+    many: bool,
+    script: str,
+    limits: LiveLimits,
+    stop_first: bool,
+    talk: (mut Peer) -> (),
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots,
+    std.sys.Process, http.HostLookup, std.tasks.Tasks } fails { std.sys.IoError, Gone, BadSettings, StoreError } {
+    let dir = std.r#test.TempDir.with_prefix("dictee-realtime")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let db = "${dir.path()}/dictee.db"
+    prepare_store(db)?
+    let log = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move log)
+    let seen = ""
+    provide { Store.File(db), ScriptedLive(log, vad, many, script), std.sys.Stdio.Capture } {
+        let settings = test_settings(db)?
+        let app = App.new(settings, "/tmp")
+        defer app.close()
+        app.stopping.store(stop_first, .Release)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let peer = request_live(listener, "intent=transcription", "service")?
+        scope {
+            let server = fork { serve_one(listener, app, limits) }
+            if peer.upgraded() {
+                let _ = peer.hear()
+                talk(mut peer)
+            }
+            peer.leave()
+            let _ = std.tasks.Task.join(move server)
+        }
+        std.sync.Channel.close(log)
+        loop {
+            let .Ok(line) = move try log.recv() else { break }
+            seen.push(line)
+            seen.push("\n")
+        }
+        let journal = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
+        let at = journal.find("route=realtime") ?? journal.len()
+        seen.push(journal[at..])
+    }
+    seen
+}
+
+const COMMIT_EVENT: str = "{\"type\":\"input_audio_buffer.commit\"}"
+const CLEAR_EVENT: str = "{\"type\":\"input_audio_buffer.clear\"}"
+
+test "server_vad suit le moteur, avec 500 ms par défaut, et semantic_vad est toujours refusé" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let notes = session_with(true, true, "normal", LiveLimits {}, false) { mut peer =>
+            peer.update("{\"turn_detection\":{\"type\":\"semantic_vad\"}}")
+            let refused = peer.hear()
+            assert refused.contains("\"code\":\"unsupported_turn_detection\"")
+            assert refused.contains("use null or server_vad.\",\"param\":\"session.audio.input.turn_detection\"")
+            peer.update("{\"turn_detection\":{\"type\":\"server_vad\",\"silence_duration_ms\":0}}")
+            assert peer.hear().contains("session.audio.input.turn_detection.silence_duration_ms")
+            peer.update("{\"turn_detection\":{\"type\":\"server_vad\",\"silence_duration_ms\":700}}")
+            assert peer.hear().contains("\"turn_detection\":{\"type\":\"server_vad\",\"silence_duration_ms\":700}")
+            peer.update("{\"turn_detection\":{\"type\":\"server_vad\"}}")
+            assert peer.hear().contains("\"silence_duration_ms\":500}")
+            peer.append(960)
+            let turn = peer.until("completed")
+            assert turn.contains("committed\",\"event_id\":\"event_7\",\"item_id\":\"item_1\"")
+            assert turn.contains("\"transcript\":\"Bonjour à tous.\"")
+        }?
+        assert notes.starts_with("options:24000:auto::500\naudio:960\nclosed\n")
+        assert notes.contains("turns=1 status=closed")
+    }
+}
+
+test "une session du moteur par prise de parole quand il n'accepte qu'un commit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        for many in [true, false] {
+            let notes = session_with(false, many, "normal", LiveLimits {}, false) { mut peer =>
+                for turn in ["item_1", "item_2"] {
+                    peer.append(960)
+                    peer.say(COMMIT_EVENT)
+                    assert peer.until("completed").contains("\"item_id\":\"$turn\"")
+                }
+            }?
+            let session = "options:24000:auto::0\naudio:960\ncommit\n"
+            if many {
+                assert notes.starts_with("${session}audio:960\ncommit\nclosed\nroute=")
+            } else {
+                assert notes.starts_with("${session}closed\n${session}closed\nroute=")
+            }
+        }
+    }
+}
+
+test "un commit et un vidage devancent le texte en retard" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let notes = session_with(false, true, "slow", LiveLimits {}, false) { mut peer =>
+            peer.append(960)
+            peer.say(COMMIT_EVENT)
+            peer.append(960)
+            peer.say(CLEAR_EVENT)
+            peer.say(CLEAR_EVENT)
+            peer.say(COMMIT_EVENT)
+            let events = peer.until("completed")
+            assert events.contains("input_audio_buffer.committed\",\"event_id\":\"event_2\",\"item_id\":\"item_1\"")
+            // Le second vidage, sans audio en cours, est confirmé aussitôt, et le commit est refusé.
+            assert events.contains("input_audio_buffer.cleared\",\"event_id\":\"event_3\"")
+            assert events.contains("input_audio_buffer_commit_empty")
+            assert events.contains("\"item_id\":\"item_1\",\"content_index\":0,\"transcript\":\"le projet tarvél et nemo tron\"")
+            assert peer.hear().contains("input_audio_buffer.cleared")
+        }?
+        assert notes.contains("commit\naudio:960\nclear\nclosed\n")
+        assert notes.contains("audio_s=0.0 turns=1 status=closed")
+    }
+}
+
+test "une session inactive ou trop longue se ferme en 1000" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let idle = session_with(false, true, "normal", LiveLimits { idle_ns: 100_000_000 }, false) { mut peer =>
+            assert peer.hear().contains("\"code\":\"idle_timeout\"")
+            assert peer.hear() == "close 1000 "
+        }?
+        assert idle.ends_with("audio_s=0.0 turns=0 status=idle\n")
+        let long = session_with(false, true, "normal", LiveLimits { max_audio_s: 1.0 }, false) { mut peer =>
+            // 0,6 s d'un nombre impair d'octets ne comptent pas.
+            peer.append(28801)
+            assert peer.hear().contains("\"param\":\"audio\"")
+            peer.append(28800)
+            // Le moteur a reçu ce morceau avant que le suivant ne ferme la session.
+            assert peer.until("delta").contains("Bonjour")
+            peer.append(28800)
+            let events = peer.until("close")
+            assert events.contains("The session reached its limit of 1 seconds of audio.")
+            assert events.contains("close 1000 ")
+        }?
+        assert long.contains("audio:28800\nclosed\n")
+        assert long.ends_with("audio_s=1.2 turns=0 status=limit\n")
+    }
+}
+
+test "une panne ou une saturation du moteur ferme en 1011 et rend la session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        for (script, code, status) in [("failed", "upstream_error", "upstream_error"), ("overloaded", "overloaded", "overloaded")] {
+            let notes = session_with(false, true, script, LiveLimits {}, false) { mut peer =>
+                peer.append(960)
+                assert peer.hear().contains("\"code\":\"$code\"")
+                assert peer.hear() == "close 1011 "
+            }?
+            assert notes.contains("closed\nroute=realtime")
+            assert notes.ends_with("turns=0 status=$status\n")
+        }
+    }
+}
+
+test "un client qui raccroche pendant l'ouverture du moteur rend la session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let notes = session_with(false, true, "silent", LiveLimits {}, false) { mut peer =>
+            peer.append(960)
+            let _ = peer.until("delta")
+        }?
+        assert notes.contains("\nclosed\nroute=realtime user=default audio_s=0.0 turns=0 status=closed\n")
+    }
+}
+
+test "l'arrêt du programme ferme la session en 1012" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let notes = session_with(false, true, "normal", LiveLimits {}, true) { mut peer =>
+            assert peer.hear() == "close 1012 "
+        }?
+        assert notes.ends_with("status=closed\n")
+    }
+}
+
+test "un client qui ne répond pas au ping est coupé, et un pong le garde" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let _ = session_with(false, true, "normal", LiveLimits { ping_ns: 200_000_000 }, false) { mut peer =>
+            for _ in 0..2 {
+                assert peer.hear() == "ping"
+                let pong = std.bytes.of_str("ping")
+                peer.frame(10, pong.view_of())
+            }
+            assert peer.hear() == "ping"
+            assert peer.hear() == "close 1011 keepalive ping timeout"
+        }?
+    }
+}
+
+test "un identifiant avec un substitut isolé ne peut pas revenir dans une erreur" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let notes = session_with(false, true, "normal", LiveLimits {}, false) { mut peer =>
+            peer.say("{\"type\":\"input_audio_buffer.commit\",\"event_id\":\"\\ud800\"}")
+            let error = peer.hear()
+            assert error.contains("\"event_id\":\"event_3\",\"error\":{\"type\":\"server_error\"")
+            assert peer.hear() == "close 1011 "
+        }?
+        assert notes.ends_with("status=server_error\n")
+    }
+}

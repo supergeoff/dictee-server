@@ -1,0 +1,94 @@
+/// Les requêtes et les réponses HTTP telles que les routes les voient.
+namespace dictee
+
+/// Une réponse entière.
+pub struct Reply {
+    pub status: u16
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+}
+
+pub fn json_reply(status: u16, body: J) -> Reply {
+    Reply {
+        status,
+        headers: [("content-type", "application/json")],
+        body: std.bytes.of_str(dump(body, .Reply)),
+    }
+}
+
+pub fn text_reply(status: u16, content_type: str, body: str) -> Reply {
+    Reply { status, headers: [("content-type", content_type.clone())], body: std.bytes.of_str(body) }
+}
+
+pub fn Reply.with(move r: Reply, name: str, value: str) -> Reply {
+    r.headers.push((name.clone(), value.clone()))
+    r
+}
+
+/// La tête d'une requête. `path` est décodé, `target` reste tel que reçu ; les noms d'en-tête sont en minuscules.
+pub struct Request {
+    pub method: str
+    pub target: str
+    pub path: str
+    pub query: str
+    pub headers: Vec<(str, str)>
+    pub content_length: u64
+    pub chunked: bool
+    pub keep_alive: bool
+    pub upgrade: bool
+}
+
+/// La valeur du premier en-tête `name` (en minuscules).
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    for h in r.headers {
+        if h.0 == name { return .Some(h.1.clone()) }
+    }
+    .None
+}
+
+/// Les paires de la partie `?…` de l'adresse, décodées, dans l'ordre.
+pub fn Request.query_pairs(r: Request) -> Vec<(str, str)> {
+    form_pairs(r.query)
+}
+
+/// Les paires d'un texte `application/x-www-form-urlencoded`, décodées, dans l'ordre. Une paire sans `=` ou de valeur
+/// vide est gardée ; un octet illisible devient U+FFFD.
+pub fn form_pairs(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in text.split("&") {
+        if part.is_empty() { continue }
+        let at = part.find("=") ?? part.len()
+        let value: str = if at < part.len() { part[at + 1..].clone() } else { "" }
+        out.push((decode_percent(part[0..at], true), decode_percent(value, true)))
+    }
+    out
+}
+
+/// Décode les `%XX`, et `+` en espace si `plus`. Un `%` mal formé reste tel quel.
+pub fn decode_percent(s: str, plus: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' && i + 2 < s.len() {
+            let hi = hex_value(s.byte(i + 1))
+            let lo = hex_value(s.byte(i + 2))
+            if hi < 16 && lo < 16 {
+                out.push_byte(hi * 16 + lo)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(if plus && b == '+' { ' ' } else { b })
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn hex_value(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10 }
+    16
+}
+

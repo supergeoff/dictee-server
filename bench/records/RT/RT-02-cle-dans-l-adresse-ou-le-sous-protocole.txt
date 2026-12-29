@@ -1,0 +1,10 @@
+> WS /v1/realtime?intent=transcription&api_key=<dk 1>
+< 101
+« {"type":"error","event_id":"event_1","error":{"type":"invalid_request_error","code":"invalid_api_key","message":"You didn't provide an API key. Send it in the Authorization header as 'Bearer <key>'.","param":null,"event_id":null}}
+« fermeture 1008 
+> WS /v1/realtime?intent=transcription [Sec-WebSocket-Protocol: realtime, openai-insecure-api-key.<dk 1>]
+< 101
+« {"type":"error","event_id":"event_1","error":{"type":"invalid_request_error","code":"invalid_api_key","message":"You didn't provide an API key. Send it in the Authorization header as 'Bearer <key>'.","param":null,"event_id":null}}
+« fermeture 1008 
+journal <date et heure> INFO dictee route=realtime user=- audio_s=0.0 turns=0 status=invalid_api_key
+journal <date et heure> INFO dictee route=realtime user=- audio_s=0.0 turns=0 status=invalid_api_key

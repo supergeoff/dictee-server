@@ -1,0 +1,7 @@
+> POST /v1/audio/speech {input = éééééééééééééééééééééééééééééé… (599 octets), response_format = pcm}
+< 200
+< content-type: audio/pcm
+< transfer-encoding: chunked
+(pcm, 120 dixièmes de seconde)
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé.","voice":"Sofia","response_format":"pcm"}
+journal <date et heure> INFO dictee user=1 route=speech model=- chars=300 sentences=1 voice=Sofia format=pcm first_ms=<durée> engine_ms=<durée> status=200

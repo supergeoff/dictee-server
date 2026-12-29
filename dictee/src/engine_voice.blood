@@ -1,0 +1,86 @@
+/// Le moteur de voix : un serveur compatible avec `POST /v1/audio/speech` d'OpenAI. Il n'a pas d'authentification,
+/// aucune clé n'est donc envoyée. Rien n'est journalisé ici.
+namespace dictee
+
+/// Le serveur ne choisit pas de modèle d'après ce champ, mais l'API d'OpenAI l'exige.
+const SPEECH_MODEL: str = "tts-1"
+
+/// Ce qu'un refus 429 obtient : un nouvel essai toutes les `interval_ms` millisecondes pendant `max_ms` au plus.
+@derive(Copy)
+pub struct SpeechRetry {
+    pub interval_ms: u64 = 500
+    pub max_ms: u64 = 10_000
+}
+
+/// Le serveur de voix à l'adresse `url`, qui rend du PCM16 mono à `sample_rate` hertz. Au plus `max_concurrent`
+/// synthèses partent ensemble, les suivantes attendent leur tour.
+pub layer OpenaiSpeech(url: str, sample_rate: u64, max_concurrent: u64, retry: SpeechRetry): Synthesizer
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup,
+        std.tasks.Tasks
+    } {
+    let slots: std.sync.Semaphore = std.sync.Semaphore.new(max_concurrent)
+
+    fn sample_rate() -> u64 {
+        sample_rate
+    }
+
+    /// La langue n'est pas transmise, et dictee applique lui-même la vitesse à l'encodage.
+    fn speak(text: str, voice: str, language: str) -> Vec<u8> fails { EngineError } {
+        take_slot(slots)?
+        defer slots.release(1)
+        let body = J.Obj([
+            ("model", .Str(SPEECH_MODEL.clone())), ("input", .Str(text.clone())), ("voice", .Str(voice.clone())),
+            ("response_format", .Str("pcm")),
+        ])
+        let deadline = std.sys.Clock.now() + retry.max_ms * 1_000_000
+        loop {
+            let call = Call {
+                method: "POST",
+                url: "${base_url(url)}/v1/audio/speech",
+                headers: [("content-type", "application/json")],
+                body: [text_part(dump(body, .Reply))],
+                connect_s: 10.0,
+                idle_s: .Some(120.0),
+            }
+            match move try send_engine(call) {
+                .Ok(answer) => {
+                    let Answer { body: pcm, .. } = move answer
+                    return move pcm
+                },
+                .Err(error) => {
+                    let late = std.sys.Clock.now() + retry.interval_ms * 1_000_000 > deadline
+                    if error != .Overloaded || late { fail error }
+                },
+            }
+            let .Ok(_) = try std.tasks.sleep(std.time.millis(retry.interval_ms.to_i64())) else { fail EngineError.Unavailable }
+        }
+    }
+
+    fn voices() -> Vec<str> fails { EngineError } {
+        let call = Call { method: "GET", url: "${base_url(url)}/v1/audio/voices", connect_s: 10.0, idle_s: .Some(10.0) }
+        let answer = send_engine(call)?
+        let .List { items } = json_field(answer.body, "voices")? else { fail EngineError.Failed }
+        let names: Vec<str> = []
+        for i in 0..items.len() {
+            let .Str { value } = items[i] else { fail EngineError.Failed }
+            names.push(value.clone())
+        }
+        names
+    }
+
+    fn ready() -> bool {
+        let call = Call { method: "GET", url: "${base_url(url)}/health", connect_s: 10.0, idle_s: .Some(5.0) }
+        let got: Option<Answer> = try exchange(call)
+        let .Some(answer) = got else { return false }
+        answer.status < 400
+    }
+}
+
+/// Prend une place, en rendant la main si la tâche est annulée pendant l'attente.
+fn take_slot(slots: std.sync.Semaphore) fails { EngineError } {
+    loop {
+        if std.tasks.scope_cancelled() { fail EngineError.Unavailable }
+        if slots.acquire_timeout(1, std.time.millis(20)) { return }
+    }
+}

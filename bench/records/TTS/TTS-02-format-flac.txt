@@ -1,0 +1,5 @@
+> POST /v1/audio/speech {"input": "Bonjour à tous. Et bienvenue.", "response_format": "flac"}
+< 200
+< content-type: audio/flac
+< transfer-encoding: chunked
+(son codec_name=flac sample_rate=24000 channels=1 format_name=flac durée=0 dixièmes)

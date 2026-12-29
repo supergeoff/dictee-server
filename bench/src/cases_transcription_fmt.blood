@@ -1,0 +1,221 @@
+/// Les cas des formats de réponse : famille FMT.
+namespace bench
+
+pub fn format_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("FMT", []) { return }
+    fmt_types(mut b)
+    fmt_cues(mut b)
+    fmt_times(mut b)
+    fmt_json(mut b)
+    fmt_speakers(mut b)
+}
+
+/// Transcrit avec la réponse `answer` du moteur, dans le format `format`. `meeting` demande les personnes.
+priv fn shown(mut b: Bench, name: str, move answer: Answer, format: str, meeting: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    b.queue("asr", move answer)
+    let model = if meeting { "dictee-diarize" } else { "dictee" }
+    b.http(transcribe(BOB_KEY, [("model", model.clone()), ("response_format", format.clone())], tone("$name/$format/$model", 1000)))
+}
+
+/// Des mots d'une seconde, mis bout à bout à partir de zéro, sans personne.
+priv fn timed(texts: Vec<str>) -> Answer {
+    let words: Vec<str> = []
+    let i: u64 = 0
+    for t in texts {
+        words.push(wd(t, "$i.0", "${i + 1}.0"))
+        i += 1
+    }
+    said(std.text.join(texts, " "), [seg("", words)])
+}
+
+priv fn two_turns() -> Answer {
+    said(
+        "Bonjour à tous. Salut.",
+        [
+            seg("\"0\"", [wd("Bonjour", "0.0", "0.4"), wd("à", "0.5", "0.6"), wd("tous.", "0.6", "1.2")]),
+            seg("\"1\"", [wd("Salut.", "2.0", "2.5")]),
+        ],
+    )
+}
+
+priv fn markup() -> Answer {
+    said("a<b & c>d \"é\"", [seg("", [wd("a<b", "0.0", "0.5"), wd("&", "0.5", "0.8"), wd("c>d", "0.8", "1.0"), wd("\"é\"", "1.0", "1.5")])])
+}
+
+// FMT-01, FMT-02, FMT-05, FMT-07 et FMT-12 : types, en-têtes et mise en forme du texte et des sous-titres.
+priv fn fmt_types(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    for format in ["json", "text", "srt", "vtt"] {
+        if b.case("FMT-01/$format") { shown(mut b, "FMT-01", two_turns(), format, false) }
+    }
+    if b.case("FMT-01/json-echappements") {
+        shown(mut b, "FMT-01b", said("Été <b> & \"c\" \\ d\ne\tf \u{2028} \u{1} 😀", []), "json", false)
+    }
+    if b.case("FMT-02/json") { shown(mut b, "FMT-02", two_turns(), "json", true) }
+    if b.case("FMT-02/text") { shown(mut b, "FMT-02", two_turns(), "text", true) }
+    if b.case("FMT-05/srt-avec-personnes") { shown(mut b, "FMT-05", two_turns(), "srt", true) }
+    if b.case("FMT-07/vtt-avec-personnes") { shown(mut b, "FMT-07", two_turns(), "vtt", true) }
+    if b.case("FMT-07/vtt-echappe") { shown(mut b, "FMT-07b", markup(), "vtt", false) }
+    if b.case("FMT-07/srt-garde") { shown(mut b, "FMT-07c", markup(), "srt", false) }
+    if b.case("FMT-07/vtt-echappe-avec-personne") { shown(mut b, "FMT-07d", markup(), "vtt", true) }
+    for format in ["text", "srt", "vtt", "json"] {
+        if b.case("FMT-12/$format") { shown(mut b, "FMT-12", silence_answer(), format, false) }
+        if b.case("FMT-12/$format-reunion") { shown(mut b, "FMT-12r", silence_answer(), format, true) }
+    }
+    if b.case("FMT-12/texte-sans-mots") {
+        // Le moteur rend un texte sans aucun mot : les sous-titres sont vides.
+        shown(mut b, "FMT-12m", said("Du texte.", []), "srt", false)
+        shown(mut b, "FMT-12m", said("Du texte.", []), "vtt", false)
+        shown(mut b, "FMT-12m", said("Du texte.", []), "text", true)
+    }
+}
+
+// FMT-03 et FMT-04 : la découpe des sous-titres.
+priv fn fmt_cues(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("FMT-03/fins-de-phrase") {
+        shown(mut b, "FMT-03", timed(["Un", "deux.", "Trois?", "Quatre!", "Cinq…", "Six"]), "srt", false)
+    }
+    if b.case("FMT-03/virgules-et-guillemets") {
+        shown(mut b, "FMT-03b", timed(["Un,", "deux;", "trois:", "quatre.»", "cinq.)", "six"]), "srt", false)
+    }
+    if b.case("FMT-04/sept-secondes") {
+        shown(mut b, "FMT-04", timed(["mot", "mot", "mot", "mot", "mot", "mot", "mot", "mot", "mot", "mot"]), "srt", false)
+    }
+    if b.case("FMT-04/sept-secondes-pile-et-depassees") {
+        let words: Vec<str> = [
+            wd("a", "0.0", "1.0"), wd("b.", "6.0", "7.0"), wd("c", "10.0", "11.0"), wd("d", "16.0", "17.001"),
+            wd("e.", "18.0", "19.0"), wd("f", "102.3", "103.0"), wd("g.", "108.0", "109.3"),
+        ]
+        shown(mut b, "FMT-04b", said("x", [seg("", words)]), "srt", false)
+    }
+    if b.case("FMT-04/flottants-a-la-borne") {
+        // 9.3 - 2.3 dépasse 7 d'une unité de dernière position, 8.2 - 1.2 reste en dessous.
+        let words: Vec<str> = [wd("a", "2.3", "3.0"), wd("b.", "8.0", "9.3"), wd("c", "11.2", "12.0"), wd("d.", "17.0", "18.2")]
+        shown(mut b, "FMT-04c", said("x", [seg("", words)]), "srt", false)
+    }
+    if b.case("FMT-04/84-caracteres") {
+        let words: Vec<str> = [
+            wd("é".repeat(40), "0.0", "0.1"), wd("b".repeat(43), "0.1", "0.2"), wd("c", "0.2", "0.3"),
+            wd("d".repeat(81), "0.3", "0.4"), wd("ee", "0.4", "0.5"),
+        ]
+        shown(mut b, "FMT-04d", said("x", [seg("", words)]), "srt", false)
+    }
+    if b.case("FMT-04/mot-trop-long") {
+        let words: Vec<str> = [
+            wd("avant", "0.0", "0.5"), wd("x".repeat(100), "0.5", "20.0"), wd("fin", "20.0", "20.5"),
+        ]
+        shown(mut b, "FMT-04e", said("x", [seg("", words)]), "srt", false)
+    }
+    let turns = said(
+        "Oui non peut-être",
+        [seg("\"0\"", [wd("Oui", "0.0", "0.5")]), seg("\"1\"", [wd("non", "0.5", "1.0"), wd("peut-être", "1.0", "1.5")])],
+    )
+    if b.case("FMT-04/changement-de-personne") { shown(mut b, "FMT-04f", turns.clone(), "srt", true) }
+    if b.case("FMT-04/sans-segments-pas-de-coupe") { shown(mut b, "FMT-04g", turns, "srt", false) }
+}
+
+// FMT-06 et FMT-10 : arrondis des instants et de la durée.
+priv fn fmt_times(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let words: Vec<str> = [
+        wd("a.", "0.0005", "0.0015"), wd("b.", "0.0025", "0.0035"), wd("c.", "1.0005", "1.2346"),
+        wd("d.", "1.23456", "2.0005"), wd("e.", "2.6755", "59.9995"), wd("f.", "61", "3599.9999"),
+        wd("g.", "3661.5", "3662"), wd("h.", "360000.0", "360001.25"), wd("i.", "-1.5", "-0.0001"),
+        wd("j.", "1e-05", "1.0000001"),
+    ]
+    let answer = said("x", [seg("", words)])
+    if b.case("FMT-06/srt") { shown(mut b, "FMT-06", answer.clone(), "srt", false) }
+    if b.case("FMT-06/vtt") { shown(mut b, "FMT-06", answer.clone(), "vtt", false) }
+    if b.case("FMT-06/srt-mots-sans-personne") {
+        shown(mut b, "FMT-06b", timed(["Un.", "Deux."]), "srt", false)
+    }
+    if b.case("FMT-10/verbose-json") {
+        b.queue("asr", answer.clone())
+        b.http(transcribe(
+            BOB_KEY, [("response_format", "verbose_json"), ("timestamp_granularities[]", "word"), ("timestamp_granularities[]", "segment")],
+            tone("FMT-10", 1000),
+        ))
+    }
+    if b.case("FMT-10/diarized-json") {
+        b.queue("asr", answer)
+        b.http(transcribe(BOB_KEY, [("response_format", "diarized_json")], tone("FMT-10d", 1000)))
+    }
+    if b.case("FMT-10/duree") {
+        // 19753 échantillons à 16 kHz font 1.2345625 s, et 8 échantillons 0.0005 s.
+        for samples in [19753u64, 8, 24, 16000] {
+            let pcm = triangle_pcm(16000, 2000, 3000)
+            let sound = wav_of(pcm.view_of()[0..samples * 2], 16000)
+            b.queue("asr", silence_answer())
+            b.http(transcribe(BOB_KEY, [("response_format", "verbose_json")], sound))
+        }
+    }
+}
+
+// FMT-08, FMT-09 et FMT-11 : les formes JSON.
+priv fn fmt_json(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("FMT-08/mots-seuls") {
+        b.queue("asr", two_turns())
+        b.http(transcribe(
+            BOB_KEY, [("response_format", "verbose_json"), ("timestamp_granularities[]", "word"), ("language", "fr-FR")],
+            tone("FMT-08/mots", 1000),
+        ))
+    }
+    if b.case("FMT-09/segments") { shown(mut b, "FMT-09", two_turns(), "verbose_json", false) }
+    if b.case("FMT-09/segments-de-reunion") { shown(mut b, "FMT-09r", two_turns(), "verbose_json", true) }
+    if b.case("FMT-08/mots-et-segments-de-reunion") {
+        b.queue("asr", two_turns())
+        b.http(transcribe(
+            BOB_KEY,
+            [
+                ("model", "dictee-diarize"), ("response_format", "verbose_json"), ("timestamp_granularities[]", "word"),
+                ("timestamp_granularities[]", "segment"),
+            ],
+            tone("FMT-08/reunion", 1000),
+        ))
+    }
+    if b.case("FMT-11/diarized-json") { shown(mut b, "FMT-11", two_turns(), "diarized_json", false) }
+}
+
+// FMT-13 et FMT-14 : les noms des personnes et leurs segments.
+priv fn fmt_speakers(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("FMT-13/ordre-d-apparition") {
+        let answer = said(
+            "w0 w1 w2 w3",
+            [
+                seg("\"3\"", [wd("w0", "0", "1")]), seg("\"1\"", [wd("w1", "1", "2")]),
+                seg("\"3\"", [wd("w2", "2", "3")]), seg("\"2\"", [wd("w3", "3", "4")]),
+            ],
+        )
+        shown(mut b, "FMT-13", answer, "diarized_json", true)
+    }
+    if b.case("FMT-13/mots-sans-personne") {
+        let answer = said(
+            "w0 w1 w2 w3 w4",
+            [
+                seg("", [wd("w0", "0", "1")]), seg("null", [wd("w1", "1", "2")]), seg("5", [wd("w2", "2", "3")]),
+                seg("", [wd("w3", "3", "4")]), seg("\"B\"", [wd("w4", "4", "5")]),
+            ],
+        )
+        shown(mut b, "FMT-13b", answer, "diarized_json", true)
+    }
+    if b.case("FMT-13/plus-de-26") {
+        let segments: Vec<str> = []
+        for i in 0u64..28 { segments.push(seg("$i", [wd("w$i", "$i", "${i + 1}")])) }
+        shown(mut b, "FMT-13c", said("x", segments), "text", true)
+    }
+    if b.case("FMT-14/regroupement") {
+        let answer = said(
+            "un deux trois quatre",
+            [
+                seg("\"A\"", [wd("un", "0", "1")]), seg("\"A\"", [wd("deux", "1", "2")]),
+                seg("\"B\"", [wd("trois", "2", "3")]), seg("\"A\"", [wd("quatre", "3", "4")]),
+            ],
+        )
+        shown(mut b, "FMT-14", answer, "diarized_json", true)
+    }
+}

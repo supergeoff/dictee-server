@@ -1,0 +1,232 @@
+/// Neutralise ce qui change à chaque passage : identifiants aléatoires, dates, durées mesurées, et les écarts acceptés
+/// par la spec. Le reste est comparé au caractère près.
+namespace bench
+
+pub struct Norm {
+    priv names: Map<str, str>
+    priv counts: Map<str, u64>
+}
+
+pub fn Norm.new() -> Norm {
+    Norm { names: Map.new(), counts: Map.new() }
+}
+
+priv fn is_token_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b == '-'
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// La famille d'un identifiant aléatoire, ou une chaîne vide pour un mot ordinaire.
+priv fn token_family(t: str) -> str {
+    for p in ["trn", "dk", "sess", "event", "_state_oidc"] {
+        if t.starts_with("${p}_") && t.len() >= p.len() + 8 { return p.clone() }
+    }
+    // Un nom écrit à la main, comme `gpt-4o-transcribe-diarize`, n'a pas de majuscule et n'est pas hexadécimal. Un
+    // nombre seul est une valeur du cas.
+    let digits = false
+    let letters = false
+    let upper = false
+    let hex = true
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if is_digit(b) { digits = true } else if b < 'a' || b > 'f' { hex = false }
+        if !is_digit(b) { letters = true }
+        if b >= 'A' && b <= 'Z' { upper = true }
+    }
+    if t.len() >= 22 && digits && letters && (upper || hex) { "jeton" } else { "" }
+}
+
+/// Remplace chaque identifiant aléatoire par un nom stable, numéroté dans l'ordre d'apparition du cas.
+pub fn Norm.tokens(mut n: Norm, s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let from = i
+        while i < s.len() && !is_token_byte(s.byte(i)) { i += 1 }
+        out.push(s[from..i])
+        let start = i
+        while i < s.len() && is_token_byte(s.byte(i)) { i += 1 }
+        if start == i { continue }
+        let token: str = s[start..i].clone()
+        let family = token_family(token)
+        if family == "" {
+            out.push(token)
+            continue
+        }
+        if n.names.lookup(token) is .Some(name) {
+            out.push(name)
+            continue
+        }
+        let count = (n.counts.lookup(family) ?? 0) + 1
+        let name = "<$family $count>"
+        n.counts.insert(family.clone(), count)
+        n.names.insert(move token, name.clone())
+        out.push(name)
+    }
+    out
+}
+
+/// Remplace le nombre qui suit chaque `key` par `mark`.
+pub fn hide_number(s: str, key: str, mark: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (try s.find_from(key, i)).ok() is .Some(at) {
+        let from = at + key.len()
+        let end = from
+        while end < s.len() && is_digit(s.byte(end)) { end += 1 }
+        out.push(s[i..from])
+        if end > from { out.push(mark) }
+        i = end
+    }
+    out.push(s[i..])
+    out
+}
+
+/// Remplace les dates `2026-12-28`, avec leur heure si elles en ont une.
+pub fn hide_dates(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let kept: u64 = 0
+    while i + 10 <= s.len() {
+        let hit = s.byte(i) == '2' && s.byte(i + 1) == '0' && s.byte(i + 4) == '-' && s.byte(i + 7) == '-'
+            && is_digit(s.byte(i + 2)) && is_digit(s.byte(i + 3)) && is_digit(s.byte(i + 5)) && is_digit(s.byte(i + 6))
+            && is_digit(s.byte(i + 8)) && is_digit(s.byte(i + 9))
+        if !hit {
+            i += 1
+            continue
+        }
+        out.push(s[kept..i])
+        i += 10
+        if i + 9 <= s.len() && (s.byte(i) == ' ' || s.byte(i) == 'T') && s.byte(i + 3) == ':' && s.byte(i + 6) == ':' {
+            i += 9
+            while i < s.len() && (is_digit(s.byte(i)) || s.byte(i) == ',' || s.byte(i) == '.') { i += 1 }
+            out.push("<date et heure>")
+        } else {
+            out.push("<date>")
+        }
+        kept = i
+    }
+    out.push(s[kept..])
+    out
+}
+
+/// Retire tout ce qui va de `open` à `close` compris.
+priv fn drop_between(s: str, open: str, close: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (try s.find_from(open, i)).ok() is .Some(at) {
+        out.push(s[i..at])
+        let end = s.find_from(close, at + open.len()) ?? s.len()
+        i = std.num.min(end + close.len(), s.len())
+    }
+    out.push(s[i..])
+    out
+}
+
+/// Retire chaque attribut `prefix…="…"`.
+priv fn drop_attributes(s: str, prefix: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (try s.find_from(prefix, i)).ok() is .Some(at) {
+        out.push(s[i..at])
+        let first = s.find_from("\"", at) ?? s.len()
+        let second = s.find_from("\"", std.num.min(first + 1, s.len())) ?? s.len()
+        i = std.num.min(second + 1, s.len())
+    }
+    out.push(s[i..])
+    out
+}
+
+/// ECA-06 : retire les ajouts de htmx et les espaces entre balises. Le style est résumé par son empreinte.
+/// Le contenu des zones de texte est gardé tel quel : ses espaces et ses sauts de ligne sont des données.
+pub fn norm_html(s: str) -> str {
+    let kept: Vec<str> = []
+    let out = squeeze_html(set_aside_textareas(s, mut kept))
+    for i in 0..kept.len() { out = out.replace("\u{1}$i\u{1}", kept[i]) }
+    out
+}
+
+/// Remplace le contenu de chaque zone de texte par un repère et le range dans `kept`.
+priv fn set_aside_textareas(s: str, mut kept: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (try s.find_from("<textarea", i)).ok() is .Some(at) {
+        let from = (s.find_from(">", at) ?? s.len() - 1) + 1
+        let to = s.find_from("</textarea>", from) ?? s.len()
+        out.push(s[i..from])
+        out.push("\u{1}${kept.len()}\u{1}")
+        kept.push(s[from..to].clone())
+        i = to
+    }
+    out.push(s[i..])
+    out
+}
+
+priv fn squeeze_html(s: str) -> str {
+    let plain = drop_between(drop_between(s, "<script", "</script>"), "<meta name=\"htmx-config\"", ">")
+    plain = drop_attributes(plain, " hx-")
+    let from = plain.find("<style>") ?? 0
+    let to = plain.find("</style>") ?? 0
+    if from < to {
+        let style: str = plain[from + 7..to].trim()
+        let sum = std.hash.crc32(std.bytes.of_str(style))
+        let rest: str = plain[to..].clone()
+        plain = "${plain[0..from + 7]}empreinte $sum$rest"
+    }
+    let out = ""
+    let gap = false
+    for i in 0..plain.len() {
+        let b = plain.byte(i)
+        if b == '\n' || b == ' ' {
+            gap = true
+            continue
+        }
+        if gap {
+            let last: u8 = if out.is_empty() { '>' } else { out.byte(out.len() - 1) }
+            if last == '>' && b == '<' { out.push("\n") } else { out.push(" ") }
+            gap = false
+        } else if b == '<' && !out.is_empty() && out.byte(out.len() - 1) == '>' {
+            out.push("\n")
+        }
+        push_raw(mut out, plain, i)
+    }
+    out
+}
+
+/// Ajoute l'octet `i` de `s` ; un caractère de plusieurs octets part en entier avec son premier octet.
+priv fn push_raw(mut out: str, s: str, i: u64) {
+    let b = s.byte(i)
+    if b < 128 {
+        out.push_byte(b)
+        return
+    }
+    if !s.is_char_boundary(i) { return }
+    let end = i + 1
+    while end < s.len() && !s.is_char_boundary(end) { end += 1 }
+    out.push(s[i..end])
+}
+
+/// ECA-06 : la CSP de la version Blood autorise en plus le script servi par dictee et ses requêtes.
+pub fn norm_csp(s: str) -> str {
+    s.replace(" script-src 'self';", "").replace(" connect-src 'self';", "")
+}
+
+/// Le texte d'une réponse ou d'un message, une fois neutralisé.
+pub fn Norm.text(mut n: Norm, s: str) -> str {
+    let t = hide_dates(s)
+    for key in ["created_at", "completed_at", "expires_at"] {
+        t = hide_number(t, "\"$key\":", "<instant>")
+        t = hide_number(t, "\"$key\": ", "<instant>")
+    }
+    n.tokens(t)
+}
+
+/// Une ligne de journal, une fois neutralisée.
+pub fn Norm.log(mut n: Norm, s: str) -> str {
+    let t = s.clone()
+    for key in ["engine_ms=", "llm_ms=", "first_ms="] { t = hide_number(t, key, "<durée>") }
+    n.text(t)
+}

@@ -1,0 +1,29 @@
+> POST /v1/audio/speech {"input": "Bonjour.", "voice": "zoé", "response_format": "pcm"}
+< 502
+< content-length: 126
+< content-type: application/json
+{"error":{"message":"The speech engine did not answer correctly.","type":"server_error","param":null,"code":"upstream_error"}}
+> POST /v1/audio/speech {"input": "Bonjour.", "voice": "zoé", "response_format": "pcm"}
+< 502
+< content-length: 126
+< content-type: application/json
+{"error":{"message":"The speech engine did not answer correctly.","type":"server_error","param":null,"code":"upstream_error"}}
+> POST /v1/audio/speech {"input": "Bonjour.", "voice": "zoé", "response_format": "pcm"}
+< 200
+< content-type: audio/pcm
+< transfer-encoding: chunked
+(pcm, 3 dixièmes de seconde)
+> POST /v1/audio/speech {"input": "Bonjour.", "voice": "zoé", "response_format": "pcm"}
+< 200
+< content-type: audio/pcm
+< transfer-encoding: chunked
+(pcm, 3 dixièmes de seconde)
+reçu tts GET /v1/audio/voices auth=[] type=[] 
+reçu tts GET /v1/audio/voices auth=[] type=[] 
+reçu tts GET /v1/audio/voices auth=[] type=[] 
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"Bonjour.","voice":"Zoé","response_format":"pcm"}
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"Bonjour.","voice":"Zoé","response_format":"pcm"}
+journal <date et heure> INFO dictee user=2 route=speech model=- chars=8 sentences=1 voice=- format=pcm first_ms=- engine_ms=<durée> status=502
+journal <date et heure> INFO dictee user=2 route=speech model=- chars=8 sentences=1 voice=- format=pcm first_ms=- engine_ms=<durée> status=502
+journal <date et heure> INFO dictee user=2 route=speech model=- chars=8 sentences=1 voice=Zoé format=pcm first_ms=<durée> engine_ms=<durée> status=200
+journal <date et heure> INFO dictee user=2 route=speech model=- chars=8 sentences=1 voice=Zoé format=pcm first_ms=<durée> engine_ms=<durée> status=200

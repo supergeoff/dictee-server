@@ -1,0 +1,189 @@
+namespace dictee
+
+/// Les deltas d'une suite de textes partiels (`~texte`) et de phrases finales, puis le nombre de contradictions.
+fn tr_deltas(items: Vec<str>) -> str {
+    let feed = DeltaFeed {}
+    let sent: Vec<str> = []
+    for item in items {
+        let delta: Option<str> = if item.starts_with("~") {
+            feed_partial(mut feed, item[1..].clone())
+        } else {
+            let raw = py_strip(item)
+            feed_final(mut feed, raw, raw)
+        }
+        if delta is .Some(d) { sent.push("[${d}]") }
+    }
+    "${std.text.join(sent, "")} ${feed.mismatches}"
+}
+
+test "SSE-03 : chaque texte partiel part, puis le reste de sa phrase finale" {
+    assert tr_deltas(["Bonjour à tous.", "Salut."]) == "[Bonjour à tous.][ Salut.] 0"
+    assert tr_deltas(["~Bonjour", "~ à", "Bonjour à tous.", "~Sa", "Salut."]) == "[Bonjour][ à][ tous.][ Sa][lut.] 0"
+    // Les partiels disaient déjà toute la phrase.
+    assert tr_deltas(["~Bonjour à ", "~tous.", "Bonjour à tous.", "~Salut.", "Salut."])
+        == "[Bonjour à ][tous.][ Salut.] 0"
+}
+
+test "SSE-04 et LOG-07 : une phrase qui contredit les deltas n'ajoute rien, et aucune espace ne double" {
+    assert tr_deltas(["~Bonjour", "Salut tout le monde.", "~Sa", "Salut."]) == "[Bonjour][ Sa][lut.] 1"
+    assert tr_deltas(["~Bonjour", "Salut tout le monde.", "~Sal", "Au revoir."]) == "[Bonjour][ Sal] 2"
+    assert tr_deltas(["~Bonjour", ""]) == "[Bonjour] 1"
+    assert tr_deltas(["~  ", "~ Bonjour", "Bonjour à tous.", "~  Salut", "~.", "Salut."])
+        == "[Bonjour][ à tous.][ Salut][.] 0"
+    assert tr_deltas(["", "~", "~Bonjour", "Bonjour à tous.", "  ", "Salut."]) == "[Bonjour][ à tous.][ Salut.] 0"
+}
+
+test "SSE-05 : le glossaire corrige la phrase sans partiel, et le reste après des partiels vient du texte du moteur" {
+    let feed = DeltaFeed {}
+    assert feed_final(mut feed, "némotron ici", "Nemotron ici") == .Some("Nemotron ici")
+    assert feed_partial(mut feed, "némo") == .Some(" némo")
+    assert feed_final(mut feed, "némotron là", "Nemotron là") == .Some("tron là")
+    assert feed.mismatches == 0
+}
+
+test "LOG-01 : les champs inconnus valent des tirets, et un compte de zéro contradiction s'écrit" {
+    let trace = Trace {}
+    assert trace_line(trace)
+        == "user=- route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=500 task=-"
+    let full = Trace {
+        status: 200, user: "3", model: "dictee", mode: "raw", audio_s: .Some(3.04), engine_ms: .Some(12),
+        llm_ms: .Some(7), decision: "cleaned", mismatch: .Some(0), task: "trn_x",
+    }
+    assert trace_line(full)
+        == "user=3 route=transcriptions model=dictee mode=raw audio_s=3.0 engine_ms=12 llm_ms=7 decision=cleaned mismatch=0 status=200 task=trn_x"
+}
+
+test "LOG-06 : une valeur du client tient sur une ligne" {
+    assert loggable("a b\nc=d") == "a?b?c?d"
+    assert loggable("modèle-é_1.0:x/y") == "modèle-é_1.0:x/y"
+    assert loggable("") == "-"
+    assert py_len(loggable("é".repeat(80))) == 64
+}
+
+fn tr_task(status: Status, code: Option<str>) -> Task {
+    Task {
+        id: "trn_x", owner: .None, model: "dictee",
+        params: TaskParams { language: "fr", mode: .Raw, glossary: [], instructions: .None },
+        response_format: "text", granularities: ["segment"], upload_sha256: "ab", status, error_code: code.clone(),
+        error_message: .Some("boom"), duration: 1.23456, progress: 0.66666, cuts: .None,
+        result: .Some(TaskResult {
+            text: "Bonjour.", words: [], segments: .None, duration: 1.23456, language: "fr",
+        }),
+        attempts: 1, created_at: 100, started_at: .None, completed_at: .None, expires_at: .None,
+    }
+}
+
+fn tr_failure(status: Status, code: Option<str>) -> str {
+    let e = task_error(tr_task(status, code))
+    "${e.status} ${e.kind} ${e.code ?? "-"}"
+}
+
+test "TSK-09 : chaque fin sans résultat a son erreur" {
+    assert tr_failure(.Failed, .Some("overloaded")) == "429 rate_limit_error overloaded"
+    assert tr_failure(.Failed, .Some("upstream_error")) == "502 server_error upstream_error"
+    assert tr_failure(.Failed, .Some("interrupted")) == "500 server_error interrupted"
+    assert tr_failure(.Failed, .Some("server_error")) == "500 server_error server_error"
+    assert tr_failure(.Cancelled, .None) == "409 invalid_request_error task_cancelled"
+}
+
+fn tr_object(status: Status, code: Option<str>) -> str {
+    let body: Option<J> = try task_object(tr_task(status, code))
+    dump(body ?? .Null, .Reply)
+}
+
+test "TSK-01 à TSK-03 : l'objet tâche, arrondi, avec sa sortie ou son erreur" {
+    assert tr_object(.Completed, .None)
+        == "{\"id\":\"trn_x\",\"object\":\"audio.transcription.task\",\"status\":\"completed\",\"model\":\"dictee\",\"created_at\":100,\"completed_at\":null,\"expires_at\":null,\"duration\":1.235,\"progress\":0.667,\"error\":null,\"output\":\"Bonjour.\"}"
+    assert tr_object(.Failed, .Some("overloaded")).contains("\"error\":{\"code\":\"overloaded\",\"message\":\"boom\"},\"output\":null")
+    assert tr_object(.InProgress, .None).contains("\"error\":null,\"output\":null")
+}
+
+fn tr_count() -> u64 needs { Tasks } {
+    let ids: Option<Vec<str>> = try Tasks.known_ids()
+    match ids {
+        .Some(found) => found.len(),
+        .None => 0,
+    }
+}
+
+bundle TrHost = {
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Dns.Live, http.DnsLookup,
+    std.tasks.PoolTasks,
+}
+
+/// Accepte une connexion et répond à sa requête.
+fn tr_serve_one(listener: std.os.Fd, app: App) needs { World } {
+    let .Ok(fd) = move try std.sys.Net.accept(listener) else { return }
+    let .Some(c) = move Conn.open(move fd, std.bytes.Bytes.new()) else { return }
+    if first_request(mut c) is .Some(request) {
+        let _ = try answer(mut c, request, app)
+    }
+    c.close()
+}
+
+/// Envoie une seconde de silence avec les champs donnés à la route, et rend « statut corps ».
+fn tr_send(listener: std.os.Fd, app: App, fields: Vec<(str, str)>) -> str needs { World } {
+    let body = std.bytes.Bytes.new()
+    for f in fields {
+        body.push_str("--b\r\ncontent-disposition: form-data; name=\"${f.0}\"\r\n\r\n${f.1}\r\n")
+    }
+    body.push_str("--b\r\ncontent-disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n")
+    body.push_bytes(wav_header(32000).view_of())
+    for _ in 0..32000 { body.push_byte(0) }
+    body.push_str("\r\n--b--\r\n")
+    let port: u16 = std.sys.Net.local_port(listener) ?? 0
+    let call = Call {
+        method: "POST",
+        url: "http://127.0.0.1:$port/v1/audio/transcriptions",
+        headers: [("authorization", "Bearer x"), ("content-type", "multipart/form-data; boundary=b")],
+        body: [.Bytes(std.bytes.Bytes.into_vec(move body))],
+        idle_s: .Some(10.0),
+    }
+    scope {
+        let serving = fork { tr_serve_one(listener, app) }
+        let got: Option<Answer> = try exchange(call)
+        std.tasks.Task.join_ok(move serving)
+        match got {
+            .Some(a) => "${a.status} ${std.text.from_utf8_lossy(a.body)}",
+            .None => "no answer",
+        }
+    }
+}
+
+test "TSK-09 et SSE-08 : un moteur saturé donne 429 à la requête qui attend comme au flux, qui ne crée pas de tâche" {
+    provide { TrHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-route")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide {
+            Store.File(settings.db_path), RnFake, WebCache.Memory,
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+        } {
+            let any: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(2130706433), port: 0 }
+            let listener = std.sys.Net.listen(any, .{ backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let app = App.new(settings, dir.path(), rn_tuning())
+            scope {
+                let working = fork { app.runner.serve() }
+                RnControl.says(["!overloaded"])
+                let waited = tr_send(listener, app, [])
+                assert waited.starts_with("429 ") && waited.contains("\"code\":\"overloaded\"")
+                let tasks = tr_count()
+                let streamed = tr_send(listener, app, [("stream", "true")])
+                assert streamed.starts_with("429 ") && streamed.contains("\"code\":\"overloaded\"")
+                assert tr_count() == tasks
+                app.runner.stop()
+                std.tasks.Task.cancel(move working)
+            }
+            app.close()
+        }
+    }
+}
+
+test "LOG-10 et LOG-07 : une requête sans statut fixé est journalisée 500, et les contradictions se comptent" {
+    assert trace_line(Trace {}) == "user=- route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=500 task=-"
+    assert trace_line(Trace { mismatch: .Some(2), status: 200, audio_s: .Some(3.04) })
+        == "user=- route=transcriptions model=- mode=- audio_s=3.0 engine_ms=- llm_ms=- decision=- mismatch=2 status=200 task=-"
+}

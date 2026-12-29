@@ -1,0 +1,262 @@
+/// La réponse à `POST /v1/realtime/calls`, la négociation WebRTC d'un appel.
+///
+/// Ni le relais ni speech-to-speech ne font de média WebRTC. Les applications OpenCode l'essaient pourtant d'abord, et ne
+/// passent en WebSocket que si la connexion WebRTC échoue, jamais sur un refus du serveur. Le relais répond donc à l'offre
+/// par une SDP sans correspondant joignable (port 9 sur 127.0.0.1), et l'appel arrive ensuite en WebSocket.
+namespace gate
+
+pub const CALLS_PATH: str = "/v1/realtime/calls"
+/// La taille du corps, au plus.
+pub const MAX_OFFER: u64 = 1_048_576
+const MAX_BOUNDARY: u64 = 70
+/// La longueur d'un en-tête de partie, au plus.
+const MAX_PART_HEADER: u64 = 8190
+const TOKEN_LETTERS: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+/// Les attributs de l'offre repris dans la réponse, dans cet ordre.
+const KEPT: [str; 5] = ["a=rtcp-fb:", "a=fmtp:", "a=rtpmap:", "a=rtcp-mux", "a=rtcp-rsize"]
+
+/// Construit la réponse à une offre. Chaque section `m=` est reprise, avec des valeurs ICE et une empreinte tirées au sort.
+/// Rend `None` si l'offre n'a aucune section.
+pub fn sdp_answer(offer: str) -> Option<str> needs { std.sys.Random } {
+    let sections: Vec<Vec<str>> = []
+    for line in offer.replace("\r\n", "\n").split("\n") {
+        if line.starts_with("m=") {
+            sections.push([line.clone()])
+        } else if sections.len() > 0 {
+            sections[sections.len() - 1].push(line.clone())
+        }
+    }
+    if sections.is_empty() { return .None }
+    let mids: Vec<str> = []
+    for section in sections {
+        let mid = attribute(section, "a=mid:")
+        mids.push(if mid == "" { "${mids.len() + 1}" } else { mid })
+    }
+    let lines: Vec<str> = [
+        "v=0", "o=- 0 0 IN IP4 127.0.0.1", "s=-", "t=0 0", "a=group:BUNDLE ${std.text.join(mids, " ")}",
+        "a=msid-semantic: WMS",
+    ]
+    let print = fingerprint()
+    for i in 0..sections.len() { answer_section(sections[i], mids[i], print, mut lines) }
+    lines.push("")
+    .Some(std.text.join(lines, "\r\n"))
+}
+
+fn answer_section(section: Vec<str>, mid: str, print: str, mut lines: Vec<str>) needs { std.sys.Random } {
+    let parts: Vec<str> = []
+    let media = section[0][2..].clone()
+    for part in media.split(" ") { parts.push(part.clone()) }
+    let audio = parts[0] == "audio"
+    let data = parts[0] == "application"
+    if data {
+        lines.push("m=application 9 DTLS/SCTP 5000")
+    } else {
+        // Le port de l'offre, `parts[1]`, laisse sa place au port 9.
+        let line = "m=${parts[0]} 9"
+        for i in 2..parts.len() { line.push(" ${parts[i]}") }
+        lines.push(std.text.trim_end(line).clone())
+    }
+    lines.push("c=IN IP4 127.0.0.1")
+    if audio { lines.push("a=rtcp:9 IN IP4 127.0.0.1") }
+    lines.push("a=candidate:1 1 udp 2113937151 127.0.0.1 9 typ host")
+    lines.push("a=ice-ufrag:${random_token(8)}")
+    lines.push("a=ice-pwd:${random_token(22)}")
+    lines.push("a=ice-options:trickle")
+    lines.push("a=fingerprint:sha-256 $print")
+    lines.push("a=setup:active")
+    lines.push("a=mid:$mid")
+    if audio { lines.push("a=recvonly") }
+    if data {
+        lines.push("a=sctp-port:5000")
+        lines.push("a=max-message-size:262144")
+    }
+    for prefix in KEPT {
+        for line in section { if line.starts_with(prefix) { lines.push(line.clone()) } }
+    }
+}
+
+/// La suite de la première ligne qui commence par `prefix`, vide si aucune ne le fait.
+fn attribute(section: Vec<str>, prefix: str) -> str {
+    for line in section { if line.starts_with(prefix) { return line[prefix.len()..].clone() } }
+    ""
+}
+
+fn random_token(size: u64) -> str needs { std.sys.Random } {
+    let out = ""
+    while out.len() < size {
+        for b in std.sys.Random.bytes(size) ?? [] {
+            // Au-delà de 247, les premières lettres sortiraient plus souvent.
+            if b < 248 && out.len() < size {
+                let at = (b % 62).to_u64()
+                out.push(TOKEN_LETTERS[at..at + 1])
+            }
+        }
+    }
+    out
+}
+
+/// 32 octets au hasard, sous la forme d'une empreinte SHA-256.
+fn fingerprint() -> str needs { std.sys.Random } {
+    let pairs: Vec<str> = []
+    let hex = std.enc.hex_str(std.sys.Random.bytes(32) ?? []).upper()
+    for i in 0..hex.len() / 2 { pairs.push(hex[i * 2..i * 2 + 2].clone()) }
+    std.text.join(pairs, ":")
+}
+
+/// L'offre du formulaire `body`, son premier champ `sdp`. Rend `None` si le formulaire est mal formé, ou si ce champ
+/// manque ou n'est pas du texte.
+pub fn offer_of(kind: str, body: [u8]) -> Option<str> {
+    let end = kind.find(";") ?? kind.len()
+    match std.text.trim(kind[0..end]).lower() {
+        "application/x-www-form-urlencoded" => {
+            let text = (try std.text.from_utf8(body.to_vec())).ok() ?? return .None
+            for pair in std.text.trim_end(text).split("&") {
+                let equal = pair.find("=") ?? pair.len()
+                if decoded(pair[0..equal]) == "sdp" { return .Some(decoded(pair[std.num.min(equal + 1, pair.len())..])) }
+            }
+            .None
+        },
+        "multipart/form-data" => {
+            let boundary = option(kind, "boundary")
+            if boundary == "" || boundary.len() > MAX_BOUNDARY { return .None }
+            part_offer(body, std.bytes.of_str("--$boundary"))
+        },
+        _ => .None,
+    }
+}
+
+/// Décode les `%XX` et les `+` d'un formulaire. Un `%` mal formé reste tel quel.
+fn decoded(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '%' && i + 2 < text.len() {
+            let high = hex_value(text.byte(i + 1))
+            let low = hex_value(text.byte(i + 2))
+            if high < 16 && low < 16 {
+                out.push_byte(high * 16 + low)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(if b == '+' { ' ' } else { b })
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn hex_value(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10 }
+    16
+}
+
+/// Le paramètre `name` d'un en-tête `valeur; name=…; name="…"`, vide s'il manque.
+fn option(header: str, name: str) -> str {
+    let rest = header[header.find(";") ?? header.len()..].clone()
+    while rest.starts_with(";") {
+        let equal = rest.find("=") ?? return ""
+        let found = std.text.trim(rest[1..equal]).lower()
+        let after = std.text.trim_start(rest[equal + 1..]).clone()
+        let value = ""
+        if after.starts_with("\"") {
+            let i: u64 = 1
+            let bytes = std.bytes.Bytes.new()
+            while i < after.len() && after.byte(i) != '"' {
+                if after.byte(i) == '\\' && i + 1 < after.len() { i += 1 }
+                bytes.push_byte(after.byte(i))
+                i += 1
+            }
+            value = std.text.from_utf8_lossy(bytes)
+            after = after[std.num.min(i + 1, after.len())..].clone()
+        } else {
+            value = std.text.trim(after[0..after.find(";") ?? after.len()]).clone()
+        }
+        if found == name { return value }
+        rest = after[after.find(";") ?? after.len()..].clone()
+    }
+    ""
+}
+
+/// Le premier champ `sdp` d'un corps en parties. Toutes les parties se lisent : une seule mal formée refuse le tout.
+fn part_offer(body: [u8], mark: Vec<u8>) -> Option<str> {
+    let at: u64 = 0
+    // Ce qui précède la première frontière ne compte pas.
+    loop {
+        if at >= body.len { return .None }
+        let end = line_end(body, at)
+        let line = body[at..text_end(body, at, end)]
+        at = end
+        if is_last(line, mark) { return .None }
+        if std.bytes.eq(line, mark) { break }
+    }
+    let found: Option<str> = .None
+    let first = true
+    loop {
+        let disposition = ""
+        let kind = ""
+        loop {
+            if at >= body.len { return .None }
+            let end = line_end(body, at)
+            if end - at > MAX_PART_HEADER { return .None }
+            let line = std.text.from_utf8_lossy(body[at..text_end(body, at, end)])
+            at = end
+            if line == "" { break }
+            let colon = line.find(":") ?? return .None
+            let value = std.text.trim(line[colon + 1..]).clone()
+            match line[0..colon].lower() {
+                "content-disposition" => disposition = value,
+                "content-type" => kind = value,
+                _ => {},
+            }
+        }
+        // Le contenu va jusqu'à la fin de ligne qui précède la frontière suivante.
+        let start = at
+        let stop = at
+        let last = false
+        loop {
+            if at >= body.len { return .None }
+            let end = line_end(body, at)
+            let line = body[at..text_end(body, at, end)]
+            last = is_last(line, mark)
+            if last || std.bytes.eq(line, mark) {
+                stop = at
+                at = end
+                break
+            }
+            at = end
+        }
+        let name = option(disposition, "name")
+        if name == "" { return .None }
+        if name == "sdp" && first {
+            first = false
+            let plain = kind == "" || kind.starts_with("text/")
+            if option(disposition, "filename") == "" && option(disposition, "filename*") == "" && plain {
+                let content = body[start..stop]
+                if std.bytes.ends_with(content, b"\n") { content = content[0..content.len - 1] }
+                if std.bytes.ends_with(content, b"\r") { content = content[0..content.len - 1] }
+                found = .Some((try std.text.from_utf8(content.to_vec())).ok() ?? return .None)
+            }
+        }
+        if last { return found }
+    }
+}
+
+/// La fin de la ligne qui commence en `at`, saut de ligne compris.
+fn line_end(body: [u8], at: u64) -> u64 {
+    std.num.min(std.bytes.find_byte(body, at, body.len, '\n') + 1, body.len)
+}
+
+/// La fin de la ligne `at..end` sans ses blancs de fin.
+fn text_end(body: [u8], at: u64, end: u64) -> u64 {
+    let n = end
+    while n > at && (body[n - 1] == ' ' || body[n - 1] == '\r' || body[n - 1] == '\n' || body[n - 1] == '\t') { n -= 1 }
+    n
+}
+
+/// Vrai pour la frontière qui termine le corps.
+fn is_last(line: [u8], mark: Vec<u8>) -> bool {
+    line.len == mark.len() + 2 && std.bytes.starts_with(line, mark) && std.bytes.ends_with(line, b"--")
+}

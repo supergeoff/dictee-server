@@ -1,0 +1,68 @@
+/// Choix du traitement d'une transcription d'après le modèle et le format demandés, et codes de langue.
+namespace dictee
+
+/// Les modèles que l'API publie : texte brut, texte reformulé, personnes marquées.
+pub const MODELS: [str; 3] = ["dictee", "dictee-clean", "dictee-diarize"]
+
+/// Erreur 400 d'un format de réponse inconnu, partagée par `resolve_mode` et le rendu.
+pub fn unsupported_format(response_format: str) -> ApiError {
+    ApiError {
+        status: 400,
+        message: "Unsupported response_format '$response_format'. Use one of: json, text, srt, vtt, verbose_json, diarized_json.",
+        param: .Some("response_format"),
+    }
+}
+
+/// Désigne le traitement d'une transcription. Le format `diarized_json` et les modèles de séparation donnent les
+/// personnes, `dictee-clean` reformule en `json` et `text` seulement, et tout autre modèle donne le texte brut.
+pub fn resolve_mode(model: str, response_format: str) -> Mode fails { ApiError } {
+    match response_format {
+        "json" | "text" | "srt" | "vtt" | "verbose_json" | "diarized_json" => {},
+        _ => { fail unsupported_format(response_format) },
+    }
+    if response_format == "diarized_json" || model == "dictee-diarize" || model == "gpt-4o-transcribe-diarize" {
+        return .Diarize
+    }
+    if model == "dictee-clean" && (response_format == "json" || response_format == "text") { return .Clean }
+    .Raw
+}
+
+/// Vrai pour une langue absente, vide ou `auto` : aucune n'est imposée au moteur.
+pub fn is_auto_language(code: Option<str>) -> bool {
+    let .Some(c) = code else { return true }
+    c.is_empty() || std.text.lower(c) == "auto"
+}
+
+/// La langue en minuscules d'un code `fr` ou `fr-FR`.
+fn primary_language(code: str) -> str fails { ApiError } {
+    let regional = code.len() == 5 && code.byte(2) == '-' && ascii_letters(code, 3)
+    if (code.len() == 2 || regional) && ascii_letters(code, 0) { return std.text.lower(code[0..2].clone()) }
+    fail ApiError {
+        status: 400,
+        message: "Unsupported language '$code'. Send an ISO-639-1 code such as 'fr' or 'en', or 'auto'.",
+        param: .Some("language"),
+    }
+}
+
+/// Vrai si les deux octets à partir de `at` sont des lettres ASCII.
+fn ascii_letters(s: str, at: u64) -> bool {
+    for i in at..at + 2 {
+        let b = s.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z') { return false }
+    }
+    true
+}
+
+/// Le code de langue qu'un moteur reçoit : `fr-FR` donne `fr`, une langue absente ou `auto` donne `auto`.
+pub fn to_engine_language(code: Option<str>) -> str fails { ApiError } {
+    if is_auto_language(code) { return "auto" }
+    primary_language(code ?? "")?
+}
+
+/// Le code ISO-639-1 qu'une réponse annonce : une langue absente, `auto` ou `und` donne `und`.
+pub fn to_iso_language(code: Option<str>) -> str fails { ApiError } {
+    if is_auto_language(code) { return "und" }
+    let c: str = code ?? ""
+    if std.text.lower(c) == "und" { return "und" }
+    primary_language(c)?
+}

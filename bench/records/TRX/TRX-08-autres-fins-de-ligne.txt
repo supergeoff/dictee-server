@@ -1,0 +1,18 @@
+> POST /v1/audio/transcriptions {prompt=(1002 octets), file=essai.wav 16044 octets}
+< 400
+< content-length: 147
+< content-type: application/json
+{"error":{"message":"prompt is limited to 20000 characters and 500 lines.","type":"invalid_request_error","param":"prompt","code":"invalid_value"}}
+> POST /v1/audio/transcriptions {prompt=(2004 octets), file=essai.wav 16044 octets}
+< 400
+< content-length: 147
+< content-type: application/json
+{"error":{"message":"prompt is limited to 20000 characters and 500 lines.","type":"invalid_request_error","param":"prompt","code":"invalid_value"}}
+> POST /v1/audio/transcriptions {prompt=(1002 octets), file=essai.wav 16044 octets}
+< 400
+< content-length: 147
+< content-type: application/json
+{"error":{"message":"prompt is limited to 20000 characters and 500 lines.","type":"invalid_request_error","param":"prompt","code":"invalid_value"}}
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-

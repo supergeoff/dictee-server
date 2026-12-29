@@ -1,0 +1,114 @@
+/// La dictée en direct sur `/v1/realtime`.
+namespace tools
+
+const LIVE_DELTA: str = "conversation.item.input_audio_transcription.delta"
+const LIVE_COMPLETED: str = "conversation.item.input_audio_transcription.completed"
+
+/// La connexion et les événements reçus, avec leur instant.
+pub struct RunLive {
+    pub ws: http.WsConn
+    pub seen: Vec<(u64, std.json.Value)> = []
+}
+
+/// Les types des événements reçus depuis l'instant `since`, écrits comme une liste.
+pub fn run_kinds(seen: [(u64, std.json.Value)], since: u64) -> str {
+    let kinds: Vec<str> = []
+    for event in seen {
+        if event.0 >= since { kinds.push(py_repr(text_field(event.1, "type") ?? "?")) }
+    }
+    "[${std.text.join(kinds, ", ")}]"
+}
+
+/// Attend un événement de type `kind` ; rend son indice, ou `None` après `seconds`. Un événement `error` ou la fermeture
+/// de la connexion font échouer le contrôle.
+fn run_wait(mut live: RunLive, kind: str, seconds: u64) -> Option<u64> needs { RunWorld } fails { RunFail } {
+    let deadline = std.sys.Clock.now() + seconds * 1_000_000_000
+    while std.sys.Clock.now() < deadline {
+        match read_message(mut live.ws, deadline) {
+            .Text(text) => {
+                let .Some(event) = parse_json(text) else {
+                    fail RunFail { message: "connexion fermée avant $kind ; reçus : ${run_kinds(live.seen.view_of(), 0)}" }
+                }
+                let got = kind_of(event)
+                let problem = match sub(event, "error") {
+                    .Null => "None",
+                    other => py_dumps(other),
+                }
+                live.seen.push((std.sys.Clock.now(), move event))
+                run_expect(got != "error", "événement error avant $kind : $problem")?
+                if got == kind { return .Some(live.seen.len() - 1) }
+            },
+            .Closed(_) => fail RunFail { message: "connexion fermée avant $kind ; reçus : ${run_kinds(live.seen.view_of(), 0)}" },
+            .Quiet => return .None,
+        }
+    }
+    .None
+}
+
+fn run_send(mut live: RunLive, event: str) needs { RunWorld } fails { RunFail } {
+    let deadline = std.sys.Clock.now() + 30_000_000_000
+    run_expect((try live.ws.send_text(event, deadline)) is .Ok(_), "ConnectionClosedError : envoi impossible")?
+}
+
+fn run_append(mut live: RunLive, pcm: [u8]) needs { RunWorld } fails { RunFail } {
+    run_send(mut live, "{\"type\":\"input_audio_buffer.append\",\"audio\":\"${std.enc.base64_str(pcm, .Standard)}\"}")?
+}
+
+/// Une dictée en direct sur la première phrase du dialogue : une seconde d'audio vidée par `clear`, confirmée par
+/// `cleared`, puis la phrase entière et un `commit`, dont le texte final doit contenir les mots attendus.
+pub fn check_live(state: RunState) -> str needs { RunWorld } fails { RunFail } {
+    let url = "ws://$RUN_HOST:$RUN_PORT/v1/realtime?intent=transcription"
+    let ws = match move try dial_socket(url, run_auth(state.key)) {
+        .Ok(ws) => move ws,
+        .Err(e) => fail RunFail { message: "${e.kind} : ${e.detail}" },
+    }
+    let live = RunLive { ws }
+    let outcome = try run_dictation(mut live, state.phrases[0].view_of())
+    let RunLive { ws: socket, .. } = move live
+    socket.close(http.WsClose.normal(), 1000)
+    match move outcome {
+        .Ok(detail) => detail.clone(),
+        .Err(e) => fail RunFail { message: e.message.clone() },
+    }
+}
+
+fn run_dictation(mut live: RunLive, pcm: [u8]) -> str needs { RunWorld } fails { RunFail } {
+    let created = run_wait(mut live, "session.created", 10)?
+    run_expect(created is .Some(_), "pas de session.created ; reçus : ${run_kinds(live.seen.view_of(), 0)}")?
+    run_send(mut live, "{\"type\":\"session.update\",\"session\":{\"type\":\"transcription\",\"audio\":{\"input\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":$SPEECH_RATE},\"turn_detection\":null}}}}")?
+    let updated = run_wait(mut live, "session.updated", 10)?
+    run_expect(updated is .Some(_), "pas de session.updated ; reçus : ${run_kinds(live.seen.view_of(), 0)}")?
+
+    run_append(mut live, pcm[0..std.num.min(pcm.len, SPEECH_RATE * 2)])?
+    let sent_clear = std.sys.Clock.now()
+    run_send(mut live, "{\"type\":\"input_audio_buffer.clear\"}")?
+    let .Some(cleared) = run_wait(mut live, "input_audio_buffer.cleared", 5)? else {
+        fail RunFail {
+            message: "pas de input_audio_buffer.cleared 5 s après clear ; reçus depuis clear : ${run_kinds(live.seen.view_of(), sent_clear)}",
+        }
+    }
+    let clear_ms = fixed((live.seen[cleared].0 - sent_clear).to_f64() / 1e6, 0)
+    run_note("clear : cleared $clear_ms ms après l'envoi, événements reçus depuis clear ${run_kinds(live.seen.view_of(), sent_clear)}")
+
+    // Des trames d'une demi-seconde.
+    let frame = SPEECH_RATE
+    let sent_audio = std.sys.Clock.now()
+    let start: u64 = 0
+    while start < pcm.len {
+        run_append(mut live, pcm[start..std.num.min(pcm.len, start + frame)])?
+        start += frame
+    }
+    run_send(mut live, "{\"type\":\"input_audio_buffer.commit\"}")?
+    let .Some(completed) = run_wait(mut live, LIVE_COMPLETED, 60)? else {
+        fail RunFail { message: "pas de $LIVE_COMPLETED en 60 s ; reçus : ${run_kinds(live.seen.view_of(), sent_audio)}" }
+    }
+    let transcript = text_field(live.seen[completed].1, "transcript") ?? ""
+    run_note("dictée en direct : $transcript")
+    let deltas: u64 = 0
+    for event in live.seen {
+        if event.0 >= sent_audio && kind_of(event.1) == LIVE_DELTA { deltas += 1 }
+    }
+    let detail = run_check_words(run_words(PHRASE_1).view_of(), transcript)?
+    let after = (live.seen[completed].0 - sent_audio).to_f64() / 1e9
+    "clear confirmé par cleared en $clear_ms ms ; $deltas deltas puis le texte final ${fixed(after, 1)} s après le début de l'audio, $detail"
+}

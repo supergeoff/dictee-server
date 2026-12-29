@@ -1,0 +1,91 @@
+namespace dictee
+
+/// Le glossaire lu, une entrée par `terme=a|b`, les entrées séparées par `;`.
+fn shown(entries: [GlossaryEntry]) -> str {
+    let out: Vec<str> = []
+    for e in entries { out.push("${e.term}=${std.text.join(e.heard_as, "|")}") }
+    std.text.join(out, ";")
+}
+
+fn read(text: str) -> str {
+    let entries = parse_glossary(text)
+    shown(entries.view_of())
+}
+
+test "les deux marqueurs de déformations, sans égard à la casse ni aux espaces" {
+    assert read("Nemotron (souvent entendu : némo trône, nemo tron)") == "Nemotron=némo trône|nemo tron"
+    assert read("Sortformer (often heard as: sort former)") == "Sortformer=sort former"
+    assert read("Magpie (Souvent entendu: mag pie)") == "Magpie=mag pie"
+}
+
+test "commentaires, lignes vides, fins de ligne et autres parenthèses" {
+    assert read("# note\n\nMagpie\n") == "Magpie="
+    assert read("  # note\r\n  Starlette  \r\n\r\nMagpie (often heard as: mag pie)\r\n") == "Starlette=;Magpie=mag pie"
+    assert read("Starlette (framework)") == "Starlette (framework)="
+    assert read("") == "" && read(" \n\t\n") == ""
+}
+
+test "de longues suites d'espaces ou de parenthèses se lisent vite" {
+    let spaces = " ".repeat(100_000)
+    let opens = "(".repeat(100_000)
+    let start = std.perf.now_ns()
+    for line in [
+        "a (souvent entendu :${spaces}x", "a (souvent entendu${spaces}x)", "a (${spaces}x)", "a$opens)",
+    ] {
+        let entries = parse_glossary(line)
+        assert entries.len() == 1 && entries[0].term == line && entries[0].heard_as.is_empty()
+    }
+    assert read("a (souvent entendu :${spaces}x)") == "a=x"
+    assert std.perf.now_ns() - start < 1_000_000_000
+}
+
+test "le bloc donné au LLM" {
+    let entries = parse_glossary("Nemotron (souvent entendu : némo trône, nemo tron)\nMagpie")
+    assert std.text.join(glossary_terms(entries.view_of()), ",") == "Nemotron,Magpie"
+    assert glossary_prompt(entries.view_of()) == "Glossary:\n- Nemotron (often heard as: némo trône, nemo tron)\n- Magpie"
+    assert glossary_prompt([]) == ""
+}
+
+test "les consignes par défaut tiennent sur une ligne sans espace de bord" {
+    assert DEFAULT_INSTRUCTIONS.starts_with("You clean up raw speech-to-text transcripts.")
+    assert DEFAULT_INSTRUCTIONS.ends_with("Return only the cleaned transcript.")
+    assert py_strip(DEFAULT_INSTRUCTIONS) == DEFAULT_INSTRUCTIONS && !DEFAULT_INSTRUCTIONS.contains("\n")
+}
+
+test "chaque réglage vide prend seul sa valeur par défaut" {
+    let none = effective_profile(StoredSettings {}, "Lucien")
+    assert none.glossary.is_empty() && none.instructions == DEFAULT_INSTRUCTIONS && none.voice == "Lucien"
+    let blank = effective_profile(StoredSettings { glossary: " \n\t\n", instructions: "  \n", voice: " " }, "Lucien")
+    assert blank.glossary.is_empty() && blank.instructions == DEFAULT_INSTRUCTIONS && blank.voice == "Lucien"
+    let voice = effective_profile(StoredSettings { voice: "Marco" }, "Lucien")
+    assert voice.instructions == DEFAULT_INSTRUCTIONS && voice.voice == "Marco"
+    let stored = effective_profile(
+        StoredSettings { glossary: "Magpie", instructions: "  Keep it short.\n", voice: " Marco " },
+        "Lucien",
+    )
+    assert stored.instructions == "Keep it short." && stored.voice == "Marco" && stored.glossary.len() == 1
+}
+
+test "le prompt complète le glossaire sans doublon" {
+    let base = parse_glossary("Nemotron")
+    let merged = merge_glossary(move base, "Magpie\nNemotron\nK8s (souvent entendu : cassis)")
+    assert shown(merged.view_of()) == "Nemotron=;Magpie=;K8s=cassis"
+    let same = merge_glossary(parse_glossary("Nemotron"), "  \n")
+    assert shown(same.view_of()) == "Nemotron="
+    let profile = with_extra_glossary(
+        effective_profile(StoredSettings { glossary: "Nemotron", instructions: "Court.", voice: "Marco" }, "Lucien"),
+        "Magpie",
+    )
+    assert shown(profile.glossary.view_of()) == "Nemotron=;Magpie="
+    assert profile.instructions == "Court." && profile.voice == "Marco"
+}
+
+test "les bornes du glossaire sont incluses" {
+    assert glossary_too_large("a".repeat(20_001)) && !glossary_too_large("é".repeat(20_000))
+    assert glossary_too_large("a\n".repeat(501)) && !glossary_too_large("a\n".repeat(500))
+}
+
+test "les phrases du prompt sont ignorées" {
+    let entries = prompt_glossary("Node.js\nModel Context Protocol\nun deux trois quatre cinq six\nVoici la réunion.")
+    assert shown(entries.view_of()) == "Node.js=;Model Context Protocol="
+}

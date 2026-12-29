@@ -1,0 +1,1397 @@
+/// Les cas des tâches, de leur exécution, de la découpe, du moteur CrispASR et de la base : familles TSK, EXE, CUT, CSP
+/// et DB.
+namespace bench
+
+pub fn tasks_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    tsk_object_cases(mut b)
+    tsk_read_cases(mut b)
+    tsk_join_cases(mut b)
+    tsk_store_cases(mut b)
+    exe_run_cases(mut b)
+    exe_retry_cases(mut b)
+    exe_lane_cases(mut b)
+    exe_startup_cases(mut b)
+    cut_cases(mut b)
+    csp_cases(mut b)
+    db_cases(mut b)
+    db_schema_cases(mut b)
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Aides
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// Un son de `ms` millisecondes dont chaque plage `(début, fin, amplitude)`, en millisecondes, remplace le signal.
+priv fn marked_wav(ms: u64, marks: Vec<(u64, u64, i64)>) -> Vec<u8> {
+    let pcm = triangle_pcm(16000, ms, 8000)
+    for m in marks {
+        let patch = triangle_pcm(16000, m.1 - m.0, m.2)
+        let at = m.0 * 32
+        for i in 0..patch.len() { pcm[at + i] = if m.2 == 0 { 0 } else { patch[i] } }
+    }
+    wav_of(pcm, 16000)
+}
+
+/// Une réponse `verbose_json` de CrispASR avec un seul mot, qui est aussi le texte.
+priv fn heard(word: str) -> Answer {
+    Answer.json("{\"text\": \" $word \", \"segments\": [{\"speaker\": \"0\", \"words\": [{\"word\": \"$word\", \"start\": 1.0, \"end\": 1.5}]}]}")
+}
+
+priv fn tasks_llm_says(text: str) -> Answer {
+    Answer.json("{\"choices\": [{\"message\": {\"role\": \"assistant\", \"content\": ${std.json.encode(text)}}}]}")
+}
+
+/// L'envoi d'un son, les champs avant le fichier.
+priv fn tasks_upload(key: str, wav: [u8], fields: Vec<(str, str)>) -> Req {
+    let form = Form.new()
+    let shown = ""
+    for f in fields {
+        form = (move form).field(f.0, f.1)
+        shown.push("${f.0}=${f.1}, ")
+    }
+    form = (move form).file("file", "essai.wav", "audio/wav", wav)
+    post("/v1/audio/transcriptions").auth(key).form(move form, "{${shown}file=${(wav.len - 44) / 32} ms}")
+}
+
+/// Envoie une tâche en arrière-plan, note l'échange et rend son identifiant.
+priv fn tasks_submit(mut b: Bench, key: str, wav: [u8], fields: Vec<(str, str)>) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let all = fields.clone()
+    all.push(("background", "true"))
+    let reply = b.ask(tasks_upload(key, wav, all))
+    json_text(reply.text(), "id")
+}
+
+/// Une requête que l'enregistrement ne montre pas.
+priv fn tasks_quiet(r: Req) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let empty = Reply { status: 0, headers: [], body: [] }
+    let opened = try Wire.open(APP_PORT)
+    let .Ok(w) = move opened else { return empty }
+    let head = std.bytes.Bytes.new()
+    head.push_str(head_text(r.method, r.path, r.headers, .Some(r.body.len())))
+    head.push_bytes(r.body)
+    w.send(head)
+    let until = std.sys.Clock.now() + 20_000_000_000
+    let .Some(reply) = w.read_head(until) else {
+        w.close()
+        return empty
+    }
+    let _ = w.read_body(mut reply, false, until)
+    w.close()
+    reply
+}
+
+/// Attend sans rien noter qu'une tâche atteigne le statut `status`, 20 s au plus.
+priv fn wait_status(mut b: Bench, key: str, id: str, status: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 20_000_000_000
+    loop {
+        let reply = tasks_quiet(get("/v1/audio/transcriptions/$id").auth(key))
+        if json_text(reply.text(), "status") == status { return }
+        if std.sys.Clock.now() > until {
+            b.note("! la tâche n'a pas atteint le statut $status")
+            return
+        }
+        pause(20)
+    }
+}
+
+priv fn show_task(mut b: Bench, key: str, id: str, query: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    b.http(get("/v1/audio/transcriptions/$id$query").auth(key))
+}
+
+priv fn cancel(mut b: Bench, key: str, id: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    b.http(post("/v1/audio/transcriptions/$id/cancel").auth(key))
+}
+
+/// Note les requêtes de transcription reçues par le moteur à partir de la ligne `from`, sans les contrôles de santé.
+priv fn tasks_note_posts(mut b: Bench) {
+    for line in b.seen("asr") {
+        if line.contains("POST") { b.note("reçu $line") }
+    }
+}
+
+priv fn note_hangups(mut b: Bench) {
+    for line in b.seen("asr") {
+        if line.contains("raccroché") { b.note(line) }
+    }
+}
+
+priv fn select_lines(path: str, query: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_writer(path, "")?
+    defer db.close()
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let rows = db.query_params(query, [])?
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        out.push(match rows.cell(i, 0) {
+            .Some(.Text(b)) => std.text.from_utf8_lossy(b),
+            .Some(.Int(n)) => "$n",
+            _ => "",
+        })
+    }
+    out
+}
+
+/// Les lignes d'une requête sur une copie de la base, pour ne rien changer à celle du programme. La requête rend une
+/// seule colonne nommée `line`.
+priv fn db_lines(b: Bench, path: str, query: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let copy = "${b.dir}/copie.db"
+    let _ = try std.sys.Fs.remove(copy)
+    let _ = try std.sys.Fs.remove("$copy-wal")
+    let _ = try std.sys.Fs.remove("$copy-shm")
+    if (try std.sys.Fs.copy_file(path, copy)).is_err() { return ["(base absente)"] }
+    select_lines(copy, query) ?? ["(base illisible)"]
+}
+
+priv fn db_first(b: Bench, query: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let lines = db_lines(b, "${b.dir}/data/dictee.db", query)
+    if lines.len() > 0 { lines[0].clone() } else { "" }
+}
+
+priv fn note_db(mut b: Bench, label: str, query: str) needs { std.sys.Fs, std.sys.Clock } {
+    let lines = db_lines(b, "${b.dir}/data/dictee.db", query)
+    if lines.is_empty() { b.note("base $label : aucune ligne") }
+    for l in lines { b.note("base $label : $l") }
+}
+
+/// Attend que la requête rende `want`, sans rien noter, 20 s au plus.
+priv fn wait_db(mut b: Bench, query: str, want: str) needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 20_000_000_000
+    while db_first(b, query) != want {
+        if std.sys.Clock.now() > until {
+            b.note("! la base n'a pas atteint « $want »")
+            return
+        }
+        pause(20)
+    }
+}
+
+/// L'expression SQL qui montre une empreinte en quatre blocs, que la neutralisation des jetons ne touche pas.
+priv fn hex_sql(column: str) -> str {
+    "substr($column,1,16) || ' ' || substr($column,17,16) || ' ' || substr($column,33,16) || ' ' || substr($column,49,16)"
+}
+
+priv fn alter(mut b: Bench, script: str) needs { std.sys.Fs, std.sys.Clock } {
+    if (try run_sql("${b.dir}/data/dictee.db", script)).is_err() { b.note("! le script SQL du cas a échoué") }
+}
+
+/// Arrête puis relance le programme sur la même base. La façon dont il s'arrête relève des cas d'arrêt.
+priv fn restart(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let _ = b.stop()
+    b.note("programme relancé")
+    b.start()
+}
+
+priv fn tasks_unix_now() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000_000
+}
+
+/// Une ligne de la table `tasks` écrite à la main ; les champs sont des expressions SQL sauf les textes simples.
+priv struct Row {
+    id: str
+    mode: str = "raw"
+    language: str = "auto"
+    status: str = "queued"
+    duration: str = "3.0"
+    progress: str = "0"
+    result: str = "null"
+    params: str = "{\"glossary\":[],\"instructions\":null}"
+    attempts: str = "0"
+    created_at: str = "1700000000"
+    started_at: str = "null"
+    completed_at: str = "null"
+    expires_at: str = "null"
+}
+
+priv fn insert_row(r: Row) -> str {
+    let model = if r.mode == "diarize" { "dictee-diarize" } else { "dictee" }
+    "insert into tasks (id, owner, model, mode, language, response_format, granularities, upload_sha256, params_sha256, params, status, duration, progress, result, attempts, created_at, started_at, completed_at, expires_at) values ('${r.id}', 1, '$model', '${r.mode}', '${r.language}', 'json', '[\"segment\"]', 'sha-${r.id}', 'p', '${r.params}', '${r.status}', ${r.duration}, ${r.progress}, ${r.result}, ${r.attempts}, ${r.created_at}, ${r.started_at}, ${r.completed_at}, ${r.expires_at});"
+}
+
+priv fn result_json(text: str) -> str {
+    "'{\"cleaned\":null,\"decision\":null,\"duration\":3.0,\"language\":\"und\",\"segments\":null,\"text\":\"$text\",\"words\":[{\"end\":1.5,\"speaker\":null,\"start\":1.0,\"text\":\"$text\"}]}'"
+}
+
+/// Une tâche réussie écrite à la main.
+priv fn finished(id: str, text: str, expires_at: str) -> str {
+    insert_row(Row { id: id.clone(), status: "completed", result: result_json(text), completed_at: "1700000000", expires_at: expires_at.clone() })
+}
+
+/// Un identifiant de tâche écrit à la main, de la forme attendue.
+priv fn fixed_id(n: str) -> str {
+    "trn_0000000000000000000000000$n"
+}
+
+const DROP_FIXED: str = "delete from tasks where id like 'trn_0000%';"
+
+/// Toutes les colonnes d'une tâche sauf son identifiant, sa date de création et son résultat, pour la copier.
+const COPIED: str = "owner, model, mode, language, response_format, granularities, upload_sha256, params_sha256, params, status, duration, progress, cuts, attempts, started_at, completed_at, expires_at"
+
+priv fn put_audio(b: Bench, id: str, wav: [u8]) needs { std.sys.Fs } {
+    let folder = "${b.dir}/data/tasks/$id"
+    let _ = try std.sys.Fs.make_dir_all(folder)
+    let owned: Vec<u8> = wav.to_vec()
+    let _ = try std.sys.Fs.write("$folder/audio.wav", owned)
+}
+
+priv fn note_folder(mut b: Bench, label: str, id: str) needs { std.sys.Fs } {
+    let there = std.sys.Fs.exists("${b.dir}/data/tasks/$id") ?? false
+    b.note("dossier $label : ${if there { "présent" } else { "absent" }}")
+}
+
+/// Attend que le dossier d'une tâche disparaisse, 10 s au plus.
+priv fn wait_gone(b: Bench, id: str) needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 10_000_000_000
+    while (std.sys.Fs.exists("${b.dir}/data/tasks/$id") ?? false) && std.sys.Clock.now() < until { pause(10) }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// TSK
+// ---------------------------------------------------------------------------------------------------------------------
+
+priv fn tsk_object_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("TSK", []) { return }
+    if b.case("TSK-01/en-file-en-cours-reussie") {
+        b.queue("asr", Answer.held(Answer.json(ASR_DEFAULT), "g"))
+        let id = tasks_submit(mut b, BOB_KEY, tone_wav(3100), [("model", "essai")])
+        b.wait_seen("asr", 1)
+        show_task(mut b, BOB_KEY, id, "")
+        b.open_gate("g")
+        wait_status(mut b, BOB_KEY, id, "completed")
+        show_task(mut b, BOB_KEY, id, "")
+        b.note_log("starts=", 1)
+    }
+    if b.case("TSK-01/echec") {
+        b.queue("asr", Answer.status(500))
+        let id = tasks_submit(mut b, BOB_KEY, tone_wav(3200), [])
+        wait_status(mut b, BOB_KEY, id, "failed")
+        show_task(mut b, BOB_KEY, id, "")
+        b.note_log("starts=", 1)
+    }
+    if b.case("TSK-02/dates-et-avancement") {
+        b.queue("asr", heard("un"))
+        b.queue("asr", Answer.held(heard("deux"), "g2"))
+        b.queue("asr", Answer.held(heard("trois"), "g3"))
+        let id = tasks_submit(mut b, BOB_KEY, tone_wav(90000), [])
+        b.wait_seen("asr", 2)
+        show_task(mut b, BOB_KEY, id, "")
+        b.open_gate("g2")
+        b.wait_seen("asr", 3)
+        show_task(mut b, BOB_KEY, id, "")
+        b.open_gate("g3")
+        wait_status(mut b, BOB_KEY, id, "completed")
+        show_task(mut b, BOB_KEY, id, "")
+        note_db(mut b, "types", "select typeof(created_at) || ' ' || typeof(completed_at) || ' ' || typeof(expires_at) || ' expiration-fin=' || (expires_at - completed_at) || ' création<=fin=' || (created_at <= completed_at) as line from tasks where id = '$id'")
+    }
+    if b.case("TSK-03/sortie-par-format") {
+        let formats = ["json", "text", "srt", "vtt", "verbose_json", "diarized_json"]
+        let n: u64 = 0
+        for f in formats {
+            n += 1
+            let fields: Vec<(str, str)> = [("response_format", f.clone())]
+            let id = tasks_submit(mut b, BOB_KEY, tone_wav(3300 + n), fields)
+            wait_status(mut b, BOB_KEY, id, "completed")
+            show_task(mut b, BOB_KEY, id, "")
+        }
+    }
+    if b.case("TSK-05/rendu-demande-a-la-lecture") {
+        let id = tasks_submit(mut b, BOB_KEY, tone_wav(3400), [])
+        wait_status(mut b, BOB_KEY, id, "completed")
+        let queries = [
+            "?response_format=text", "?response_format=srt", "?response_format=vtt", "?response_format=verbose_json",
+            "?response_format=verbose_json&timestamp_granularities%5B%5D=word",
+            "?response_format=verbose_json&timestamp_granularities=word&timestamp_granularities=segment", "",
+        ]
+        for q in queries { show_task(mut b, BOB_KEY, id, q) }
+        note_db(mut b, "tâche", "select response_format || ' ' || granularities as line from tasks where id = '$id'")
+    }
+    if b.case("TSK-05/granularites-gardees-et-format-herite") {
+        let id = tasks_submit(mut b, BOB_KEY, tone_wav(3500), [("response_format", "verbose_json"), ("timestamp_granularities[]", "word")])
+        wait_status(mut b, BOB_KEY, id, "completed")
+        show_task(mut b, BOB_KEY, id, "")
+        show_task(mut b, BOB_KEY, id, "?response_format=verbose_json")
+        show_task(mut b, BOB_KEY, id, "?timestamp_granularities%5B%5D=segment")
+    }
+}
+
+priv fn tsk_read_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("TSK", []) { return }
+    if b.case("TSK-04/visibilite") {
+        let anna = tasks_submit(mut b, ANNA_KEY, tone_wav(4100), [])
+        wait_status(mut b, ANNA_KEY, anna, "completed")
+        show_task(mut b, ANNA_KEY, anna, "")
+        show_task(mut b, BOB_KEY, anna, "")
+        show_task(mut b, ANNA_KEY, "trn_x", "")
+        show_task(mut b, SERVICE_KEY, anna, "")
+        let url = "/v1/audio/transcriptions/$anna"
+        b.http(get(url).auth(SERVICE_KEY).header("X-OpenWebUI-User-Email", "anna@exemple.test"))
+        b.http(get(url).auth(SERVICE_KEY).header("X-OpenWebUI-User-Email", "bob@exemple.test"))
+    }
+    if b.case("TSK-04/compte-par-defaut") {
+        let id = tasks_submit(mut b, SERVICE_KEY, tone_wav(4200), [])
+        wait_status(mut b, SERVICE_KEY, id, "completed")
+        show_task(mut b, SERVICE_KEY, id, "")
+        show_task(mut b, ANNA_KEY, id, "")
+        let url = "/v1/audio/transcriptions/$id"
+        b.http(get(url).auth(SERVICE_KEY).header("X-OpenWebUI-User-Email", "inconnu@exemple.test"))
+        b.http(get(url).auth(SERVICE_KEY).header("X-OpenWebUI-User-Email", "anna@exemple.test"))
+        note_db(mut b, "tâche", "select quote(owner) as line from tasks where id = '$id'")
+        b.note_log("starts=", 1)
+    }
+    if b.case("TSK-06/format-incompatible-ou-inconnu") {
+        let raw = tasks_submit(mut b, BOB_KEY, tone_wav(4300), [])
+        let clean = tasks_submit(mut b, BOB_KEY, tone_wav(4400), [("model", "dictee-clean")])
+        let meeting = tasks_submit(mut b, BOB_KEY, tone_wav(4500), [("model", "dictee-diarize")])
+        for id in [raw.clone(), clean.clone(), meeting.clone()] { wait_status(mut b, BOB_KEY, id, "completed") }
+        show_task(mut b, BOB_KEY, raw, "?response_format=diarized_json")
+        for f in ["text", "json", "srt", "vtt", "verbose_json", "diarized_json"] {
+            show_task(mut b, BOB_KEY, clean, "?response_format=$f")
+        }
+        show_task(mut b, BOB_KEY, meeting, "?response_format=diarized_json")
+        show_task(mut b, BOB_KEY, raw, "?response_format=xml")
+        show_task(mut b, BOB_KEY, raw, "?response_format=JSON")
+        show_task(mut b, BOB_KEY, raw, "?response_format=")
+    }
+    if b.case("TSK-06/granularites-refusees") {
+        let id = tasks_submit(mut b, BOB_KEY, tone_wav(4600), [])
+        wait_status(mut b, BOB_KEY, id, "completed")
+        show_task(mut b, BOB_KEY, id, "?response_format=verbose_json&timestamp_granularities%5B%5D=phrase")
+        show_task(mut b, BOB_KEY, id, "?timestamp_granularities%5B%5D=word")
+        show_task(mut b, BOB_KEY, id, "?response_format=text&timestamp_granularities=segment")
+        show_task(mut b, BOB_KEY, id, "?response_format=xml&timestamp_granularities=mot")
+        let verbose = tasks_submit(mut b, BOB_KEY, tone_wav(4650), [("response_format", "verbose_json")])
+        wait_status(mut b, BOB_KEY, verbose, "completed")
+        show_task(mut b, BOB_KEY, verbose, "?timestamp_granularities=word")
+        show_task(mut b, BOB_KEY, verbose, "?timestamp_granularities=")
+    }
+    if b.case("TSK-07/401-et-404-avant-400") {
+        let id = tasks_submit(mut b, BOB_KEY, tone_wav(4700), [])
+        wait_status(mut b, BOB_KEY, id, "completed")
+        let bad = "?response_format=xml&timestamp_granularities=mot"
+        b.http(get("/v1/audio/transcriptions/$id$bad"))
+        b.http(get("/v1/audio/transcriptions/trn_x$bad"))
+        b.http(get("/v1/audio/transcriptions/$id$bad").auth("dk_inconnue"))
+        show_task(mut b, ANNA_KEY, id, bad)
+        show_task(mut b, BOB_KEY, "trn_x", bad)
+        b.http(post("/v1/audio/transcriptions/$id/cancel"))
+    }
+    if b.case("TSK-08/annuler-en-cours-et-en-file") {
+        b.queue("asr", Answer.held(heard("un"), "g"))
+        let running = tasks_submit(mut b, BOB_KEY, tone_wav(610000), [])
+        b.wait_seen("asr", 1)
+        let waiting = tasks_submit(mut b, BOB_KEY, tone_wav(611000), [])
+        cancel(mut b, BOB_KEY, waiting)
+        cancel(mut b, BOB_KEY, waiting)
+        cancel(mut b, ANNA_KEY, running)
+        cancel(mut b, BOB_KEY, running)
+        cancel(mut b, BOB_KEY, running)
+        wait_gone(b, running)
+        b.wait_seen("asr", 2)
+        note_folder(mut b, "en cours", running)
+        note_folder(mut b, "en file", waiting)
+        note_hangups(mut b)
+        b.note_log("starts=", 2)
+        show_task(mut b, BOB_KEY, running, "")
+    }
+    if b.case("TSK-08/finie-inchangee-et-introuvable") {
+        let id = tasks_submit(mut b, BOB_KEY, tone_wav(4800), [])
+        wait_status(mut b, BOB_KEY, id, "completed")
+        cancel(mut b, BOB_KEY, id)
+        cancel(mut b, BOB_KEY, "trn_x")
+        show_task(mut b, BOB_KEY, id, "")
+        b.http(get("/v1/audio/transcriptions/$id/cancel").auth(BOB_KEY))
+        // L'original tire l'ordre de `Allow` d'un ensemble, qui change d'un lancement à l'autre.
+        let refused = tasks_quiet(post("/v1/audio/transcriptions/$id").auth(BOB_KEY))
+        let allowed = refused.header("allow").split(", ")
+        allowed.sort()
+        b.note("POST sur la tâche : ${refused.status}, allow trié : ${std.text.join(allowed, ", ")}")
+    }
+    if b.case("TSK-09/echec-502-en-synchrone") {
+        b.queue("asr", Answer.status(500))
+        b.http(tasks_upload(BOB_KEY, tone_wav(4900), []))
+        b.note_log("starts=", 1)
+        b.note_log("route=transcriptions", 1)
+    }
+    if b.case("TSK-09/annulee-409") {
+        b.queue("asr", Answer.held(heard("un"), "g"))
+        let wav = tone_wav(5000)
+        match move b.send(tasks_upload(BOB_KEY, wav, [])) {
+            .Some(w) => {
+                b.wait_seen("asr", 1)
+                let id = tasks_submit(mut b, BOB_KEY, wav, [])
+                cancel(mut b, BOB_KEY, id)
+                let _ = b.receive(move w, false)
+            },
+            .None => {},
+        }
+        b.note_log("starts=", 1)
+        b.note_log("status=409", 1)
+    }
+    if b.case("TSK-09/erreur-imprevue-500") {
+        b.queue("asr", Answer.held(heard("un"), "g"))
+        let first = tasks_submit(mut b, BOB_KEY, tone_wav(612000), [])
+        b.wait_seen("asr", 1)
+        match move b.send(tasks_upload(BOB_KEY, tone_wav(613000), [])) {
+            .Some(w) => {
+                wait_db(mut b, "select count(*) || '' as line from tasks where duration = 613.0", "1")
+                let id = db_first(b, "select id as line from tasks where duration = 613.0")
+                let _ = try std.sys.Fs.remove_tree("${b.dir}/data/tasks/$id")
+                b.open_gate("g")
+                let _ = b.receive(move w, false)
+                show_task(mut b, BOB_KEY, id, "")
+            },
+            .None => {},
+        }
+        wait_status(mut b, BOB_KEY, first, "completed")
+    }
+}
+
+priv fn tsk_join_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("TSK", []) { return }
+    if b.case("TSK-10/rejoint-en-cours-puis-reussie") {
+        b.queue("asr", Answer.held(Answer.json(ASR_DEFAULT), "g"))
+        let wav = tone_wav(5100)
+        let first = tasks_submit(mut b, BOB_KEY, wav, [])
+        b.wait_seen("asr", 1)
+        let _ = tasks_submit(mut b, BOB_KEY, wav, [("response_format", "text"), ("model", "autre-nom")])
+        match move b.send(tasks_upload(BOB_KEY, wav, [("response_format", "srt")])) {
+            .Some(w) => {
+                b.open_gate("g")
+                let _ = b.receive(move w, false)
+            },
+            .None => {},
+        }
+        b.http(tasks_upload(BOB_KEY, wav, [("response_format", "vtt")]))
+        b.http(tasks_upload(BOB_KEY, wav, [("response_format", "verbose_json"), ("timestamp_granularities[]", "word")]))
+        show_task(mut b, BOB_KEY, first, "")
+        b.note("requêtes reçues par asr : ${b.seen("asr").len()}")
+    }
+    if b.case("TSK-10/reglages-qui-separent") {
+        let wav = tone_wav(5200)
+        let variants: Vec<Vec<(str, str)>> = [
+            [("language", "fr")], [("language", "FR-ca")], [("language", "en")], [("language", "auto")], [],
+            [("model", "dictee-diarize")], [("response_format", "diarized_json")], [("model", "dictee-clean")],
+            [("prompt", "Zorglub")], [("prompt", "Une phrase à ignorer.")],
+        ]
+        for v in variants {
+            let id = tasks_submit(mut b, BOB_KEY, wav, v.clone())
+            wait_status(mut b, BOB_KEY, id, "completed")
+        }
+        let _ = tasks_submit(mut b, ANNA_KEY, wav, [])
+        let _ = tasks_submit(mut b, SERVICE_KEY, wav, [])
+    }
+    if b.case("TSK-10/consignes-seulement-pour-clean") {
+        let wav = tone_wav(5300)
+        let raw = tasks_submit(mut b, BOB_KEY, wav, [])
+        let clean = tasks_submit(mut b, BOB_KEY, wav, [("model", "dictee-clean")])
+        wait_status(mut b, BOB_KEY, raw, "completed")
+        wait_status(mut b, BOB_KEY, clean, "completed")
+        alter(mut b, "insert into settings (user_id, instructions) values (2, 'Autres consignes.');")
+        let _ = tasks_submit(mut b, BOB_KEY, wav, [])
+        let other = tasks_submit(mut b, BOB_KEY, wav, [("model", "dictee-clean")])
+        wait_status(mut b, BOB_KEY, other, "completed")
+        alter(mut b, "delete from settings where user_id = 2;")
+    }
+    if b.case("TSK-11/echec-annulee-expiree-jamais-rejointes") {
+        let wav = tone_wav(5400)
+        b.queue("asr", Answer.status(500))
+        let failed = tasks_submit(mut b, BOB_KEY, wav, [])
+        wait_status(mut b, BOB_KEY, failed, "failed")
+        b.queue("asr", Answer.held(heard("un"), "g"))
+        let cancelled = tasks_submit(mut b, BOB_KEY, wav, [])
+        b.wait_seen("asr", 2)
+        cancel(mut b, BOB_KEY, cancelled)
+        let done = tasks_submit(mut b, BOB_KEY, wav, [])
+        wait_status(mut b, BOB_KEY, done, "completed")
+        alter(mut b, "update tasks set expires_at = ${tasks_unix_now()} where id = '$done';")
+        let after = tasks_submit(mut b, BOB_KEY, wav, [])
+        wait_status(mut b, BOB_KEY, after, "completed")
+    }
+    if b.case("TSK-11/la-plus-recente-l-emporte") {
+        let wav = tone_wav(5500)
+        let first = tasks_submit(mut b, BOB_KEY, wav, [])
+        wait_status(mut b, BOB_KEY, first, "completed")
+        let old = fixed_id("1")
+        let new = fixed_id("2")
+        alter(mut b, "insert into tasks (id, created_at, result, $COPIED) select '$old', created_at - 100, ${result_json("vieux")}, $COPIED from tasks where id = '$first';")
+        alter(mut b, "insert into tasks (id, created_at, result, $COPIED) select '$new', created_at + 100, ${result_json("neuf")}, $COPIED from tasks where id = '$first';")
+        b.http(tasks_upload(BOB_KEY, wav, []))
+        alter(mut b, "update tasks set status = 'failed' where id = '$new';")
+        b.http(tasks_upload(BOB_KEY, wav, []))
+        alter(mut b, DROP_FIXED)
+    }
+    if b.case("TSK-11/decisions-rejointes-ou-non") {
+        b.queue("asr", heard("un deux trois quatre cinq six"))
+        b.queue("llm", tasks_llm_says("Un, deux, trois, quatre, cinq, six."))
+        let wav = tone_wav(5600)
+        let fields: Vec<(str, str)> = [("model", "dictee-clean")]
+        b.http(tasks_upload(BOB_KEY, wav, fields))
+        let first = db_first(b, "select id as line from tasks where duration = 5.6")
+        for decision in ["cleaned", "short", "long", "llm_timeout", "llm_failed", "llm_empty", "ratio"] {
+            alter(mut b, "delete from tasks where duration = 5.6 and id != '$first'; update tasks set result = json_set(result, '$$.decision', '$decision') where id = '$first';")
+            b.note("décision enregistrée : $decision")
+            let id = tasks_submit(mut b, BOB_KEY, wav, fields)
+            wait_status(mut b, BOB_KEY, id, "completed")
+        }
+    }
+    if b.case("TSK-11/repli-reel-refait-la-tache") {
+        let text = "un deux trois quatre cinq six"
+        let wav = tone_wav(5700)
+        let fields: Vec<(str, str)> = [("model", "dictee-clean")]
+        let replies = [tasks_llm_says(""), tasks_llm_says("oui"), tasks_llm_says("Un deux trois quatre cinq six !")]
+        b.queue("asr", heard(text))
+        b.queue("llm", Answer.status(500))
+        b.http(tasks_upload(BOB_KEY, wav, fields))
+        for reply in replies {
+            b.queue("asr", heard(text))
+            b.queue("llm", reply.clone())
+            b.http(tasks_upload(BOB_KEY, wav, fields))
+        }
+        b.http(tasks_upload(BOB_KEY, wav, fields))
+        b.note_log("starts=", 4)
+        b.note("requêtes reçues par llm : ${b.seen("llm").len()}")
+    }
+    if b.case("TSK-11/cleaned-derriere-un-repli-plus-recent") {
+        b.queue("asr", heard("un deux trois quatre cinq six"))
+        b.queue("llm", tasks_llm_says("Un deux trois quatre cinq six !"))
+        let wav = tone_wav(5800)
+        let fields: Vec<(str, str)> = [("model", "dictee-clean")]
+        b.http(tasks_upload(BOB_KEY, wav, fields))
+        alter(mut b, "insert into tasks (id, created_at, result, $COPIED) select '${fixed_id("3")}', created_at + 100, json_set(result, '$$.decision', 'llm_failed', '$$.cleaned', 'repli'), $COPIED from tasks where duration = 5.8;")
+        b.http(tasks_upload(BOB_KEY, wav, fields))
+        alter(mut b, DROP_FIXED)
+    }
+}
+
+const CROCKFORD: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+/// Vrai si l'identifiant a la forme d'un identifiant de tâche.
+priv fn well_formed(id: str) -> bool {
+    if id.len() != 30 || !id.starts_with("trn_") { return false }
+    for i in 4..id.len() {
+        let one: str = id[i..i + 1].clone()
+        if !CROCKFORD.contains(one) { return false }
+    }
+    true
+}
+
+/// Les millisecondes que portent les dix premiers caractères d'un identifiant.
+priv fn id_millis(id: str) -> u64 {
+    if id.len() != 30 { return 0 }
+    let value: u64 = 0
+    for i in 4..14 {
+        let one: str = id[i..i + 1].clone()
+        let at = 0
+        for k in 0..CROCKFORD.len() {
+            let digit: str = CROCKFORD[k..k + 1].clone()
+            if digit == one { at = k }
+        }
+        value = value * 32 + at
+    }
+    value
+}
+
+priv fn tsk_store_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("TSK", []) { return }
+    if b.case("TSK-12/forme-et-ordre-des-identifiants") {
+        let first = tasks_submit(mut b, BOB_KEY, tone_wav(6100), [])
+        pause(5)
+        let second = tasks_submit(mut b, BOB_KEY, tone_wav(6200), [])
+        b.note("forme : ${well_formed(first)} ${well_formed(second)} ; tri dans l'ordre de création : ${id_millis(first) < id_millis(second)}")
+        let seconds = id_millis(first) / 1000
+        note_db(mut b, "horodatage de l'identifiant proche de la création", "select (abs(created_at - $seconds) <= 1) || '' as line from tasks where id = '$first'")
+        wait_status(mut b, BOB_KEY, first, "completed")
+        wait_status(mut b, BOB_KEY, second, "completed")
+    }
+    if b.case("TSK-13/expiration-borne-incluse") {
+        let now = tasks_unix_now()
+        let gone = fixed_id("4")
+        let kept = fixed_id("5")
+        let pending = fixed_id("6")
+        alter(mut b, finished(gone, "expiré", "$now"))
+        alter(mut b, finished(kept, "gardé", "${now + 600}"))
+        alter(mut b, insert_row(Row { id: pending.clone(), created_at: "1" }))
+        show_task(mut b, ANNA_KEY, gone, "")
+        cancel(mut b, ANNA_KEY, gone)
+        let reply = tasks_quiet(get("/v1/audio/transcriptions/$kept").auth(ANNA_KEY))
+        b.note("avant son échéance : ${reply.status}")
+        b.note("tâche en file créée en 1970, sans échéance")
+        show_task(mut b, ANNA_KEY, pending, "")
+        alter(mut b, DROP_FIXED)
+    }
+    if b.case("TSK-14/anciennes-taches") {
+        let boost = "{\"boost\":2.0,\"glossary\":[{\"heard_as\":[\"dix té\"],\"term\":\"dictee\"}],\"instructions\":null}"
+        let done = fixed_id("7")
+        let pending = fixed_id("8")
+        alter(mut b, insert_row(Row { id: done.clone(), language: "fr-FR", params: boost.clone(), status: "completed", result: result_json("ancien"), completed_at: "1700000000", expires_at: "4000000000" }))
+        show_task(mut b, ANNA_KEY, done, "")
+        show_task(mut b, ANNA_KEY, done, "?response_format=verbose_json")
+        let _ = b.stop()
+        put_audio(b, pending, tone_wav(3000))
+        alter(mut b, insert_row(Row { id: pending.clone(), language: "fr-FR", params: boost.clone() }))
+        b.queue("asr", heard("dix té"))
+        b.start()
+        wait_status(mut b, ANNA_KEY, pending, "completed")
+        b.note_seen("asr")
+        show_task(mut b, ANNA_KEY, pending, "?response_format=verbose_json")
+        alter(mut b, DROP_FIXED)
+    }
+    if b.case("TSK-16/premiere-fin-demarrages-et-debut") {
+        let _ = b.stop()
+        let id = fixed_id("9")
+        put_audio(b, id, tone_wav(3000))
+        alter(mut b, insert_row(Row { id: id.clone(), status: "in_progress", attempts: "1", started_at: "100" }))
+        b.queue("asr", Answer.held(heard("un"), "g"))
+        b.start()
+        b.wait_seen("asr", 1)
+        note_db(mut b, "en cours", "select status || ' attempts=' || attempts || ' started_at=' || started_at as line from tasks where id = '$id'")
+        cancel(mut b, ANNA_KEY, id)
+        let dates = "select completed_at || ' ' || expires_at as line from tasks where id = '$id'"
+        let before = db_first(b, dates)
+        b.open_gate("g")
+        // La seconde annulation arrive dans une autre seconde : la première date de fin doit rester.
+        pause(1100)
+        cancel(mut b, ANNA_KEY, id)
+        b.note("dates de fin inchangées : ${before != "" && before == db_first(b, dates)}")
+        note_db(mut b, "fin", "select status || ' attempts=' || attempts || ' started_at=' || started_at || ' rétention=' || (expires_at - completed_at) || ' result=' || quote(result) as line from tasks where id = '$id'")
+        b.note_log("starts=", 1)
+        alter(mut b, DROP_FIXED)
+    }
+    if b.case("TSK-17/empreintes-des-reglages") {
+        let wav = tone_wav(6300)
+        let variants: Vec<(str, Vec<(str, str)>)> = [
+            (ANNA_KEY, []), (ANNA_KEY, [("language", "fr")]), (ANNA_KEY, [("model", "dictee-diarize")]),
+            (ANNA_KEY, [("model", "dictee-clean")]), (ANNA_KEY, [("prompt", "Zoé\nGrafana (often heard as: gras fana)")]),
+            (BOB_KEY, []),
+        ]
+        for v in variants {
+            let id = tasks_submit(mut b, v.0, wav, v.1.clone())
+            wait_status(mut b, v.0, id, "completed")
+            note_db(mut b, "upload_sha256", "select ${hex_sql("upload_sha256")} as line from tasks where id = '$id'")
+            note_db(mut b, "params_sha256", "select ${hex_sql("params_sha256")} as line from tasks where id = '$id'")
+            note_db(mut b, "colonnes", "select model || ' ' || mode || ' ' || language || ' ' || response_format || ' ' || granularities || ' duration=' || quote(duration) || ' progress=' || quote(progress) || ' cuts=' || quote(cuts) || ' params=' || params as line from tasks where id = '$id'")
+            note_db(mut b, "résultat", "select result as line from tasks where id = '$id'")
+        }
+    }
+    if b.case("TSK-17/morceaux-en-base") {
+        b.queue("asr", heard("un"))
+        b.queue("asr", heard("deux"))
+        let id = tasks_submit(mut b, BOB_KEY, tone_wav(61000), [])
+        wait_status(mut b, BOB_KEY, id, "completed")
+        note_db(mut b, "morceau", "select idx || ' ' || quote(start) || ' ' || quote(\"end\") || ' ' || text || ' ' || words as line from task_chunks where task_id = '$id' order by idx")
+        note_db(mut b, "coupes", "select quote(cuts) as line from tasks where id = '$id'")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// EXE
+// ---------------------------------------------------------------------------------------------------------------------
+
+priv fn exe_run_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("EXE", []) { return }
+    if b.case("EXE-01/textes-joints-et-instants-decales") {
+        b.queue("asr", heard("un"))
+        b.queue("asr", Answer.json("{\"text\": \"  \", \"segments\": []}"))
+        b.queue("asr", heard("trois"))
+        b.http(tasks_upload(BOB_KEY, tone_wav(75000), [("response_format", "verbose_json"), ("timestamp_granularities[]", "word"), ("timestamp_granularities[]", "segment")]))
+        b.note_seen("asr")
+        b.note_log("starts=", 1)
+    }
+    if b.case("EXE-02/avancement-par-morceaux") {
+        b.queue("asr", heard("un"))
+        b.queue("asr", Answer.held(heard("deux"), "g"))
+        let id = tasks_submit(mut b, BOB_KEY, tone_wav(61000), [])
+        b.wait_seen("asr", 2)
+        show_task(mut b, BOB_KEY, id, "")
+        b.open_gate("g")
+        wait_status(mut b, BOB_KEY, id, "completed")
+        show_task(mut b, BOB_KEY, id, "")
+    }
+    if b.case("EXE-03/quarante-secondes-un-seul-morceau") {
+        b.http(tasks_upload(BOB_KEY, marked_wav(40000, [(20000, 21000, 0)]), []))
+        b.note_seen("asr")
+        note_db(mut b, "coupes", "select quote(cuts) as line from tasks where duration = 40.0")
+    }
+    if b.case("EXE-03/au-dela-de-quarante-secondes") {
+        b.http(tasks_upload(BOB_KEY, tone_wav(40001), []))
+        b.note_seen("asr")
+        note_db(mut b, "coupes", "select quote(cuts) as line from tasks where duration > 40.0 and duration < 40.01")
+    }
+    if b.case("EXE-04/reprise-des-morceaux-manquants") {
+        b.queue("asr", heard("un"))
+        b.queue("asr", Answer.held(heard("perdu"), "jamais"))
+        let id = tasks_submit(mut b, BOB_KEY, tone_wav(76000), [])
+        b.wait_seen("asr", 2)
+        b.queue("asr", heard("deux"))
+        b.queue("asr", heard("trois"))
+        restart(mut b)
+        wait_status(mut b, BOB_KEY, id, "completed")
+        show_task(mut b, BOB_KEY, id, "")
+        note_hangups(mut b)
+        tasks_note_posts(mut b)
+        note_db(mut b, "tâche", "select status || ' attempts=' || attempts || ' cuts=' || cuts as line from tasks where id = '$id'")
+        b.note_log("starts=", 1)
+        note_folder(mut b, "après la fin", id)
+    }
+    if b.case("EXE-04/reunion-recommence-au-debut") {
+        b.queue("asr", Answer.held(Answer.json(ASR_DEFAULT), "jamais"))
+        let id = tasks_submit(mut b, BOB_KEY, tone_wav(45000), [("model", "dictee-diarize")])
+        b.wait_seen("asr", 1)
+        b.queue("asr", heard("reprise"))
+        restart(mut b)
+        wait_status(mut b, BOB_KEY, id, "completed")
+        show_task(mut b, BOB_KEY, id, "")
+        tasks_note_posts(mut b)
+        note_db(mut b, "morceaux", "select count(*) || '' as line from task_chunks where task_id = '$id'")
+        note_db(mut b, "tâche", "select quote(cuts) || ' attempts=' || attempts as line from tasks where id = '$id'")
+        b.note_log("starts=", 1)
+    }
+    if b.case("EXE-02/avancement-de-reunion-qui-ne-recule-pas") {
+        let _ = b.stop()
+        let id = fixed_id("1")
+        put_audio(b, id, tone_wav(1000000))
+        alter(mut b, insert_row(Row { id: id.clone(), mode: "diarize", status: "in_progress", duration: "1000.0", progress: "0.5", attempts: "1" }))
+        b.queue("asr", Answer.held(Answer.json(ASR_DEFAULT), "g"))
+        b.start()
+        b.wait_seen("asr", 1)
+        // Le premier calcul d'avancement a lieu 5 s après l'envoi, sans événement visible si le plancher tient.
+        pause(6500)
+        show_task(mut b, ANNA_KEY, id, "")
+        b.open_gate("g")
+        wait_status(mut b, ANNA_KEY, id, "completed")
+        alter(mut b, DROP_FIXED)
+    }
+}
+
+priv fn exe_retry_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("EXE", []) { return }
+    if b.case("EXE-05/indisponible-puis-pret") {
+        b.queue("asr", Answer.status(503))
+        b.queue("asr", heard("un"))
+        b.http(tasks_upload(BOB_KEY, tone_wav(3100), []))
+        b.note_seen("asr")
+        b.note_log("starts=", 1)
+    }
+    if b.case("EXE-05/sature-puis-coupure") {
+        b.queue("asr", Answer.status(429))
+        let lost = heard("jamais")
+        lost.cut = true
+        b.queue("asr", move lost)
+        b.queue("asr", heard("un"))
+        b.http(tasks_upload(BOB_KEY, tone_wav(3200), []))
+        b.note_seen("asr")
+        b.note_log("starts=", 1)
+    }
+    if b.case("EXE-05/attente-de-la-disponibilite") {
+        b.queue("asr", Answer.status(503))
+        b.queue("asr /health", Answer.status(503))
+        b.queue("asr /health", Answer.json("{\"status\": \"loading\"}"))
+        b.queue("asr", heard("un"))
+        b.http(tasks_upload(BOB_KEY, tone_wav(3300), []))
+        b.note_seen("asr")
+        b.note_log("starts=", 1)
+    }
+    if b.case("EXE-05/reprise-d-une-reunion") {
+        b.queue("asr", Answer.status(503))
+        b.http(tasks_upload(BOB_KEY, tone_wav(3400), [("model", "dictee-diarize")]))
+        b.note_seen("asr")
+        b.note_log("starts=", 1)
+    }
+    if b.case("EXE-06/erreur-sans-reprise") {
+        let n: u64 = 0
+        for status in [500u16, 400, 404, 401, 502] {
+            n += 1
+            b.queue("asr", Answer.status(status))
+            b.http(tasks_upload(BOB_KEY, tone_wav(3500 + n), []))
+        }
+        b.note_seen("asr")
+        b.note_log("starts=", 5)
+    }
+    if b.case("EXE-06/morceaux-faits-gardes-apres-echec") {
+        b.queue("asr", heard("un"))
+        b.queue("asr", Answer.status(500))
+        let id = tasks_submit(mut b, BOB_KEY, tone_wav(62000), [])
+        wait_status(mut b, BOB_KEY, id, "failed")
+        show_task(mut b, BOB_KEY, id, "")
+        note_db(mut b, "morceau", "select idx || ' ' || text as line from task_chunks where task_id = '$id' order by idx")
+        b.note_log("starts=", 1)
+    }
+    if b.case("EXE-06/audio-illisible-a-la-reprise") {
+        let _ = b.stop()
+        let id = fixed_id("2")
+        put_audio(b, id, std.bytes.of_str("ceci n'est pas un son, mais il est assez long pour dépasser l'en-tête"))
+        alter(mut b, insert_row(Row { id: id.clone(), duration: "100.0" }))
+        b.start()
+        wait_status(mut b, ANNA_KEY, id, "failed")
+        show_task(mut b, ANNA_KEY, id, "")
+        b.note_log("starts=", 1)
+        wait_gone(b, id)
+        note_folder(mut b, "après l'échec", id)
+        b.note_seen("asr")
+        alter(mut b, DROP_FIXED)
+    }
+}
+
+priv fn exe_lane_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("EXE", [("LONG_AUDIO_SECONDS", "10")]) { return }
+    if b.case("EXE-07/longues-une-a-une-courtes-ensemble") {
+        b.queue("asr", Answer.held(heard("longue-un"), "l1"))
+        let first = tasks_submit(mut b, BOB_KEY, tone_wav(11000), [])
+        b.wait_seen("asr", 1)
+        let second = tasks_submit(mut b, BOB_KEY, tone_wav(12000), [])
+        let third = tasks_submit(mut b, BOB_KEY, tone_wav(13000), [])
+        b.queue("asr", Answer.held(heard("courte-un"), "c"))
+        let short = tasks_submit(mut b, BOB_KEY, tone_wav(10000), [])
+        b.wait_seen("asr", 2)
+        b.queue("asr", Answer.held(heard("courte-deux"), "c"))
+        let other = tasks_submit(mut b, BOB_KEY, tone_wav(2000), [])
+        b.wait_seen("asr", 3)
+        show_task(mut b, BOB_KEY, second, "")
+        show_task(mut b, BOB_KEY, short, "")
+        b.note("requêtes simultanées au plus : ${b.peak("asr")}")
+        b.open_gate("c")
+        wait_status(mut b, BOB_KEY, short, "completed")
+        wait_status(mut b, BOB_KEY, other, "completed")
+        b.open_gate("l1")
+        for id in [first.clone(), second.clone(), third.clone()] { wait_status(mut b, BOB_KEY, id, "completed") }
+        b.note_seen("asr")
+        b.wait_log(" starts=", 5)
+    }
+    if b.case("EXE-08/annuler-lance-la-suivante") {
+        b.queue("asr", Answer.held(heard("un"), "jamais"))
+        let first = tasks_submit(mut b, BOB_KEY, tone_wav(14000), [])
+        b.wait_seen("asr", 1)
+        let second = tasks_submit(mut b, BOB_KEY, tone_wav(15000), [])
+        note_folder(mut b, "avant", first)
+        cancel(mut b, BOB_KEY, first)
+        note_folder(mut b, "après", first)
+        wait_status(mut b, BOB_KEY, second, "completed")
+        tasks_note_posts(mut b)
+        b.note_log("starts=", 2)
+    }
+    if b.case("EXE-09/retention-depuis-la-fin") {
+        b.queue("asr", heard("un"))
+        let done = tasks_submit(mut b, BOB_KEY, tone_wav(2100), [])
+        wait_status(mut b, BOB_KEY, done, "completed")
+        b.queue("asr", Answer.status(500))
+        let failed = tasks_submit(mut b, BOB_KEY, tone_wav(2200), [])
+        wait_status(mut b, BOB_KEY, failed, "failed")
+        b.queue("asr", Answer.held(heard("un"), "g"))
+        let cancelled = tasks_submit(mut b, BOB_KEY, tone_wav(2300), [])
+        b.wait_seen("asr", 3)
+        cancel(mut b, BOB_KEY, cancelled)
+        // La fin doit suivre la création d'au moins deux secondes pour que le départ de la rétention se voie.
+        b.queue("asr", Answer.delayed(heard("lent"), 2100))
+        let late = tasks_submit(mut b, BOB_KEY, tone_wav(2400), [])
+        wait_status(mut b, BOB_KEY, late, "completed")
+        note_db(mut b, "rétention", "select status || ' expiration-fin=' || (expires_at - completed_at) as line from tasks where id in ('$done', '$failed', '$cancelled', '$late') order by duration")
+        note_db(mut b, "fin au moins 2 s après la création", "select ((completed_at - created_at) >= 2) || '' as line from tasks where id = '$late'")
+    }
+    if !b.group("EXE", [("TASK_RETENTION_HOURS", "0.00125")]) { return }
+    if b.case("EXE-09/retention-fractionnaire") {
+        let id = tasks_submit(mut b, BOB_KEY, tone_wav(2500), [])
+        wait_status(mut b, BOB_KEY, id, "completed")
+        note_db(mut b, "rétention de 4,5 s", "select 'expiration-fin=' || (expires_at - completed_at) as line from tasks where id = '$id'")
+        // La tâche expire 4 s après sa fin : la lecture passe de 200 à 404.
+        let until = std.sys.Clock.now() + 12_000_000_000
+        while tasks_quiet(get("/v1/audio/transcriptions/$id").auth(BOB_KEY)).status == 200 && std.sys.Clock.now() < until {
+            pause(100)
+        }
+        show_task(mut b, BOB_KEY, id, "")
+    }
+}
+
+priv fn exe_startup_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("EXE", [("LONG_AUDIO_SECONDS", "10"), ("MAX_QUEUED_LONG", "0")]) { return }
+    if b.case("EXE-10/reprise-dans-l-ordre-de-creation") {
+        let _ = b.stop()
+        for n in [("3", "1700000300", 13u64), ("1", "1700000100", 11u64), ("2", "1700000200", 12u64)] {
+            put_audio(b, fixed_id(n.0), tone_wav(n.2 * 1000))
+            alter(mut b, insert_row(Row { id: fixed_id(n.0), duration: "${n.2}.0", created_at: n.1.clone() }))
+        }
+        b.queue("asr", Answer.held(heard("premiere"), "g"))
+        b.start()
+        b.wait_seen("asr", 1)
+        for n in ["1", "2", "3"] { show_task(mut b, ANNA_KEY, fixed_id(n), "") }
+        b.open_gate("g")
+        for n in ["1", "2", "3"] { wait_status(mut b, ANNA_KEY, fixed_id(n), "completed") }
+        b.note_seen("asr")
+        b.note_log("starts=", 3)
+        alter(mut b, DROP_FIXED)
+    }
+    if b.case("EXE-10/interrompue-apres-trois-demarrages") {
+        let _ = b.stop()
+        for n in [("4", "in_progress", "3", 4u64), ("5", "queued", "3", 5u64), ("6", "in_progress", "2", 6u64)] {
+            put_audio(b, fixed_id(n.0), tone_wav(n.3 * 1000))
+            alter(mut b, insert_row(Row { id: fixed_id(n.0), status: n.1.clone(), attempts: n.2.clone(), duration: "${n.3}.0" }))
+        }
+        b.start()
+        for n in ["5", "6"] { wait_status(mut b, ANNA_KEY, fixed_id(n), "completed") }
+        for n in ["4", "5", "6"] {
+            show_task(mut b, ANNA_KEY, fixed_id(n), "")
+            wait_gone(b, fixed_id(n))
+            note_folder(mut b, n, fixed_id(n))
+        }
+        note_db(mut b, "démarrages", "select id || ' ' || status || ' ' || attempts as line from tasks where id like 'trn_0000%' order by id")
+        b.note_log("task=trn_00000000000000000000000004", 1)
+        alter(mut b, DROP_FIXED)
+    }
+    if b.case("EXE-11/arret-garde-les-taches-et-l-audio") {
+        b.queue("asr", Answer.held(heard("un"), "jamais"))
+        let first = tasks_submit(mut b, BOB_KEY, tone_wav(16000), [])
+        b.wait_seen("asr", 1)
+        b.queue("asr", Answer.held(heard("deux"), "jamais"))
+        let third = tasks_submit(mut b, BOB_KEY, tone_wav(2700), [])
+        b.wait_seen("asr", 2)
+        let _ = b.stop()
+        b.note("programme arrêté")
+        note_db(mut b, "tâches arrêtées", "select status || ' ' || attempts || ' fin=' || quote(completed_at) as line from tasks where id in ('$first', '$third') order by duration")
+        note_folder(mut b, "longue en cours", first)
+        note_folder(mut b, "courte en cours", third)
+        b.start()
+        wait_status(mut b, BOB_KEY, first, "completed")
+        wait_status(mut b, BOB_KEY, third, "completed")
+        note_db(mut b, "tâches reprises", "select status || ' ' || attempts as line from tasks where id in ('$first', '$third') order by duration")
+    }
+    if b.case("EXE-12/menage-au-demarrage") {
+        let _ = b.stop()
+        let expired = fixed_id("7")
+        let kept = fixed_id("8")
+        alter(mut b, finished(expired, "x", "2"))
+        alter(mut b, finished(kept, "y", "4000000000"))
+        alter(mut b, "insert into task_chunks values ('$expired', 0, 0.0, 3.0, 'x', '[]'), ('$kept', 0, 0.0, 3.0, 'y', '[]');")
+        for name in [expired.clone(), kept.clone(), "orphelin-vieux", "orphelin-recent"] { put_audio(b, name, tone_wav(100)) }
+        let cmd = std.sys.command("touch")
+        cmd.args = ["-d", "2 hours ago", "${b.dir}/data/tasks/orphelin-vieux", "${b.dir}/data/tasks/$kept"]
+        let _ = try std.sys.Process.run_status(cmd)
+        b.start()
+        wait_db(mut b, "select count(*) || '' as line from tasks where id = '$expired'", "0")
+        wait_gone(b, "orphelin-vieux")
+        note_db(mut b, "tâches", "select id || ' ' || status as line from tasks where id like 'trn_0000%' order by id")
+        note_db(mut b, "morceaux", "select task_id as line from task_chunks where task_id like 'trn_0000%' order by task_id")
+        note_folder(mut b, "tâche expirée", expired)
+        note_folder(mut b, "tâche gardée, vieux", kept)
+        note_folder(mut b, "orphelin vieux", "orphelin-vieux")
+        note_folder(mut b, "orphelin récent", "orphelin-recent")
+        alter(mut b, DROP_FIXED)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// CUT
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// Transcrit un son marqué et note les morceaux reçus par le moteur et les coupes gardées.
+priv fn cut_run(mut b: Bench, ms: u64, marks: Vec<(u64, u64, i64)>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let shown = ""
+    for m in marks { shown.push(" ${m.0}-${m.1}ms@${m.2}") }
+    b.note("son : $ms ms, plages :$shown")
+    let id = tasks_submit(mut b, BOB_KEY, marked_wav(ms, marks), [])
+    wait_status(mut b, BOB_KEY, id, "completed")
+    tasks_note_posts(mut b)
+    note_db(mut b, "coupes", "select quote(cuts) as line from tasks where id = '$id'")
+}
+
+priv fn cut_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("CUT", []) { return }
+    if b.case("CUT-01/silence-le-plus-proche-de-30") { cut_run(mut b, 50000, [(24500, 25500, 0), (32500, 33500, 0)]) }
+    if b.case("CUT-01/egale-distance-la-plus-tot") { cut_run(mut b, 50010, [(26500, 27500, 0), (32500, 33500, 0)]) }
+    if b.case("CUT-01/borne-basse-20") { cut_run(mut b, 50020, [(19500, 20500, 0)]) }
+    if b.case("CUT-01/borne-haute-40") { cut_run(mut b, 50030, [(39500, 40500, 0)]) }
+    if b.case("CUT-01/hors-fenetre-30-exactement") { cut_run(mut b, 75000, [(18500, 19500, 0), (70500, 71500, 0)]) }
+    if b.case("CUT-01/sans-silence") { cut_run(mut b, 100000, []) }
+    if b.case("CUT-01/dernier-morceau-de-40") { cut_run(mut b, 70000, []) }
+    if b.case("CUT-03/plus-de-dix-minutes-bout-a-bout") {
+        let marks: Vec<(u64, u64, i64)> = []
+        for n in 0..22 {
+            let at: u64 = 22000 + n * 27300 + (n % 5) * 1700
+            if at + 800 < 640000 { marks.push((at, at + 400 + (n % 3) * 200, 0)) }
+        }
+        cut_run(mut b, 640000, marks)
+    }
+    if b.case("CUT-04/silence-de-300-ms-repere") { cut_run(mut b, 50040, [(25000, 25310, 0)]) }
+    if b.case("CUT-04/silence-de-200-ms-ignore") { cut_run(mut b, 50050, [(25000, 25200, 0)]) }
+    if b.case("CUT-04/niveau-sous-moins-35-db") { cut_run(mut b, 50060, [(24000, 26000, 400)]) }
+    if b.case("CUT-04/niveau-au-dessus-de-moins-35-db") { cut_run(mut b, 50070, [(24000, 26000, 800)]) }
+    if b.case("CUT-04/silence-jusqu-a-la-fin") { cut_run(mut b, 41000, [(33000, 41000, 0)]) }
+    if b.case("CUT-02/maximum-de-15-s-en-flux") {
+        b.note("silences à 10 s, 12,5 s, 17,4 s et 32,4 s, maximum de 15 s")
+        b.http(tasks_upload(BOB_KEY, marked_wav(46000, [(9500, 10500, 0), (12000, 13000, 0), (16900, 17900, 0), (31900, 32900, 0)]), [("stream", "true")]))
+        b.note_seen("asr")
+    }
+    if b.case("CUT-02/fenetre-de-15-s-bornes-et-absence") {
+        b.note("silences à 6,9 s (hors fenêtre), 18,75 s et 26,25 s (bords), maximum de 15 s")
+        b.http(tasks_upload(BOB_KEY, marked_wav(48000, [(6500, 7300, 0), (18500, 19000, 0), (26000, 26500, 0)]), [("stream", "true")]))
+        b.note_seen("asr")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// CSP
+// ---------------------------------------------------------------------------------------------------------------------
+
+priv fn csp_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("CSP", []) { return }
+    if b.case("CSP-01/requete-d-un-morceau") {
+        b.http(tasks_upload(BOB_KEY, tone_wav(3100), []))
+        b.http(tasks_upload(BOB_KEY, tone_wav(3200), [("language", "FR-ca")]))
+        b.http(tasks_upload(BOB_KEY, tone_wav(3300), [("language", "AUTO")]))
+        b.http(tasks_upload(BOB_KEY, tone_wav(3400), [("language", "de")]))
+        b.note_seen("asr")
+    }
+    if b.case("CSP-02/aucun-terme-du-glossaire") {
+        b.queue("asr", heard("némo tron et light LLM"))
+        b.http(tasks_upload(ANNA_KEY, tone_wav(3500), [("prompt", "Zorglub, Kubernetes"), ("response_format", "verbose_json"), ("timestamp_granularities[]", "word")]))
+        b.note_seen("asr")
+    }
+    if b.case("CSP-02/reunion-et-personnes") {
+        b.queue("asr", Answer.json("{\"text\": \" a b c d \", \"segments\": [{\"speaker\": 1, \"words\": [{\"word\": \"a\", \"start\": 0, \"end\": 1}]}, {\"words\": [{\"word\": \"b\", \"start\": \"1.5\", \"end\": 2}]}, {\"speaker\": \"0\", \"words\": [{\"word\": \"c\", \"start\": 2, \"end\": 2.5}]}, {\"speaker\": \"0\"}, {\"speaker\": 1, \"words\": [{\"word\": \"d\", \"start\": 2.5, \"end\": 3}]}]}"))
+        b.http(tasks_upload(ANNA_KEY, tone_wav(3600), [("model", "dictee-diarize"), ("response_format", "diarized_json"), ("language", "fr")]))
+        b.note_seen("asr")
+    }
+    if b.case("CSP-03/pret-seulement-si-ok") {
+        b.queue("asr", Answer.status(503))
+        b.queue("asr /health", Answer.json("{\"status\": \"ko\"}"))
+        b.queue("asr /health", Answer.json("[\"ok\"]"))
+        b.queue("asr /health", Answer.json("illisible"))
+        b.http(tasks_upload(BOB_KEY, tone_wav(3700), []))
+        b.note_seen("asr")
+    }
+    if b.case("CSP-04/statuts-d-erreur") {
+        let n: u64 = 0
+        for status in [500u16, 418, 301] {
+            n += 1
+            b.queue("asr", Answer.status(status))
+            b.http(tasks_upload(BOB_KEY, tone_wav(3800 + n), []))
+        }
+        b.note_seen("asr")
+    }
+    if b.case("CSP-04/reponses-illisibles") {
+        let bodies = [
+            "pas du json", "[]", "{}", "{\"text\": \"a\"}", "{\"segments\": []}", "{\"text\": 3, \"segments\": []}",
+            "{\"text\": \"a\", \"segments\": [{\"words\": [{\"word\": \"a\"}]}]}",
+            "{\"text\": \"a\", \"segments\": [{\"words\": [{\"word\": \"a\", \"start\": \"x\", \"end\": 1}]}]}",
+        ]
+        let n: u64 = 0
+        for body in bodies {
+            n += 1
+            b.note("réponse du moteur : $body")
+            b.queue("asr", Answer.json(body))
+            b.http(tasks_upload(BOB_KEY, tone_wav(3900 + n), []))
+        }
+        b.note_log("starts=", 8)
+    }
+    if b.case("CSP-04/sans-parole") {
+        b.queue("asr", Answer.json("{\"text\": \"\", \"segments\": []}"))
+        b.queue("asr", Answer.json("{\"text\": \"  \", \"segments\": [{\"words\": null}, {}]}"))
+        b.http(tasks_upload(BOB_KEY, tone_wav(4000), [("response_format", "verbose_json"), ("timestamp_granularities[]", "word")]))
+        b.http(tasks_upload(BOB_KEY, tone_wav(4100), [("model", "dictee-diarize"), ("response_format", "verbose_json")]))
+    }
+    if b.case("CSP-04/connexion-coupee-pendant-la-reponse") {
+        let partial = heard("un")
+        partial.cut_after = .Some(10)
+        b.queue("asr", move partial)
+        b.queue("asr", heard("un"))
+        b.http(tasks_upload(BOB_KEY, tone_wav(4200), []))
+        b.note_seen("asr")
+    }
+    if b.case("CSP-06/abandon-ferme-la-requete") {
+        b.queue("asr", Answer.held(heard("un"), "jamais"))
+        let id = tasks_submit(mut b, BOB_KEY, tone_wav(4300), [("model", "dictee-diarize")])
+        b.wait_seen("asr", 1)
+        cancel(mut b, BOB_KEY, id)
+        b.wait_seen("asr", 2)
+        note_hangups(mut b)
+    }
+    if b.case("CSP-07/avancement-plafonne-a-95-pour-cent") {
+        b.queue("asr", Answer.held(heard("un"), "g"))
+        let id = tasks_submit(mut b, BOB_KEY, tone_wav(10000), [("model", "dictee-diarize")])
+        b.wait_seen("asr", 1)
+        show_task(mut b, BOB_KEY, id, "")
+        wait_db(mut b, "select (progress > 0) || '' as line from tasks where id = '$id'", "1")
+        show_task(mut b, BOB_KEY, id, "")
+        b.open_gate("g")
+        wait_status(mut b, BOB_KEY, id, "completed")
+        show_task(mut b, BOB_KEY, id, "")
+        b.note_log("starts=", 1)
+    }
+    if b.case("CSP-07/quatre-fois-le-temps-ecoule") {
+        b.queue("asr", Answer.held(heard("un"), "g"))
+        let id = tasks_submit(mut b, BOB_KEY, tone_wav(400000), [("model", "dictee-diarize")])
+        b.wait_seen("asr", 1)
+        wait_db(mut b, "select (progress > 0) || '' as line from tasks where id = '$id'", "1")
+        // Au premier calcul, 5 s après l'envoi, 20 s d'audio sur 400 ; à deux décimales pour ignorer la gigue.
+        note_db(mut b, "avancement", "select round(progress, 2) || '' as line from tasks where id = '$id'")
+        b.open_gate("g")
+        wait_status(mut b, BOB_KEY, id, "completed")
+    }
+    if b.case("CSP-08/flux-d-un-seul-morceau") {
+        b.http(tasks_upload(BOB_KEY, tone_wav(15000), [("stream", "true")]))
+        b.note_seen("asr")
+    }
+    if b.case("CSP-08/flux-en-morceaux") {
+        for word in ["un", "deux", "trois"] { b.queue("asr", heard(word)) }
+        b.http(tasks_upload(BOB_KEY, tone_wav(35000), [("stream", "true"), ("language", "fr")]))
+        b.note_seen("asr")
+        note_db(mut b, "tâches de ce son", "select count(*) || '' as line from tasks where duration = 35.0")
+    }
+    if b.case("CSP-08/reunion-en-flux-en-une-passe") {
+        b.http(tasks_upload(BOB_KEY, tone_wav(36000), [("stream", "true"), ("model", "dictee-diarize")]))
+        b.note_seen("asr")
+    }
+    if !b.group("CSP", [("DIAR_METHOD", "pyannote"), ("CRISPASR_URL", "http://127.0.0.1:$ASR_PORT///"), ("CRISPASR_API_KEY", "autre-cle")]) { return }
+    if b.case("CSP-01/adresse-cle-et-methode-reglees") {
+        b.http(tasks_upload(BOB_KEY, tone_wav(3100), []))
+        b.http(tasks_upload(BOB_KEY, tone_wav(3200), [("model", "dictee-diarize")]))
+        b.note_seen("asr")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// DB
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// Le cookie d'une session ouverte, signé comme le fait `SessionMiddleware` de Starlette.
+priv fn tasks_session_cookie(user: u64, sub: str) -> str needs { std.sys.Clock } {
+    let payload = std.enc.base64_str(std.bytes.of_str("{\"user_id\": $user, \"sub\": \"$sub\", \"csrf\": \"jeton-du-banc\"}"), .Standard)
+    let now = tasks_unix_now().to_u64()
+    let stamp: Vec<u8> = []
+    for i in 0..8 {
+        let byte = ((now >> (56 - 8 * i)) & 255).to_u8()
+        if byte != 0 || stamp.len() > 0 { stamp.push(byte) }
+    }
+    let value = "$payload.${std.enc.base64_str(stamp.view_of(), .UrlNoPad)}"
+    let key = std.crypto.sha1(std.bytes.of_str("itsdangerous.Signersigner$SESSION_SECRET"))
+    let tag = std.crypto.hmac_sha1(key, std.bytes.of_str(value))
+    "session=$value.${std.enc.base64_str(tag, .UrlNoPad)}"
+}
+
+/// Envoie un formulaire de la page avec la session d'un compte et rend la réponse, dont seul le statut est noté : le
+/// HTML relève des cas de la page.
+priv fn page_post(mut b: Bench, user: u64, sub: str, path: str, fields: Vec<(str, str)>, label: str) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    page_post_to(mut b, user, sub, path, path, fields, label)
+}
+
+/// La même, en notant `shown` à la place du chemin, quand celui-ci porte un numéro qui dépend des cas déjà joués.
+priv fn page_post_to(
+    mut b: Bench, user: u64, sub: str, path: str, shown: str, fields: Vec<(str, str)>, label: str,
+) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let all = fields.clone()
+    all.push(("csrf", "jeton-du-banc"))
+    let r = post(path).header("Cookie", tasks_session_cookie(user, sub)).urlencoded(all, label)
+    b.note("> POST $shown compte $user $label")
+    let reply = tasks_quiet(r)
+    b.note("< ${reply.status}")
+    reply
+}
+
+/// La clé en clair que montre la page après sa création : le premier mot en `dk_` d'au moins 40 caractères, les
+/// préfixes affichés étant plus courts.
+priv fn new_key(page: str) -> str {
+    let i: u64 = 0
+    while (try page.find_from("dk_", i)).ok() is .Some(at) {
+        let end = at + 3
+        while end < page.len() {
+            let c = page.byte(end)
+            let ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '-'
+            if !ok { break }
+            end += 1
+        }
+        if end - at >= 40 { return page[at..end].clone() }
+        i = end
+    }
+    ""
+}
+
+priv fn db_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("DB", []) { return }
+    if b.case("DB-01/cle-creee-et-rangee-hachee") {
+        let first = new_key(page_post(mut b, 1, "sub-anna", "/keys", [("label", "Android")], "{label=Android}").text())
+        let second = new_key(page_post(mut b, 1, "sub-anna", "/keys", [("label", "Android")], "{label=Android}").text())
+        b.note("préfixe dk_ : ${first.starts_with("dk_")} ; au moins 40 caractères : ${first.len() >= 40} ; deux clés différentes : ${first != second}")
+        let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(first)))
+        let prefix: str = if first.len() >= 10 { first[0..10].clone() } else { "" }
+        note_db(mut b, "lignes au bon hachage et au préfixe de 10 caractères", "select count(*) || '' as line from api_keys where hash = '$hash' and prefix = '$prefix'")
+        note_db(mut b, "lignes qui gardent la clé en clair", "select count(*) || '' as line from api_keys where hash = '$first' or prefix = '$first' or label = '$first'")
+        let used = tasks_quiet(get("/v1/models").auth(first))
+        b.note("la clé neuve ouvre /v1 : ${used.status}")
+    }
+    if b.case("DB-02/dernier-usage") {
+        note_db(mut b, "avant", "select coalesce(last_used_at, 'NULL') as line from api_keys where id = 2")
+        b.http(get("/v1/models").auth(BOB_KEY))
+        note_db(mut b, "après un usage", "select last_used_at as line from api_keys where id = 2")
+        alter(mut b, "update api_keys set last_used_at = '2000-01-01T00:00:00+00:00' where id = 2;")
+        b.http(get("/v1/models").auth(BOB_KEY))
+        note_db(mut b, "date renouvelée", "select (last_used_at > '2001') || '' as line from api_keys where id = 2")
+        b.http(get("/v1/models").auth(SERVICE_KEY))
+        note_db(mut b, "l'autre clé", "select coalesce(last_used_at, 'NULL') as line from api_keys where id = 1")
+    }
+    if b.case("DB-03/revocation") {
+        let _ = page_post(mut b, 2, "sub-bob", "/keys/1/revoke", [], "{}")
+        note_db(mut b, "clé d'un autre", "select coalesce(revoked_at, 'NULL') as line from api_keys where id = 1")
+        let key = new_key(page_post(mut b, 2, "sub-bob", "/keys", [("label", "Montre")], "{label=Montre}").text())
+        let id = db_first(b, "select id || '' as line from api_keys where label = 'Montre'")
+        let _ = page_post_to(mut b, 2, "sub-bob", "/keys/$id/revoke", "/keys/(Montre)/revoke", [], "{}")
+        note_db(mut b, "date de révocation", "select revoked_at as line from api_keys where id = $id")
+        alter(mut b, "update api_keys set revoked_at = '2000-01-01T00:00:00+00:00' where id = $id and revoked_at is not null;")
+        let _ = page_post_to(mut b, 2, "sub-bob", "/keys/$id/revoke", "/keys/(Montre)/revoke", [], "{}")
+        note_db(mut b, "première date gardée", "select (revoked_at = '2000-01-01T00:00:00+00:00') || '' as line from api_keys where id = $id")
+        b.http(get("/v1/models").auth(key))
+        note_db(mut b, "usage d'une clé révoquée", "select coalesce(last_used_at, 'NULL') as line from api_keys where id = $id")
+        let page = tasks_quiet(get("/").header("Cookie", tasks_session_cookie(2, "sub-bob")))
+        let text = page.text()
+        let mine: str = BOB_KEY[0..10].clone()
+        let theirs: str = ANNA_KEY[0..10].clone()
+        b.note("page de Bob : ${page.status}, sa clé : ${text.contains(mine)}, celle d'Anna : ${text.contains(theirs)}")
+    }
+    if b.case("DB-04/dates-iso-en-utc") {
+        let _ = page_post(mut b, 1, "sub-anna", "/keys", [("label", "Date")], "{label=Date}")
+        note_db(mut b, "forme", "select created_at as line from api_keys where label = 'Date'")
+        note_db(mut b, "longueur et fuseau", "select length(created_at) || ' ' || substr(created_at, 20) || ' récente=' || (abs(strftime('%s','now') - strftime('%s', created_at)) < 60) as line from api_keys where label = 'Date'")
+    }
+    if b.case("DB-05/email-sans-casse") {
+        let id = tasks_submit(mut b, ANNA_KEY, tone_wav(2000), [])
+        wait_status(mut b, ANNA_KEY, id, "completed")
+        let url = "/v1/audio/transcriptions/$id"
+        b.http(get(url).auth(SERVICE_KEY).header("X-OpenWebUI-User-Email", "  ANNA@Exemple.TEST "))
+        b.http(get(url).auth(SERVICE_KEY).header("X-OpenWebUI-User-Email", "bob@EXEMPLE.test"))
+    }
+    if b.case("DB-06/reglages-partiels-et-effaces") {
+        let query = "select 'glossaire=' || quote(glossary) || ' consignes=' || quote(instructions) || ' voix=' || quote(voice) as line from settings where user_id = 2"
+        note_db(mut b, "au départ", query)
+        let _ = page_post(mut b, 2, "sub-bob", "/settings", [("glossary", "Zorglub"), ("voice", "sofia")], "{glossary=Zorglub, voice=sofia}")
+        note_db(mut b, "glossaire et voix", query)
+        let _ = page_post(mut b, 2, "sub-bob", "/settings", [("instructions", "Sois bref.")], "{instructions=Sois bref.}")
+        note_db(mut b, "consignes seules", query)
+        let _ = page_post(mut b, 2, "sub-bob", "/settings", [("voice", "")], "{voice=}")
+        note_db(mut b, "voix vide refusée par la page", query)
+        let _ = page_post(mut b, 2, "sub-bob", "/settings", [("glossary", ""), ("instructions", "")], "{glossary=, instructions=}")
+        note_db(mut b, "tout effacé", query)
+        note_db(mut b, "Anna inchangée", "select 'voix=' || voice as line from settings where user_id = 1")
+    }
+}
+
+/// La version du schéma, lue dans l'en-tête du fichier SQLite (octets 60 à 63, gros-boutiste).
+priv fn note_version(mut b: Bench) needs { std.sys.Fs } {
+    let bytes: Vec<u8> = std.sys.Fs.read("${b.dir}/data/dictee.db") ?? []
+    let version: u64 = 0
+    if bytes.len() >= 64 {
+        for i in 60..64 { version = version * 256 + bytes[i].to_u64() }
+    }
+    b.note("base user_version : $version")
+}
+
+/// Met un `create` sous une forme qui ne dépend ni de la casse ni de la mise en page.
+priv fn flat_sql(text: str) -> str {
+    let out = ""
+    let gap = false
+    for c in text.chars() {
+        if c == 32 || c == 10 || c == 13 || c == 9 {
+            gap = true
+            continue
+        }
+        let punct = c == 40 || c == 41 || c == 44
+        if gap && !punct && !out.is_empty() && !out.ends_with("(") && !out.ends_with(",") { out.push(" ") }
+        gap = false
+        out.push_scalar(if c >= 65 && c <= 90 { c + 32 } else { c })
+    }
+    out
+}
+
+/// La version, les tables, les index et la définition de ce qu'ajoute la version 2.
+priv fn note_schema(mut b: Bench) needs { std.sys.Fs, std.sys.Clock } {
+    note_version(mut b)
+    note_db(mut b, "objet", "select type || ' ' || case when name like 'sqlite_autoindex%' then 'automatique sur ' || tbl_name else name end as line from sqlite_master order by type, tbl_name, name")
+    let added = "select sql as line from sqlite_master where name in ('tasks', 'task_chunks', 'tasks_identical') order by name"
+    for l in db_lines(b, "${b.dir}/data/dictee.db", added) { b.note("base définition : ${flat_sql(l)}") }
+}
+
+priv fn note_accounts(mut b: Bench) needs { std.sys.Fs, std.sys.Clock } {
+    note_db(mut b, "compte", "select id || ' ' || sub || ' ' || name as line from users order by id")
+    note_db(mut b, "nombre de clés", "select count(*) || '' as line from api_keys")
+}
+
+/// Arrête le programme, transforme la base, puis le relance.
+priv fn reopen(mut b: Bench, script: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let _ = b.stop()
+    alter(mut b, script)
+    b.start()
+    b.http(get("/v1/models").auth(ANNA_KEY))
+}
+
+priv fn db_schema_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("DB", []) { return }
+    if b.case("DB-07/version-1") {
+        reopen(mut b, "drop table task_chunks; drop table tasks; pragma user_version = 1;")
+        note_schema(mut b)
+        note_accounts(mut b)
+        b.http(tasks_upload(ANNA_KEY, tone_wav(2100), []))
+    }
+    if b.case("DB-07/sans-version") {
+        reopen(mut b, "drop table if exists task_chunks; drop table if exists tasks; pragma user_version = 0;")
+        note_schema(mut b)
+        note_accounts(mut b)
+    }
+    if b.case("DB-07/sans-version-avec-les-tables") {
+        reopen(mut b, "delete from tasks; ${finished(fixed_id("1"), "gardé", "4000000000")} pragma user_version = 0;")
+        note_version(mut b)
+        show_task(mut b, ANNA_KEY, fixed_id("1"), "")
+    }
+    if b.case("DB-07/version-future") {
+        reopen(mut b, "pragma user_version = 7;")
+        note_version(mut b)
+        note_accounts(mut b)
+    }
+    if !b.group("DB", []) { return }
+    if b.case("DB-07/version-future-sans-les-taches") {
+        let _ = b.stop()
+        alter(mut b, "drop table if exists task_chunks; drop table if exists tasks; pragma user_version = 7;")
+        // Le programme reprend les tâches au démarrage : sans leurs tables, il s'arrête.
+        b.start()
+        b.note("programme arrêté : ${b.exited()}")
+        note_version(mut b)
+        note_db(mut b, "table", "select name as line from sqlite_master where type = 'table' order by name")
+        let _ = b.stop()
+    }
+    if !b.group("DB", []) { return }
+    if b.case("DB-07/base-corrompue") {
+        let _ = b.stop()
+        let garbage = "ceci n'est pas une base SQLite. ".repeat(100)
+        let _ = try std.sys.write_text("${b.dir}/data/dictee.db", garbage)
+        b.start()
+        b.note("programme arrêté : ${b.exited()}")
+        b.note("fichier inchangé : ${(std.sys.Fs.read_text("${b.dir}/data/dictee.db") ?? "") == garbage}")
+        let _ = b.stop()
+    }
+    if !b.group("DB", [("DB_PATH", "${b.dir}/neuf/sous/dossier/dictee.db")]) { return }
+    if b.case("DB-08/dossier-cree-et-donnees-gardees") {
+        let db = "${b.dir}/neuf/sous/dossier/dictee.db"
+        b.note("base créée : ${std.sys.Fs.exists(db) ?? false}")
+        b.note("dossier des tâches créé : ${std.sys.Fs.exists("${b.dir}/neuf/sous/dossier/tasks") ?? false}")
+        b.http(get("/v1/models").auth(ANNA_KEY))
+        let id = tasks_submit(mut b, SERVICE_KEY, tone_wav(2200), [])
+        wait_status(mut b, SERVICE_KEY, id, "completed")
+        restart(mut b)
+        show_task(mut b, SERVICE_KEY, id, "")
+    }
+}

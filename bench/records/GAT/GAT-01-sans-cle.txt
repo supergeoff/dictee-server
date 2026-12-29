@@ -1,0 +1,21 @@
+> GET /v1/realtime
+< 401
+< content-length: 0
+> HEAD /v1/realtime
+< 401
+> OPTIONS /v1/realtime
+< 401
+< content-length: 0
+> DELETE /v1/realtime
+< 401
+< content-length: 0
+> POST / x
+< 401
+< content-length: 0
+> WS /v1/realtime
+< 401
+< content-length: 0
+> GET http://exemple.invalid/v1/realtime
+< 401
+< content-length: 0
+demandes reçues par le service : 0

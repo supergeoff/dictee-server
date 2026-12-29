@@ -1,0 +1,5 @@
+> POST /v1/audio/transcriptions {background=faux, file=1450 ms}
+< 400
+< content-length: 125
+< content-type: application/json
+{"error":{"message":"background must be 'true' or 'false'.","type":"invalid_request_error","param":"background","code":null}}

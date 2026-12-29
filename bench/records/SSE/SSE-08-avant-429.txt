@@ -1,0 +1,7 @@
+> POST /v1/audio/transcriptions {stream=true, file=essai.wav 51244 octets}
+< 429
+< content-length: 128
+< content-type: application/json
+{"error":{"message":"The speech engine is busy, try again shortly.","type":"rate_limit_error","param":null,"code":"overloaded"}}
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 51244 octets crc=3600802246]
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=1.6 engine_ms=<durée> llm_ms=- decision=- mismatch=0 status=429 task=-

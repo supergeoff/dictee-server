@@ -1,0 +1,81 @@
+/// Ce que la page et la connexion gardent d'une requête à l'autre : les métadonnées et les clés du fournisseur d'identité, les voix du
+/// moteur et l'aperçu de chaque voix. Un échec n'est jamais gardé.
+namespace dictee
+
+pub shareable service WebCache {
+    fn metadata() -> Option<str>;
+    fn keep_metadata(json: str);
+    fn keys() -> Option<str>;
+    fn keep_keys(json: str);
+    fn voices() -> Option<Vec<str>>;
+    fn keep_voices(voices: Vec<str>);
+    fn preview(voice: str) -> Option<Vec<u8>>;
+    /// Réserve la fabrication de l'aperçu de `voice` ; faux s'il est déjà gardé ou si une autre requête s'en charge.
+    fn claim_preview(voice: str) -> bool;
+    /// Rend la réservation, et garde l'aperçu s'il a été fabriqué.
+    fn finish_preview(voice: str, mp3: Option<Vec<u8>>);
+}
+
+struct Kept {
+    metadata: Option<str>
+    keys: Option<str>
+    voices: Option<Vec<str>>
+    previews: Map<str, Vec<u8>>
+    making: Map<str, bool>
+}
+
+pub layer WebCache.Memory: WebCache {
+    let kept: std.sync.Mutex<Kept> = std.sync.Mutex.new(Kept {
+        metadata: .None, keys: .None, voices: .None, previews: Map.new<str, Vec<u8>>(), making: Map.new<str, bool>(),
+    })
+    defer free_kept(move kept)
+
+    fn metadata() -> Option<str> {
+        kept.with { mut held => held.metadata.clone() }
+    }
+
+    fn keep_metadata(json: str) {
+        kept.with { mut held => held.metadata = .Some(json.clone()) }
+    }
+
+    fn keys() -> Option<str> {
+        kept.with { mut held => held.keys.clone() }
+    }
+
+    fn keep_keys(json: str) {
+        kept.with { mut held => held.keys = .Some(json.clone()) }
+    }
+
+    fn voices() -> Option<Vec<str>> {
+        kept.with { mut held => held.voices.clone() }
+    }
+
+    fn keep_voices(voices: Vec<str>) {
+        kept.with { mut held => held.voices = .Some(voices.clone()) }
+    }
+
+    fn preview(voice: str) -> Option<Vec<u8>> {
+        kept.with { mut held =>
+            held.previews.get_cloned(voice)
+        }
+    }
+
+    fn claim_preview(voice: str) -> bool {
+        kept.with { mut held =>
+            let free = !held.previews.contains(voice) && !(held.making.get(voice) ?? false)
+            if free { held.making.insert(voice.clone(), true) }
+            free
+        }
+    }
+
+    fn finish_preview(voice: str, mp3: Option<Vec<u8>>) {
+        kept.with { mut held =>
+            held.making.insert(voice.clone(), false)
+            if mp3 is .Some(bytes) { held.previews.insert(voice.clone(), bytes.clone()) }
+        }
+    }
+}
+
+fn free_kept(move kept: std.sync.Mutex<Kept>) {
+    let _ = std.sync.Mutex.into_inner(move kept)
+}

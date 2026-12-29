@@ -1,0 +1,179 @@
+/// Réglages de dictee, lus dans les variables d'environnement.
+namespace dictee
+
+pub struct Settings {
+    pub litellm_url: str
+    pub litellm_api_key: str
+    pub openwebui_service_key: str
+    pub oidc_issuer: str
+    pub oidc_client_id: str
+    pub oidc_client_secret: str
+    pub public_url: str
+    pub session_secret: str
+    pub crispasr_url: str
+    pub crispasr_api_key: str
+    /// Méthode de séparation des personnes que le moteur de fichiers demande au serveur.
+    pub diar_method: str
+    pub live_command: str
+    pub live_model_path: str
+    pub live_vad_model_path: str
+    pub live_max_sessions: u64
+    pub live_threads: i64
+    /// Réglages de fenêtre de la dictée en direct, déjà découpés comme une ligne de shell.
+    pub live_stream_args: Vec<str>
+    pub tts_url: str
+    pub tts_sample_rate: i64
+    pub tts_max_concurrent: u64
+    pub cleanup_model: str
+    pub default_voice: str
+    pub long_audio_seconds: f64
+    pub max_upload_mb: i64
+    /// Tâches longues en attente, en plus de celle qui tourne ; au-delà, l'envoi reçoit 429 `long_audio_busy`.
+    pub max_queued_long: i64
+    /// Durée de conservation d'un résultat, comptée depuis la fin de la tâche.
+    pub task_retention_hours: f64
+    pub db_path: str
+}
+
+/// Toutes les variables que dictee lit.
+pub const SETTING_NAMES: [str; 30] = [
+    "CLEANUP_MODEL", "CRISPASR_API_KEY", "CRISPASR_URL", "DB_PATH", "DEFAULT_VOICE", "DIAR_METHOD", "LITELLM_API_KEY",
+    "LITELLM_URL", "LIVE_COMMAND", "LIVE_ENGINE", "LIVE_MAX_SESSIONS", "LIVE_MODEL_PATH", "LIVE_STREAM_ARGS",
+    "LIVE_THREADS", "LIVE_VAD_MODEL_PATH", "LONG_AUDIO_SECONDS", "MAX_QUEUED_LONG", "MAX_UPLOAD_MB", "OIDC_CLIENT_ID",
+    "OIDC_CLIENT_SECRET", "OIDC_ISSUER", "OPENWEBUI_SERVICE_KEY", "PUBLIC_URL", "SESSION_SECRET", "STT_ENGINE",
+    "TASK_RETENTION_HOURS", "TTS_ENGINE", "TTS_MAX_CONCURRENT", "TTS_SAMPLE_RATE", "TTS_URL",
+]
+
+/// Le réglage qui empêche dictee de démarrer, dit en une phrase.
+pub struct BadSettings {
+    pub message: str
+}
+
+/// Le dossier `tasks`, à côté de la base, où chaque tâche garde son audio le temps du traitement.
+pub fn Settings.tasks_dir(s: Settings) -> str {
+    std.path.join(std.path.parent(s.db_path) ?? ".", "tasks")
+}
+
+/// La durée de conservation, en secondes.
+pub fn Settings.retention_s(s: Settings) -> f64 {
+    s.task_retention_hours * 3600.0
+}
+
+/// Lit les réglages ; une variable vide ou faite d'espaces compte comme absente.
+pub fn read_settings(env: Map<str, str>) -> Settings fails { BadSettings } {
+    choose(env, "STT_ENGINE", "crispasr")?
+    choose(env, "LIVE_ENGINE", "crispasr-stream")?
+    choose(env, "TTS_ENGINE", "openai")?
+    let missing: Vec<str> = []
+    for name in [
+        "LITELLM_URL", "LITELLM_API_KEY", "OPENWEBUI_SERVICE_KEY", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET",
+        "PUBLIC_URL", "SESSION_SECRET", "CRISPASR_API_KEY",
+    ] {
+        if given(env, name) is .None { missing.push(name.clone()) }
+    }
+    if !missing.is_empty() {
+        fail BadSettings { message: "missing required environment variables: ${std.text.join(missing, ", ")}" }
+    }
+    let live_max_sessions = int_of(env, "LIVE_MAX_SESSIONS", 2)?
+    let live_threads = int_of(env, "LIVE_THREADS", 4)?
+    let tts_sample_rate = int_of(env, "TTS_SAMPLE_RATE", 24000)?
+    let tts_max_concurrent = int_of(env, "TTS_MAX_CONCURRENT", 1)?
+    let long_audio_seconds = float_of(env, "LONG_AUDIO_SECONDS", 600.0)?
+    let max_upload_mb = int_of(env, "MAX_UPLOAD_MB", 300)?
+    let max_queued_long = int_of(env, "MAX_QUEUED_LONG", 3)?
+    let task_retention_hours = float_of(env, "TASK_RETENTION_HOURS", 24.0)?
+    Settings {
+        tts_max_concurrent: at_least_one("TTS_MAX_CONCURRENT", tts_max_concurrent)?,
+        live_max_sessions: at_least_one("LIVE_MAX_SESSIONS", live_max_sessions)?,
+        litellm_url: text_of(env, "LITELLM_URL", ""),
+        litellm_api_key: text_of(env, "LITELLM_API_KEY", ""),
+        openwebui_service_key: text_of(env, "OPENWEBUI_SERVICE_KEY", ""),
+        oidc_issuer: text_of(env, "OIDC_ISSUER", ""),
+        oidc_client_id: text_of(env, "OIDC_CLIENT_ID", ""),
+        oidc_client_secret: text_of(env, "OIDC_CLIENT_SECRET", ""),
+        public_url: text_of(env, "PUBLIC_URL", ""),
+        session_secret: text_of(env, "SESSION_SECRET", ""),
+        crispasr_url: text_of(env, "CRISPASR_URL", "http://crispasr:8080"),
+        crispasr_api_key: text_of(env, "CRISPASR_API_KEY", ""),
+        diar_method: text_of(env, "DIAR_METHOD", "sortformer"),
+        live_command: text_of(env, "LIVE_COMMAND", "crispasr"),
+        live_model_path: text_of(env, "LIVE_MODEL_PATH", "/models/current/asr.gguf"),
+        live_vad_model_path: text_of(env, "LIVE_VAD_MODEL_PATH", "/models/current/vad.bin"),
+        live_threads,
+        live_stream_args: shell_words(text_of(env, "LIVE_STREAM_ARGS", ""))?,
+        tts_url: text_of(env, "TTS_URL", "http://phonon:8880"),
+        tts_sample_rate,
+        cleanup_model: text_of(env, "CLEANUP_MODEL", "simple"),
+        default_voice: text_of(env, "DEFAULT_VOICE", "Lucien"),
+        long_audio_seconds,
+        max_upload_mb,
+        max_queued_long,
+        task_retention_hours,
+        db_path: text_of(env, "DB_PATH", "/data/dictee.db"),
+    }
+}
+
+fn given(env: Map<str, str>, name: str) -> Option<str> {
+    let value: str = env.get(name) ?? ""
+    if py_strip(value).is_empty() { .None } else { .Some(value.clone()) }
+}
+
+fn text_of(env: Map<str, str>, name: str, default: str) -> str {
+    given(env, name) ?? default.clone()
+}
+
+/// Refuse un moteur inconnu : chaque rôle n'en accepte qu'un.
+fn choose(env: Map<str, str>, name: str, accepted: str) fails { BadSettings } {
+    let value = text_of(env, name, accepted)
+    if value != accepted { fail BadSettings { message: "$name must be one of $accepted, got ${py_repr(value)}" } }
+}
+
+fn int_of(env: Map<str, str>, name: str, default: i64) -> i64 fails { BadSettings } {
+    let .Some(raw) = given(env, name) else { return default }
+    py_int(raw) ?? fail BadSettings { message: "$name must be a int, got ${py_repr(raw)}" }
+}
+
+fn float_of(env: Map<str, str>, name: str, default: f64) -> f64 fails { BadSettings } {
+    let .Some(raw) = given(env, name) else { return default }
+    std.num.parse_f64(py_strip(raw)) ?? fail BadSettings { message: "$name must be a float, got ${py_repr(raw)}" }
+}
+
+/// Une file bornée à 0 ou moins ferait attendre tout appel sans fin.
+fn at_least_one(name: str, n: i64) -> u64 fails { BadSettings } {
+    if n < 1 { fail BadSettings { message: "$name must be at least 1, got $n" } }
+    n.to_u64()
+}
+
+/// Découpe une ligne comme un shell : espaces, guillemets simples et doubles, barre oblique inverse.
+pub fn shell_words(line: str) -> Vec<str> fails { BadSettings } {
+    let out: Vec<str> = []
+    let word = ""
+    let started = false
+    let quote: u32 = 0
+    let escaped = false
+    for c: u32 in line.chars() {
+        if escaped {
+            if quote == 34 && c != 34 && c != 92 { word.push("\\") }
+            word.push_scalar(c)
+            escaped = false
+        } else if c == 92 && quote != 39 {
+            escaped = true
+            started = true
+        } else if quote != 0 {
+            if c == quote { quote = 0 } else { word.push_scalar(c) }
+        } else if c == 34 || c == 39 {
+            quote = c
+            started = true
+        } else if c == 32 || c == 9 || c == 10 || c == 13 {
+            if started { out.push(word.clone()) }
+            word = ""
+            started = false
+        } else {
+            word.push_scalar(c)
+            started = true
+        }
+    }
+    if quote != 0 || escaped { fail BadSettings { message: "LIVE_STREAM_ARGS has an unfinished quote" } }
+    if started { out.push(word.clone()) }
+    out
+}

@@ -1,0 +1,20 @@
+> POST /v1/audio/transcriptions {background=true, file=5300 ms}
+< 200
+< content-length: 223
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"queued","model":"","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":5.3,"progress":0.0,"error":null,"output":null}
+> POST /v1/audio/transcriptions {model=dictee-clean, background=true, file=5300 ms}
+< 200
+< content-length: 235
+< content-type: application/json
+{"id":"<trn 2>","object":"audio.transcription.task","status":"queued","model":"dictee-clean","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":5.3,"progress":0.0,"error":null,"output":null}
+> POST /v1/audio/transcriptions {background=true, file=5300 ms}
+< 200
+< content-length: 268
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"completed","model":"","created_at":<instant>,"completed_at":<instant>,"expires_at":<instant>,"duration":5.3,"progress":1.0,"error":null,"output":{"text":"Bonjour à tous. Salut."}}
+> POST /v1/audio/transcriptions {model=dictee-clean, background=true, file=5300 ms}
+< 200
+< content-length: 235
+< content-type: application/json
+{"id":"<trn 3>","object":"audio.transcription.task","status":"queued","model":"dictee-clean","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":5.3,"progress":0.0,"error":null,"output":null}

@@ -1,0 +1,18 @@
+> GET /v1/realtime [avec la clé]
+< 404
+< content-length: 0
+> HEAD /v1/realtime [avec la clé]
+< 404
+> OPTIONS /v1/realtime [avec la clé]
+< 404
+< content-length: 0
+> PUT /v1/realtime [avec la clé]
+< 404
+< content-length: 0
+> POST / [avec la clé]
+< 404
+< content-length: 0
+> GET /health [avec la clé]
+< 404
+< content-length: 0
+demandes reçues par le service : 0

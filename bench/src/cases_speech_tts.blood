@@ -1,0 +1,401 @@
+/// Les cas de la voix : famille TTS.
+namespace bench
+
+pub fn tts_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    tts_fields(mut b)
+    tts_voices(mut b)
+    tts_split(mut b)
+    tts_engine(mut b)
+    tts_other_settings(mut b)
+}
+
+priv fn tts_fields(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("TTS", []) { return }
+    if b.case("TTS-01/mp3-par-defaut") {
+        b.http(speak_req(ANNA_KEY, "{\"model\": \"tts-1\", \"input\": \"Bonjour à tous.\", \"voice\": \"Aria\"}"))
+        note_posts(mut b)
+        b.note_log("route=speech", 1)
+    }
+    for f in ["mp3", "opus", "aac", "flac", "wav", "pcm"] {
+        if b.case("TTS-02/format-$f") {
+            b.http(speak_req(ANNA_KEY, "{\"input\": \"Bonjour à tous. Et bienvenue.\", \"response_format\": \"$f\"}"))
+        }
+    }
+    for c in [("null", "null"), ("inconnu", "\"ogg\""), ("vide", "\"\""), ("majuscules", "\"MP3\""), ("nombre", "3")] {
+        if b.case("TTS-02/response-format-${c.0}") {
+            b.http(speak_req(ANNA_KEY, "{\"input\": \"Bonjour.\", \"response_format\": ${c.1}}"))
+            note_posts(mut b)
+        }
+    }
+    let speeds = [
+        ("basse", "0.25"), ("haute", "4"), ("entier", "2"), ("null", "null"), ("lente", "0.4"), ("trois", "3"),
+        ("trop-basse", "0.24"), ("trop-haute", "4.01"), ("chaine", "\"1\""), ("booleen", "true"), ("nan", "NaN"),
+        ("infini", "Infinity"), ("moins-infini", "-Infinity"), ("objet", "{}"),
+    ]
+    for c in speeds {
+        if b.case("TTS-03/vitesse-${c.0}") {
+            b.http(speak_req(
+                ANNA_KEY,
+                "{\"input\": \"Une phrase assez longue pour mesurer la vitesse.\", \"response_format\": \"wav\", \"speed\": ${c.1}}",
+            ))
+            note_posts(mut b)
+        }
+    }
+    let inputs = [
+        ("absent", "{}"), ("null", "{\"input\": null}"), ("nombre", "{\"input\": 12}"), ("liste", "{\"input\": [\"a\"]}"),
+        ("vide", "{\"input\": \"\"}"), ("blanc", "{\"input\": \" \\n\\t\\u00a0 \"}"),
+        ("sans-lettre", "{\"input\": \"?! … ---\"}"), ("substitut-isole", "{\"input\": \"Salut \\ud800.\"}"),
+        ("substitut-bas-isole", "{\"input\": \"Salut \\udc00.\"}"),
+        ("paire-de-substituts", "{\"input\": \"Salut \\ud83d\\ude00.\", \"response_format\": \"pcm\"}"),
+        ("une-lettre", "{\"input\": \"é\", \"response_format\": \"pcm\"}"),
+        ("un-chiffre", "{\"input\": \"7\", \"response_format\": \"pcm\"}"),
+    ]
+    for c in inputs {
+        if b.case("TTS-04/input-${c.0}") {
+            b.http(speak_req(ANNA_KEY, c.1))
+            note_posts(mut b)
+        }
+    }
+    for n in [4096u64, 4097] {
+        if b.case("TTS-04/input-$n-caracteres") {
+            let text = "é".repeat(n)
+            let body = "{\"input\": \"$text\", \"response_format\": \"pcm\"}"
+            let r = post("/v1/audio/speech").auth(ANNA_KEY).json(body)
+            r.label = "{input = é répété $n fois, response_format = pcm}"
+            b.http(r)
+            b.note("synthèses : ${posts(b)}")
+            b.note_log("route=speech", 1)
+        }
+    }
+    let ordered = [
+        ("input-avant-tout", "{\"input\": \" \", \"response_format\": \"ogg\", \"speed\": 9}"),
+        ("sans-lettre-avant-format", "{\"input\": \"?!\", \"response_format\": \"ogg\", \"speed\": 9}"),
+        ("format-avant-vitesse", "{\"input\": \"Bonjour.\", \"response_format\": \"ogg\", \"speed\": 9}"),
+        ("vitesse-seule", "{\"input\": \"Bonjour.\", \"speed\": 9}"),
+    ]
+    for c in ordered {
+        if b.case("TTS-05/${c.0}") {
+            b.http(speak_req(ANNA_KEY, c.1))
+            note_posts(mut b)
+        }
+    }
+    let bodies = [
+        ("illisible", "{\"input\": "), ("vide", ""), ("tableau", "[1, 2]"), ("chaine", "\"Bonjour\""), ("nombre", "3"),
+        ("null", "null"), ("texte-en-trop", "{\"input\": \"a\"} x"),
+    ]
+    for c in bodies {
+        if b.case("TTS-06/corps-${c.0}") {
+            b.http(speak_req(ANNA_KEY, c.1))
+            note_posts(mut b)
+        }
+    }
+    if b.case("TTS-06/corps-trop-imbrique") {
+        let r = speak_req(ANNA_KEY, "${"[".repeat(100000)}${"]".repeat(100000)}")
+        r.label = "[ répété 100000 fois puis ] répété 100000 fois"
+        b.http(r)
+    }
+    if b.case("TTS-06/corps-utf8-invalide") {
+        let r = post("/v1/audio/speech").auth(ANNA_KEY).header("Content-Type", "application/json")
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str("{\"input\": \"a")
+        bytes.push_byte(255)
+        bytes.push_str("\"}")
+        r.body = std.bytes.Bytes.into_vec(move bytes)
+        r.label = "{input = a suivi de l'octet FF}"
+        b.http(r)
+        note_posts(mut b)
+    }
+    if b.case("TTS-06/corps-de-1-mio-juste") {
+        let fill = "a".repeat(1048576 - 35)
+        let r = speak_req(ANNA_KEY, "{\"input\": \"a\", \"x\": \"$fill\", \"speed\": 9}")
+        r.label = "(objet JSON de ${r.body.len()} octets, speed = 9)"
+        b.http(r)
+    }
+    if b.case("TTS-06/corps-au-dela-de-1-mio") {
+        let fill = "a".repeat(1048600)
+        let r = speak_req(ANNA_KEY, "{\"input\": \"$fill\"}")
+        r.label = "(objet JSON de ${r.body.len()} octets)"
+        b.http(r)
+        note_posts(mut b)
+        b.note_log("route=speech", 1)
+    }
+    if b.case("TTS-07/champs-ignores") {
+        b.http(speak_req(
+            ANNA_KEY,
+            "{\"model\": 7, \"input\": \"Hello there.\", \"language\": \"en\", \"instructions\": \"Shout.\", \"stream_format\": \"sse\", \"autre\": [1], \"response_format\": \"pcm\"}",
+        ))
+        note_posts(mut b)
+        b.note_log("route=speech", 1)
+    }
+    if b.case("TTS-14/requete-au-serveur-de-voix") {
+        b.http(speak_req(BOB_KEY, "{\"model\": \"gpt-4o-mini-tts\", \"input\": \"Bonjour, « Anna » <ici> & là.\", \"voice\": \"john\", \"speed\": 1.5, \"response_format\": \"pcm\"}"))
+        note_posts(mut b)
+    }
+}
+
+/// Un groupe par réglage de compte : la voix d'Anna est `Sofia`, Bob n'en a aucune.
+priv fn tts_voices(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if b.group("TTS", []) {
+        let voices = [
+            ("sans-casse", ANNA_KEY, ", \"voice\": \"lUCIEN\""), ("inconnue-voix-du-compte", ANNA_KEY, ", \"voice\": \"nova\""),
+            ("alias-non-reconnu", ANNA_KEY, ", \"voice\": \"alloy\""), ("absente-voix-du-compte", ANNA_KEY, ""),
+            ("non-textuelle", ANNA_KEY, ", \"voice\": {\"id\": \"John\"}"), ("vide", ANNA_KEY, ", \"voice\": \"\""),
+            ("sans-reglage-voix-par-defaut", BOB_KEY, ""), ("cle-de-service-par-defaut", SERVICE_KEY, ", \"voice\": \"zed\""),
+        ]
+        for c in voices {
+            if b.case("TTS-08/voix-${c.0}") {
+                b.http(speak_req(c.1, "{\"input\": \"Bonjour.\", \"response_format\": \"pcm\"${c.2}}"))
+                note_posts(mut b)
+                b.note_log("route=speech", 1)
+            }
+        }
+    }
+    if b.group("TTS", []) {
+        b.seed = "update settings set voice = 'Ancienne voix' where user_id = 1;"
+        if b.case("TTS-08/voix-du-compte-inconnue-du-moteur") {
+            b.http(speak_req(ANNA_KEY, "{\"input\": \"Bonjour.\", \"response_format\": \"pcm\"}"))
+            note_posts(mut b)
+            b.note_log("unknown to engine", 1)
+            b.note_log("route=speech", 1)
+        }
+    }
+    if b.group("TTS", [("DEFAULT_VOICE", "Zed Ancien")]) {
+        b.seed = "update settings set voice = 'Ancienne' where user_id = 1;"
+        if b.case("TTS-08/voix-du-compte-et-par-defaut-inconnues") {
+            b.http(speak_req(ANNA_KEY, "{\"input\": \"Bonjour.\", \"response_format\": \"pcm\"}"))
+            note_posts(mut b)
+            b.note_log("unknown to engine", 2)
+            b.note_log("route=speech", 1)
+        }
+        if b.case("TTS-08/voix-par-defaut-inconnue-du-moteur") {
+            b.http(speak_req(BOB_KEY, "{\"input\": \"Bonjour.\", \"response_format\": \"pcm\"}"))
+            note_posts(mut b)
+            b.note_log("unknown to engine", 1)
+            b.note_log("route=speech", 1)
+        }
+    }
+    if b.group("TTS", []) {
+        if b.case("TTS-09/liste-des-voix-gardee-apres-reussite") {
+            b.queue("tts /v1/audio/voices", Answer.status(500))
+            b.queue("tts /v1/audio/voices", Answer.json("{\"voices\": \"John\"}"))
+            b.queue("tts /v1/audio/voices", Answer.json("{\"voices\": [\"John\", \"Zoé\"]}"))
+            for _ in 0..4 {
+                b.http(speak_req(BOB_KEY, "{\"input\": \"Bonjour.\", \"voice\": \"zoé\", \"response_format\": \"pcm\"}"))
+            }
+            b.note_seen("tts")
+            b.note_log("route=speech", 4)
+        }
+    }
+}
+
+priv fn tts_split(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("TTS", []) { return }
+    let words = "mot ".repeat(90)
+    let clause = "une proposition assez longue, ".repeat(14)
+    let glued = "x".repeat(650)
+    let mixed = "a, ${"bavardage ".repeat(40)}, fin."
+    let texts = [
+        ("ponctuation-finale", "Un. Deux ! Trois ? Quatre… Cinq"),
+        ("sauts-de-ligne", "Titre\\nSuite\\r\\n\\r\\nFin\\u2028Après\\u0085Encore\\u000bEnfin"),
+        ("espace-avant-le-signe", "Ça va ? Oui\\u00a0! Non\\u202f?"),
+        ("signes-repetes", "Vraiment ?! Oui... Bon!!! Fin"),
+        ("nombres-et-domaines", "Pi vaut 3.14 sur example.org, v1.2.3 aussi. Fin."),
+        ("guillemets-et-parentheses", "Il dit « Salut. » Puis \\\"Bye.\\\" (Fin.) [Vraiment.] « Ah !\\u00a0» Oui.\\u202f» Non.' Si.” Là."),
+        ("morceau-muet-rattache-au-precedent", "Bonjour. ... Salut."),
+        ("morceau-muet-en-tete", "... ?! Bonjour. Salut."),
+        ("signes-colles", "Attends...vraiment.Oui"),
+    ]
+    for c in texts {
+        if b.case("TTS-10/${c.0}") {
+            b.http(speak_req(ANNA_KEY, "{\"input\": \"${c.1}\", \"response_format\": \"pcm\"}"))
+            note_posts(mut b)
+            b.note_log("route=speech", 1)
+        }
+    }
+    let longs = [
+        ("coupe-aux-virgules", clause.clone()), ("coupe-aux-espaces", words.clone()), ("coupe-au-caractere", glued.clone()),
+        ("virgules-puis-espaces", mixed.clone()), ("exactement-300", "${"é".repeat(299)}."),
+        ("de-301", "${"é".repeat(299)} a"), ("signe-seul-apres-coupe", "${"a".repeat(300)}..."),
+    ]
+    for c in longs {
+        if b.case("TTS-10/${c.0}") {
+            let r = speak_req(ANNA_KEY, "{\"input\": \"${c.1}\", \"response_format\": \"pcm\"}")
+            r.label = "{input = ${clip_label(c.1)}, response_format = pcm}"
+            b.http(r)
+            note_posts(mut b)
+            b.note_log("route=speech", 1)
+        }
+    }
+    if b.case("TTS-11/premier-son-avant-la-deuxieme-phrase") {
+        b.queue("tts", Answer.pcm(triangle_pcm(24000, 2000, 8000)))
+        b.queue("tts", Answer.pcm(triangle_pcm(24000, 1000, 8000)).held("suite"))
+        let r = speak_req(ANNA_KEY, "{\"input\": \"Première phrase. Deuxième phrase.\", \"response_format\": \"pcm\"}")
+        match move b.send(r) {
+            .Some(w) => {
+                let until = std.sys.Clock.now() + 15_000_000_000
+                match move w.read_head(until) {
+                    .Some(reply) => {
+                        while w.rx.len() < 1000 && !w.eof {
+                            if !w.fill(until) { break }
+                        }
+                        b.note("premier son reçu avant la fin de la deuxième synthèse : ${w.rx.len() >= 1000}")
+                        b.open_gate("suite")
+                        let whole = w.read_body(mut reply, false, until)
+                        b.note_reply(reply)
+                        b.note("flux entier : $whole")
+                    },
+                    .None => b.note("< aucune réponse"),
+                }
+                w.close()
+            },
+            .None => {},
+        }
+        note_posts(mut b)
+    }
+}
+
+priv fn tts_engine(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !b.group("TTS", []) { return }
+    let body = "{\"input\": \"Bonjour. Au revoir. Merci.\", \"response_format\": \"pcm\"}"
+    if b.case("TTS-12/avant-le-premier-son-500") {
+        b.queue("tts", Answer.status(500))
+        b.http(speak_req(ANNA_KEY, body))
+        note_posts(mut b)
+        b.note_log("route=speech", 1)
+    }
+    if b.case("TTS-12/avant-le-premier-son-400") {
+        b.queue("tts", Answer.status(400))
+        b.http(speak_req(ANNA_KEY, body))
+        b.note_log("route=speech", 1)
+    }
+    if b.case("TTS-12/avant-le-premier-son-coupure") {
+        b.queue("tts", Answer { cut: true })
+        b.http(speak_req(ANNA_KEY, body))
+        note_posts(mut b)
+        b.note_log("route=speech", 1)
+    }
+    for c in [("500", 500u16), ("503", 503), ("400", 400)] {
+        if b.case("TTS-12/apres-le-premier-son-${c.0}") {
+            b.queue("tts", Answer.pcm(triangle_pcm(24000, 500, 8000)))
+            b.queue("tts", Answer.status(c.1))
+            b.http(speak_req(ANNA_KEY, body))
+            note_posts(mut b)
+            b.note_log("speech stream cut", 1)
+            b.note_log("route=speech", 1)
+        }
+    }
+    if b.case("TTS-13/depart-pendant-la-premiere-phrase") {
+        b.queue("tts", Answer.pcm(triangle_pcm(24000, 500, 8000)).held("jamais"))
+        match move b.send(speak_req(ANNA_KEY, body)) {
+            .Some(w) => {
+                wait_posts(mut b, 1)
+                b.note("le client raccroche")
+                w.close()
+            },
+            .None => {},
+        }
+        b.note_log("route=speech", 1)
+        b.wait_seen("tts raccroché", 1)
+        note_posts(mut b)
+    }
+    if b.case("TTS-13/depart-en-plein-flux") {
+        b.queue("tts", Answer.pcm(triangle_pcm(24000, 2000, 8000)))
+        b.queue("tts", Answer.pcm(triangle_pcm(24000, 500, 8000)).held("jamais"))
+        match move b.send(speak_req(ANNA_KEY, body)) {
+            .Some(w) => {
+                let until = std.sys.Clock.now() + 15_000_000_000
+                if w.read_head(until) is .Some(reply) {
+                    b.note("< ${reply.status}")
+                    while w.rx.len() < 1000 && !w.eof {
+                        if !w.fill(until) { break }
+                    }
+                }
+                wait_posts(mut b, 2)
+                b.note("le client raccroche")
+                w.close()
+            },
+            .None => {},
+        }
+        b.note_log("route=speech", 1)
+        b.wait_seen("tts raccroché", 1)
+        note_posts(mut b)
+    }
+    if b.case("TTS-15/une-seule-synthese-a-la-fois") {
+        b.http(speak_req(ANNA_KEY, "{\"input\": \"Échauffement.\", \"response_format\": \"pcm\"}"))
+        b.queue("tts", Answer.pcm(triangle_pcm(24000, 500, 8000)).held("g"))
+        match move b.send(speak_req(ANNA_KEY, "{\"input\": \"Première.\", \"response_format\": \"pcm\"}")) {
+            .Some(first) => {
+                wait_posts(mut b, 2)
+                match move b.send(speak_req(BOB_KEY, "{\"input\": \"Seconde.\", \"response_format\": \"pcm\"}")) {
+                    .Some(second) => {
+                        pause(500)
+                        b.note("synthèses parties pendant que la première attend : ${posts(b) - 1}")
+                        b.open_gate("g")
+                        let _ = b.receive(move first, false)
+                        let _ = b.receive(move second, false)
+                    },
+                    .None => first.close(),
+                }
+            },
+            .None => {},
+        }
+        note_posts(mut b)
+    }
+    if b.case("TTS-15/429-reessaye-puis-reussite") {
+        b.queue("tts", Answer.status(429))
+        b.queue("tts", Answer.status(429))
+        b.http(speak_req(ANNA_KEY, "{\"input\": \"Bonjour.\", \"response_format\": \"pcm\"}"))
+        note_posts(mut b)
+        b.note_log("route=speech", 1)
+    }
+    if b.case("TTS-15/429-persistant-sature") {
+        b.always("tts /v1/audio/speech", Answer.status(429))
+        b.http(speak_req(ANNA_KEY, "{\"input\": \"Bonjour.\", \"response_format\": \"pcm\"}"))
+        b.note("au moins 10 essais : ${posts(b) >= 10}")
+        b.note_log("route=speech", 1)
+    }
+    if b.case("TTS-15/503-indisponible") {
+        b.queue("tts", Answer.status(503))
+        b.http(speak_req(ANNA_KEY, "{\"input\": \"Bonjour.\", \"response_format\": \"pcm\"}"))
+        note_posts(mut b)
+        b.note_log("route=speech", 1)
+    }
+}
+
+priv fn tts_other_settings(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if b.group("TTS", [("TTS_MAX_CONCURRENT", "2")]) {
+        if b.case("TTS-15/deux-syntheses-ensemble") {
+            b.http(speak_req(ANNA_KEY, "{\"input\": \"Échauffement.\", \"response_format\": \"pcm\"}"))
+            b.queue("tts", Answer.pcm(triangle_pcm(24000, 500, 8000)).held("g"))
+            b.queue("tts", Answer.pcm(triangle_pcm(24000, 500, 8000)).held("g"))
+            match move b.send(speak_req(ANNA_KEY, "{\"input\": \"Première.\", \"response_format\": \"pcm\"}")) {
+                .Some(first) => {
+                    wait_posts(mut b, 2)
+                    match move b.send(speak_req(BOB_KEY, "{\"input\": \"Seconde.\", \"response_format\": \"pcm\"}")) {
+                        .Some(second) => {
+                            wait_posts(mut b, 3)
+                            b.note("les deux synthèses sont parties ensemble")
+                            b.open_gate("g")
+                            let _ = b.receive(move first, false)
+                            let _ = b.receive(move second, false)
+                        },
+                        .None => first.close(),
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    if b.group("TTS", [("TTS_URL", "http://127.0.0.1:9/")]) {
+        if b.case("TTS-15/serveur-injoignable") {
+            b.http(speak_req(ANNA_KEY, "{\"input\": \"Bonjour.\", \"response_format\": \"pcm\"}"))
+            b.note_log("route=speech", 1)
+        }
+    }
+}

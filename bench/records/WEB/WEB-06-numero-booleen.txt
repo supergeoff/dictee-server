@@ -1,0 +1,71 @@
+cookie envoyé : user_id booléen
+> GET /
+< 302
+< content-length: 0
+< location: /login
+< vary: Cookie
+> POST /settings {csrf}
+< 403
+< cache-control: no-store
+< content-security-policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; font-src 'self'; media-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'
+< content-type: text/html; charset=utf-8
+< vary: Cookie
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>dictee</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<style>empreinte 1118571955</style>
+</head>
+<body>
+<main class="column">
+<header class="page-header page-header-center">
+<h1 class="brand brand-wordmark">
+<img src="/icon.svg" alt="" width="32" height="32">Dictée</h1>
+</header>
+<section class="card stack">
+<p>Votre session a expiré. Connectez-vous de nouveau.</p>
+<div class="actions">
+<a class="button button-primary" href="/login">Se connecter</a>
+</div>
+</section>
+</main>
+</body>
+</html>
+cookie envoyé : user_id booléen
+> GET /voice/preview?voice=Lucien
+< 401
+< cache-control: no-store
+< content-security-policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; font-src 'self'; media-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'
+< content-type: text/html; charset=utf-8
+< vary: Cookie
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>dictee</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<style>empreinte 1118571955</style>
+</head>
+<body>
+<main class="column">
+<header class="page-header page-header-center">
+<h1 class="brand brand-wordmark">
+<img src="/icon.svg" alt="" width="32" height="32">Dictée</h1>
+</header>
+<section class="card stack">
+<p>Connectez-vous pour écouter les voix.</p>
+<div class="actions">
+<a class="button button-primary" href="/login">Se connecter</a>
+</div>
+</section>
+</main>
+</body>
+</html>

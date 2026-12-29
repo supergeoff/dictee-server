@@ -1,0 +1,7 @@
+> POST /v1/audio/transcriptions en morceaux, 1100000 octets
+< 413
+< content-length: 147
+< content-type: application/json
+{"error":{"message":"The request body is larger than the limit of 1 MB.","type":"invalid_request_error","param":"file","code":"payload_too_large"}}
+dossier data/tasks : []
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=413 task=-

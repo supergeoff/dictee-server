@@ -1,0 +1,397 @@
+/// Les contrôles longs : concurrence, raccrochés, file pleine et redémarrage.
+namespace tools
+
+/// L'avance de la transcription longue sur la requête qui la suit, en secondes.
+const LONG_HEADSTART_MS: u64 = 5000
+const FIRST_DELTA_SECONDS: u64 = 30
+const HANGUP_WINDOW: f64 = 15.0
+/// Une requête synchrone est coupée après ce délai, avant que sa tâche ait fini.
+const CUT_SECONDS: u64 = 5
+const HEALTHY_SECONDS: f64 = 150.0
+/// Le débit minimal de l'envoi d'une requête, en octets par seconde.
+const SEND_MIN_RATE: u64 = 1048576
+
+fn run_long_result(key: str, wav: Vec<u8>) -> (u16, str, str, u64) needs { RunCall } {
+    match move try run_result(key, "dictee", wav.view_of()) {
+        .Ok(r) => (r.status, r.text.clone(), r.body.clone(), r.ended_at),
+        .Err(e) => (0, "", e.message.clone(), std.sys.Clock.now()),
+    }
+}
+
+pub fn check_concurrency(mut state: RunState) -> str needs { RunWorld } fails { RunFail } {
+    let long_wav = state.long_wav()?
+    run_note("audio long : ${fixed(LONG_SECONDS / 60.0, 0)} min, audio court : ${fixed(run_duration(state.dialogue_pcm.len(), SPEECH_RATE), 1)} s")
+    let began = std.sys.Clock.now()
+    let key = state.key.clone()
+    let short_wav = state.fresh_dialogue()?
+    let (short, long) = scope {
+        let task = fork { run_long_result(key, long_wav) }
+        run_pause(LONG_HEADSTART_MS)
+        let short = try run_result(state.key, "dictee", short_wav.view_of())
+        let long = std.tasks.Task.join(move task)
+        (move short, move long)
+    }
+    let .Ok(long) = move long else { fail RunFail { message: "ReadError : la longue n'a pas abouti" } }
+    let short = match move short {
+        .Ok(short) => move short,
+        .Err(e) => fail RunFail { message: e.message.clone() },
+    }
+    run_expect(short.status == 200 && !short.text.is_empty(), "la courte : HTTP ${short.status} ${short.body}")?
+    run_expect(long.0 == 200 && !long.1.is_empty(), "la longue : HTTP ${long.0} ${long.2}")?
+    run_expect(long.3 > short.ended_at, "la longue était déjà finie quand la courte a répondu")?
+    let .Some(peak) = state.peak(state.engine, began) else {
+        fail RunFail { message: "aucun relevé de mémoire de ${state.engine} pendant la concurrence" }
+    }
+    let limit = run_memory_limit(state.engine)
+    let memory = "pic de ${state.engine} ${fixed(peak / 1073741824.0, 2)} Gio (limite ${fixed(limit / 1073741824.0, 0)} Gio)"
+    run_expect(peak < limit, memory.clone())?
+    "la courte répond en ${fixed(short.seconds, 1)} s, avant la longue qui finit à ${fixed((long.3 - began).to_f64() / 1e9, 1)} s ; $memory"
+}
+
+/// Une transcription sur un socket brut : on voit les octets arriver et on raccroche à volonté.
+struct RunRaw {
+    sock: http.Socket
+    seen: std.bytes.Bytes
+    started: u64
+    sent_at: u64
+}
+
+/// Envoie toute la requête ; un envoi plus lent que le débit minimal échoue.
+fn run_raw(key: str, fields: [(str, str)], wav: [u8]) -> RunRaw needs { RunWorld } fails { RunFail } {
+    let boundary = run_boundary()
+    let body = multipart(boundary, fields, "audio.wav", "audio/wav", wav)
+    let message = std.bytes.Bytes.new()
+    message.push_str("POST $TRANSCRIPTIONS HTTP/1.1\r\nHost: $RUN_HOST:$RUN_PORT\r\nAuthorization: Bearer $key\r\nContent-Type: multipart/form-data; boundary=$boundary\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    message.push_bytes(body.view_of())
+    let limit = std.os.Timespec { sec: 10, nsec: 0 }
+    let fd = match move try std.sys.Net.connect(std.sys.SocketAddr.localhost(RUN_PORT), .Some(limit)) {
+        .Ok(fd) => move fd,
+        .Err(e) => fail RunFail { message: "ConnectionRefusedError : ${e}" },
+    }
+    let opened: Option<http.Socket> = try http.Socket.from_fd(move fd)
+    let sock = move opened ?? fail RunFail { message: "OSError : socket inutilisable" }
+    let started = std.sys.Clock.now()
+    let seconds = 10 + message.len() / SEND_MIN_RATE
+    let deadline = started + seconds * 1_000_000_000
+    // Une écriture refusée avant l'échéance veut dire que dictee a déjà répondu et fermé : la réponse est à lire.
+    let sent: Option<()> = try sock.write_all(message, deadline)
+    if sent is .None && std.sys.Clock.now() >= deadline {
+        sock.close()
+        fail RunFail {
+            message: "envoi de ${fixed(body.len().to_f64() / 1048576.0, 0)} Mo non terminé en $seconds s (débit minimal 1 Mo/s)",
+        }
+    }
+    RunRaw { sock, seen: std.bytes.Bytes.new(), started, sent_at: std.sys.Clock.now() }
+}
+
+/// Lit jusqu'à voir `marker` ; rend faux si l'échéance passe ou si dictee ferme avant.
+fn run_read_until(mut raw: RunRaw, marker: str, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        if run_has(raw.seen.view_of(), marker) { return true }
+        if std.sys.Clock.now() >= deadline { return false }
+        let got: Option<u64> = try raw.sock.read(mut raw.seen, 65536, deadline)
+        if (got ?? 0) == 0 { return false }
+    }
+}
+
+pub fn run_status_of(head: [u8]) -> Option<u64> {
+    if head.len < 12 || !std.bytes.starts_with(head, b"HTTP/1.") { return .None }
+    let digits = std.text.from_utf8_lossy(head[9..12])
+    (try std.num.parse_u64(digits)).ok()
+}
+
+/// Le statut reçu, ou `None` quand la réponse n'en a pas encore.
+fn run_status_shown(head: [u8]) -> str {
+    match run_status_of(head) {
+        .Some(status) => "$status",
+        .None => "None",
+    }
+}
+
+/// Envoie une transcription synchrone, raccroche après `CUT_SECONDS` et rend la tâche qu'elle a servie, avec le nombre
+/// de lignes du journal avant l'envoi et le début de l'envoi. La tâche se lit dans la ligne de la requête (statut 499).
+fn run_hang_up(state: RunState, wav: [u8]) -> (str, u64, u64) needs { RunWorld } fails { RunFail } {
+    let before = state.dictee_lines()?.len()
+    let raw = run_raw(state.key, [("model", "dictee"), ("response_format", "json")], wav)?
+    let answered = run_read_until(mut raw, "\r\n\r\n", raw.started + CUT_SECONDS * 1_000_000_000)
+    let status = run_status_shown(raw.seen.view_of())
+    let started = raw.started
+    let RunRaw { sock, .. } = move raw
+    sock.close()
+    run_expect(!answered, "la réponse (HTTP $status) est arrivée avant la coupure à $CUT_SECONDS s")?
+    let deadline = std.sys.Clock.now() + LOG_SECONDS * 1_000_000_000
+    let lines = run_request_lines(state.dictee_lines()?.view_of(), before)
+    while lines.is_empty() {
+        run_expect(std.sys.Clock.now() < deadline, "aucune ligne de requête $LOG_SECONDS s après la coupure")?
+        run_pause(POLL_MS)
+        lines = run_request_lines(state.dictee_lines()?.view_of(), before)
+    }
+    let task = run_field(lines[0], "task") ?? "-"
+    run_expect(
+        run_field_or_none(lines[0], "status") == "499",
+        "la requête coupée est journalisée avec status=${run_field_or_none(lines[0], "status")}",
+    )?
+    run_expect(task.starts_with("trn_"), "la requête coupée n'a servi aucune tâche (task=$task)")?
+    (task, before, started)
+}
+
+/// Une requête coupée, puis le même fichier renvoyé : le second envoi rejoint la tâche en cours.
+pub fn check_rejoin(state: RunState) -> str needs { RunWorld } fails { RunFail } {
+    let wav = state.medium_wav()?
+    let (task, before, _) = run_hang_up(state, wav.view_of())?
+    let ids: [str; 1] = [task.clone()]
+    defer state.cancel_unfinished(ids)
+    let result = run_result(state.key, "dictee", wav.view_of())?
+    run_expect(result.status == 200, "le second envoi : HTTP ${result.status} ${result.body}")?
+    let detail = run_check_words(run_medium_words(state).view_of(), result.text)?
+    let lines = state.dictee_lines()?
+    let served: Vec<str> = []
+    for line in run_request_lines(lines.view_of(), before) {
+        served.push("('${run_field_or_none(line, "status")}', '${run_field_or_none(line, "task")}')")
+    }
+    run_expect(
+        served.len() == 2 && served[0] == "('499', '$task')" && served[1] == "('200', '$task')",
+        "requêtes journalisées [${std.text.join(served, ", ")}] au lieu de la coupée puis la seconde, sur la tâche $task",
+    )?
+    let line = state.task_line(task, before)?
+    run_expect(run_field_or_none(line, "status") == "completed", "la tâche finit en ${run_field_or_none(line, "status")}")?
+    state.expect_folders_gone(ids)?
+    "coupée à $CUT_SECONDS s (499), le second envoi répond 200 en ${fixed(result.seconds, 1)} s ($detail) ; une seule tâche ($task) et une seule ligne de fin pour les deux requêtes"
+}
+
+/// Une requête synchrone coupée en plein travail : sa tâche continue, et son résultat se relit par `GET`.
+pub fn check_hangup(state: RunState) -> str needs { RunWorld } fails { RunFail } {
+    let wav = state.medium_wav()?
+    let (id, before, started) = run_hang_up(state, wav.view_of())?
+    let ids: [str; 1] = [id.clone()]
+    defer state.cancel_unfinished(ids)
+    let after_cut = state.task(id)?
+    let (task, _) = state.wait_task(id)?
+    run_expect(
+        (after_cut.status == "queued" || after_cut.status == "in_progress") && after_cut.progress < 1.0,
+        "juste après la coupure, la tâche est ${after_cut.status} à ${after_cut.shown("progress")} : rien ne prouve qu'elle a continué",
+    )?
+    run_expect(task.status == "completed", "la tâche finit en ${task.status} : ${task.shown("error")}")?
+    let text = text_field(sub(task.value, "output"), "text") ?? ""
+    let detail = run_check_words(run_medium_words(state).view_of(), text)?
+    let line = state.task_line(id, before)?
+    run_expect(run_field_or_none(line, "status") == "completed", "la ligne de fin porte status=${run_field_or_none(line, "status")}")?
+    state.expect_folders_gone(ids)?
+    "coupée à $CUT_SECONDS s, la tâche était ${after_cut.status} à ${fixed(after_cut.progress, 2)} et finit completed ${fixed(run_since(started), 1)} s après l'envoi ; résultat relu par GET ($detail)"
+}
+
+/// Raccroche au premier delta d'un flux long, puis vérifie que le moteur s'arrête et qu'une courte n'en souffre pas. Un
+/// flux n'est pas enregistré : rien ne continue après le raccroché.
+pub fn check_stream_hangup(mut state: RunState) -> str needs { RunWorld } fails { RunFail } {
+    run_wait_idle(state)?
+    let wav = state.long_wav()?
+    let raw = run_raw(state.key, [("model", "dictee"), ("stream", "true")], wav.view_of())?
+    let got_delta = run_read_until(mut raw, "transcript.text.delta", std.sys.Clock.now() + FIRST_DELTA_SECONDS * 1_000_000_000)
+    let first_delta = std.sys.Clock.now()
+    let status = run_status_shown(raw.seen.view_of())
+    let finished = run_has(raw.seen.view_of(), "transcript.text.done")
+    let started = raw.started
+    let sent_at = raw.sent_at
+    let RunRaw { sock, .. } = move raw
+    sock.close()
+    let hung_up = std.sys.Clock.now()
+    run_expect(
+        got_delta,
+        "aucun delta dans les $FIRST_DELTA_SECONDS s qui suivent l'envoi de l'audio (HTTP $status) : le flux ne progresse pas",
+    )?
+    run_expect(status == "200", "le flux a répondu HTTP $status")?
+    run_expect(!finished, "le flux avait déjà fini au premier delta : le contrôle ne raccroche pas en plein travail")?
+    let delay = "premier delta ${fixed((first_delta - sent_at).to_f64() / 1e9, 1)} s après la fin de l'envoi"
+    run_info("audio long de ${fixed(LONG_SECONDS / 60.0, 0)} min : $delay (${fixed((first_delta - started).to_f64() / 1e9, 1)} s après le début), socket fermé ${fixed((hung_up - first_delta).to_f64() / 1e6, 0)} ms après")
+    let cpu: Vec<f64> = []
+    while run_since(hung_up) < HANGUP_WINDOW { cpu.push(run_cpu(state.engine_container)?) }
+    let shown: Vec<str> = []
+    for value in cpu { shown.push(fixed(value, 0)) }
+    run_info("CPU de ${state.engine} après le raccroché, pendant ${fixed(HANGUP_WINDOW, 0)} s : [${std.text.join(shown, ", ")}] % (le premier couvre l'instant du raccroché)")
+    // Seul le CPU prouve que le fichier abandonné n'est plus traité.
+    let last = if cpu.is_empty() { 0.0 } else { cpu[cpu.len() - 1] }
+    run_expect(last < BUSY_CPU, "${state.engine} encore à ${fixed(last, 0)} % de CPU ${fixed(HANGUP_WINDOW, 0)} s après le raccroché")?
+    let short = run_result(state.key, "dictee", state.fresh_dialogue()?.view_of())?
+    run_expect(short.status == 200 && !short.text.is_empty(), "la courte après le raccroché : HTTP ${short.status} ${short.body}")?
+    let limit = 2.0 * state.rest_seconds + 5.0
+    let detail = "la courte prend ${fixed(short.seconds, 1)} s après le raccroché, limite ${fixed(limit, 1)} s (2 x ${fixed(state.rest_seconds, 1)} s au repos + 5 s)"
+    run_expect(short.seconds < limit, detail.clone())?
+    "raccroché au premier delta ($delay) ; $detail"
+}
+
+/// Le premier caractère où deux textes diffèrent.
+pub fn run_first_difference(a: str, b: str) -> u64 {
+    let other: Vec<u32> = []
+    for c: u32 in b.chars() { other.push(c) }
+    let i: u64 = 0
+    for c in a.chars() {
+        if i >= other.len() || other[i] != c { break }
+        i += 1
+    }
+    i
+}
+
+fn run_chars_from(text: str, from: u64, count: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    for c in text.chars() {
+        if i >= from && i < from + count { out.push_scalar(c) }
+        i += 1
+    }
+    out
+}
+
+/// Un flux de l'audio long jusqu'au bout : plusieurs deltas, leur concaténation égale au texte final, aucune tâche.
+pub fn check_long_stream(mut state: RunState) -> str needs { RunWorld } fails { RunFail } {
+    run_wait_idle(state)?
+    let before = state.dictee_lines()?.len()
+    let wav = state.long_wav()?
+    let streamed = run_stream(state.key, "long.wav", wav.view_of())?
+    let .Some(done) = streamed.done else { fail RunFail { message: "aucun événement transcript.text.done" } }
+    let count = streamed.deltas.len()
+    run_expect(count > 0, "aucun événement transcript.text.delta")?
+    run_expect(count > 1, "$count delta seulement : un fichier long rend un delta par morceau fini")?
+    let joined = std.text.join(streamed.deltas.clone(), "")
+    if joined != done {
+        let shared = run_first_difference(joined, done)
+        fail RunFail {
+            message: "les deltas mis bout à bout diffèrent du texte de done à partir du caractère $shared (deltas ${chars_len(joined)} caractères, done ${chars_len(done)}) : deltas ${py_repr(run_chars_from(joined, shared, 40))}, done ${py_repr(run_chars_from(done, shared, 40))}",
+        }
+    }
+    let deadline = std.sys.Clock.now() + LOG_SECONDS * 1_000_000_000
+    while run_request_lines(state.dictee_lines()?.view_of(), before).is_empty() {
+        run_expect(std.sys.Clock.now() < deadline, "aucune ligne de requête $LOG_SECONDS s après la fin du flux")?
+        run_pause(POLL_MS)
+    }
+    let lines = state.dictee_lines()?
+    let served: Vec<str> = []
+    for line in run_request_lines(lines.view_of(), before) { served.push(run_field_or_none(line, "task")) }
+    let ended: u64 = 0
+    for i in before..lines.len() {
+        if run_ends_task(lines[i]) { ended += 1 }
+    }
+    run_expect(
+        served.len() == 1 && served[0] == "-" && ended == 0,
+        "le flux a servi les tâches ${run_list_repr(served.view_of())}, et $ended tâche(s) ont fini",
+    )?
+    "$count deltas dont la concaténation égale le texte de done ; premier delta ${fixed(streamed.first_delta, 1)} s après le début de la requête (envoi compris), fin après ${fixed(streamed.seconds, 1)} s ; aucune tâche enregistrée"
+}
+
+/// Une ligne de fin de tâche porte `task=<id> user=…`.
+pub fn run_ends_task(line: str) -> bool {
+    let words = run_split_blanks(line)
+    for i in 1..words.len() {
+        if words[i].starts_with("user=") && words[i - 1].starts_with("task=") && words[i - 1].len() > 5 { return true }
+    }
+    false
+}
+
+fn run_status(state: RunState, id: str) -> str needs { RunWorld } fails { RunFail } {
+    state.task(id)?.status.clone()
+}
+
+/// Remplit la file des tâches longues ; l'envoi de trop est refusé.
+fn run_fill_queue(mut state: RunState, mut ids: Vec<str>, waiting: u64) -> (u16, str, Vec<str>)
+    needs { RunWorld } fails { RunFail } {
+    for _ in 0..1 + waiting {
+        let wav = state.long_wav()?
+        ids.push(state.created_task(wav.view_of(), "json")?.id.clone())
+    }
+    let wav = state.long_wav()?
+    let refused = state.background(wav.view_of(), "json")?
+    let statuses: Vec<str> = []
+    for id in ids { statuses.push(run_status(state, id)?) }
+    // Acceptée à tort : elle est aussi à annuler.
+    if refused.status == 200 { ids.push(run_task_of(refused.json()?).id.clone()) }
+    let code = if refused.status != 200 { text_field(sub(refused.json()?, "error"), "code") ?? "None" } else { "None" }
+    (refused.status, code, statuses)
+}
+
+/// Une tâche longue en cours et `MAX_QUEUED_LONG` en attente : la suivante reçoit 429 `long_audio_busy`.
+pub fn check_queued(mut state: RunState) -> str needs { RunWorld } fails { RunFail } {
+    run_wait_idle(state)?
+    let waiting = run_setting("MAX_QUEUED_LONG", 3.0)?.to_u64()
+    let ids: Vec<str> = []
+    let filled = try run_fill_queue(mut state, mut ids, waiting)
+    state.cancel_unfinished(ids.view_of())
+    let (status, code, statuses) = match move filled {
+        .Ok(v) => move v,
+        .Err(e) => fail RunFail { message: e.message.clone() },
+    }
+    run_expect(
+        status == 429 && code == "long_audio_busy",
+        "la tâche longue n° ${2 + waiting} reçoit HTTP $status (code $code) au lieu de 429 long_audio_busy",
+    )?
+    let wanted: Vec<str> = ["in_progress"]
+    for _ in 0..waiting { wanted.push("queued") }
+    run_expect(
+        statuses == wanted,
+        "statuts ${run_list_repr(statuses.view_of())} au lieu d'une tâche en cours et $waiting en file",
+    )?
+    let after: Vec<str> = []
+    let all_cancelled = true
+    for id in ids {
+        let status = run_status(state, id)?
+        if status != "cancelled" { all_cancelled = false }
+        after.push(status)
+    }
+    run_expect(all_cancelled, "après annulation, statuts ${run_list_repr(after.view_of())}")?
+    state.expect_folders_gone(ids.view_of())?
+    "1 tâche longue en cours et $waiting en file, la n° ${2 + waiting} reçoit 429 long_audio_busy ; les ${ids.len()} tâches annulées et leurs dossiers effacés"
+}
+
+/// Attend que dictee réponde 200 sur `/health` et que Docker le dise sain ; rend les secondes attendues.
+fn run_wait_healthy(state: RunState) -> f64 needs { RunWorld } fails { RunFail } {
+    let started = std.sys.Clock.now()
+    let health = "?"
+    while run_since(started) < HEALTHY_SECONDS {
+        let answers = match move try run_request("$RUN_URL/health", run_auth(state.key), .None, 5, "") {
+            .Ok(reply) => reply.status == 200,
+            .Err(_) => false,
+        }
+        let inspect = run_command("docker", ["inspect", "--format", "{{.State.Health.Status}}", state.dictee.clone()], false)
+        health = inspect.out.trim()
+        if answers && health == "healthy" { return run_since(started) }
+        run_pause(1000)
+    }
+    fail RunFail { message: "dictee n'est pas sain ${fixed(HEALTHY_SECONDS, 0)} s après le redémarrage (Docker : $health)" }
+}
+
+/// Une tâche longue avec `compose restart dictee` après deux morceaux : elle reprend jusqu'à `completed`.
+pub fn check_restart(mut state: RunState) -> str needs { RunWorld } fails { RunFail } {
+    let wav = state.long_wav()?
+    let created = state.created_task(wav.view_of(), "json")?
+    let id = created.id.clone()
+    let ids: [str; 1] = [id.clone()]
+    defer state.cancel_unfinished(ids)
+    let before = state.dictee_lines()?.len()
+    let step: f64 = 0.0
+    let progress: f64 = 0.0
+    let deadline = std.sys.Clock.now() + TASK_SECONDS * 1_000_000_000
+    loop {
+        let task = state.task(id)?
+        progress = task.progress
+        run_expect(!run_terminal(task.status), "la tâche finit en ${task.status} avant le redémarrage")?
+        if step == 0.0 { step = progress }
+        if step > 0.0 && progress >= 2.0 * step - 1e-9 { break }
+        run_expect(std.sys.Clock.now() < deadline, "la tâche n'atteint pas deux morceaux en $TASK_SECONDS s")?
+        run_pause(POLL_MS)
+    }
+    let chunks = fixed(1.0 / step, 0)
+    let restart = run_compose(["restart", "dictee"], false)
+    run_expect(restart.code == 0, "`compose restart dictee` a échoué : ${chars_prefix(restart.err.trim(), 300)}")?
+    let healthy_s = run_wait_healthy(state)?
+    let resumed = state.task(id)?
+    run_expect(
+        resumed.progress >= progress,
+        "l'avancement recule de $progress à ${resumed.progress} après le redémarrage",
+    )?
+    let (task, _) = state.wait_task(id)?
+    run_expect(task.status == "completed", "la tâche finit en ${task.status} : ${task.shown("error")}")?
+    let line = state.task_line(id, before)?
+    let found = "mode=${run_field_or_none(line, "mode")} chunks=${run_field_or_none(line, "chunks")} starts=${run_field_or_none(line, "starts")} status=${run_field_or_none(line, "status")}"
+    let wanted = "mode=raw chunks=$chunks starts=2 status=completed"
+    run_expect(found == wanted, "la ligne de fin porte $found au lieu de $wanted")?
+    state.expect_folders_gone(ids)?
+    "redémarrage à ${fixed(progress, 3)} (${fixed(progress / step, 0)} morceaux sur $chunks), dictee sain ${fixed(healthy_s, 0)} s après, avancement relu ${fixed(resumed.progress, 3)} ; la tâche finit completed avec starts=2 et chunks=$chunks"
+}

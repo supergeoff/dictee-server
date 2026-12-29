@@ -1,0 +1,5 @@
+> POST /v1/audio/speech 3
+< 400
+< content-length: 119
+< content-type: application/json
+{"error":{"message":"The request body must be a JSON object.","type":"invalid_request_error","param":null,"code":null}}

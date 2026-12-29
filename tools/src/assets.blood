@@ -1,0 +1,36 @@
+/// Réécrit `dictee/src/web_assets.blood`, qui embarque dans le binaire les fichiers fixes de `dictee/assets/` :
+///
+///     blood run tools.main -- assets
+namespace tools
+
+const ASSETS: [(str, str); 5] = [
+    ("ICON_SVG", "icon.svg"),
+    ("TOUCH_ICON_PNG", "apple-touch-icon.png"),
+    ("FIGTREE_TTF", "fonts/Figtree-Variable.ttf"),
+    ("HTMX_JS", "htmx/htmx.min.js"),
+    ("STACK_UI_CSS", "stack-ui/stack-ui.css"),
+]
+
+/// `repo` est la racine du dépôt de dictee. Le fichier n'est écrit que si tous les fichiers fixes se lisent.
+pub fn write_assets(repo: str) needs { std.sys.Fs } fails { CopyFail } {
+    let parts: Vec<str> = [
+        "/// Les fichiers fixes embarqués dans le binaire. Écrit par `blood run tools.main -- assets` : ne pas modifier à la main.\nnamespace dictee\n",
+    ]
+    for (constant, name) in ASSETS {
+        let path = "$repo/dictee/assets/$name"
+        let bytes: Option<Vec<u8>> = try std.sys.Fs.read(path)
+        let .Some(data) = bytes else { fail CopyFail { message: "impossible de lire $path" } }
+        parts.push("\n/// `$name`, en base64.\npub const $constant: str = \"${std.enc.base64_str(data, .Standard)}\"\n")
+    }
+    write("$repo/dictee/src/web_assets.blood", std.text.join(parts, ""))?
+}
+
+pub fn assets(repo: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match try write_assets(repo) {
+        .Ok(_) => 0,
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.message)
+            1
+        },
+    }
+}

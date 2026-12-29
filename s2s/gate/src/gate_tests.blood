@@ -1,0 +1,110 @@
+namespace gate
+
+test "seul un clear bien formé devient du silence (GAT-05)" {
+    for text in [
+        "{\"type\": \"input_audio_buffer.clear\"}",
+        "{ \"type\" :  \"input_audio_buffer.clear\" , \"event_id\": \"x\" }",
+        " \n{\"a\": NaN, \"b\": -Infinity, \"type\": \"input_audio_buffer.clear\"} \n",
+        "{\"type\": \"autre\", \"type\": \"input_audio_buffer.clear\"}",
+        "{\"a\": \"\\\"NaN\", \"b\": Infinity, \"type\": \"input_audio_buffer.clear\"}",
+    ] {
+        assert(is_clear(text))
+    }
+    for text in [
+        "input_audio_buffer.clear",
+        "[\"input_audio_buffer.clear\"]",
+        "\"input_audio_buffer.clear\"",
+        "{\"item\": {\"type\": \"input_audio_buffer.clear\"}}",
+        "{\"type\": \"input_audio_buffer.clear\", \"type\": \"autre\"}",
+        "{\"type\": \"input_audio_buffer.clear\"} reste",
+        "{\"type\": \"input_audio_buffer.clear\",}",
+        "{\"type\": \"input_audio_buffer.clear2\"}",
+        "${"[".repeat(200000)}input_audio_buffer.clear",
+    ] {
+        assert(!is_clear(text))
+    }
+}
+
+test "le silence dure une seconde de PCM à 24 kHz (GAT-05)" {
+    let frame = silence_frame()
+    let audio = frame[frame.len() - 64_002..frame.len() - 2].clone()
+    let bytes = try std.enc.base64_decode_vec(std.bytes.of_str(audio), .Standard)
+    assert(bytes is .Ok(b) && b.len() == 48_000)
+}
+
+test "les codes de fermeture (GAT-07, GAT-10)" {
+    assert(close_code(0) == 0)
+    assert(close_code(4002) == 4002)
+    for code in [1005u16, 1006, 1015] { assert(close_code(code) == 1011) }
+}
+
+test "le jugement d'une requête (GAT-01, GAT-03)" {
+    let open = "Upgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA=="
+    let good = "Authorization: Bearer cle\r\n$open"
+    assert(judge(good, "/v1", "cle") == 101)
+    assert(judge(open, "/v1", "cle") == 401)
+    assert(judge("authorization: bearer cle\r\n$open", "/v1", "cle") == 401)
+    assert(judge("Authorization: Bearer faux\r\n$good", "/v1", "cle") == 401)
+    assert(judge("Authorization: Bearer cle", "/v1", "cle") == 404)
+    assert(judge(good, "http://x/v1", "cle") == 400)
+}
+
+test "CPL-07 et GAT-10 : le port du relais, l'adresse du service et le délai de connexion" {
+    assert(PORT == 8080 && SERVICE_HOST == "conversation" && SERVICE_PORT == 8765)
+    assert(CONNECT_NS == 10_000_000_000)
+}
+
+/// Répond `reply` à la première requête reçue.
+fn say_once(listener: std.os.Fd, reply: str) needs { std.sys.Net } {
+    let .Ok(fd) = move try std.sys.Net.accept(listener) else { return }
+    let request = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv_upto(fd, mut request, 1024)
+    let answer = std.bytes.Bytes.new()
+    answer.push_str(reply)
+    let _ = try std.sys.Net.send_from(fd, answer, 0)
+    std.sys.Net.close_quiet(move fd)
+}
+
+test "ECA-05 : healthcheck ne réussit que si le relais local refuse par un 401" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let any: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(0x7f000001), port: 0 }
+        let listener = std.sys.Net.listen(any, .{ backlog: 4 })?
+        let port: u16 = std.sys.Net.local_port(listener) ?? 0
+        for (status, expected) in [("401 Unauthorized", true), ("200 OK", false)] {
+            scope {
+                let server = fork { say_once(listener, "HTTP/1.1 $status\r\n\r\n") }
+                assert(healthy(port) == expected)
+                std.tasks.Task.join_ok(move server)
+            }
+        }
+        std.sys.Net.close_quiet(move listener)
+        // Plus personne n'écoute.
+        assert(!healthy(port))
+    }
+}
+
+test "des pongs et des fragments vides à la suite ne font pas tomber le relais (GAT-04)" {
+    let side = Side.new(true)
+    for _ in 0..320_000 { side.rx.push_bytes([0x8a, 0]) }
+    assert(side.next() is .Nothing)
+    side.rx.push_bytes([0x02, 0])
+    for _ in 0..320_000 { side.rx.push_bytes([0x00, 0]) }
+    side.rx.push_bytes([0x80, 0])
+    assert(side.next() is .Message { opcode: 2, .. })
+}
+
+test "des pings sans lecture ne font pas grossir la mémoire sans fin" {
+    let client = Side.new(false)
+    let service = Side.new(true)
+    for _ in 0..100_000 {
+        client.rx.push_bytes([0x89, 0xfd, 0, 0, 0, 0])
+        for _ in 0..125 { client.rx.push_byte(0) }
+    }
+    let replaced: u64 = 0
+    provide { std.sys.Random.Live } {
+        assert(transfer(mut client, mut service, "", mut replaced) is .None)
+    }
+    // Les pongs s'arrêtent au seuil, et les pings restants attendent dans le tampon.
+    assert(client.tx.len() < HIGH_WATER + 200)
+    assert(client.rx.len() > 0)
+}

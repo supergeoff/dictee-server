@@ -1,0 +1,22 @@
+> WS /v1/realtime?intent=transcription
+< 101
+« {"type":"session.created","event_id":"event_1","session":{"id":"<sess 1>","object":"realtime.transcription_session","type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"dictee","language":null},"turn_detection":null}}}}
+» {"type":"session.update","session":{"type":"transcription","audio":{"input":{}}}}
+« {"type":"session.updated","event_id":"event_2","session":{"id":"<sess 1>","object":"realtime.transcription_session","type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"dictee","language":null},"turn_detection":null}}}}
+» {"type":"input_audio_buffer.commit"}
+« {"type":"error","event_id":"event_3","error":{"type":"invalid_request_error","code":"input_audio_buffer_commit_empty","message":"The audio buffer is empty: append audio before committing.","param":null,"event_id":null}}
+crispasr non lancé
+processus enfants : 0
+» append silence 500 ms à 24000 Hz
+processus enfants : 2
+» {"type":"input_audio_buffer.commit"}
+« {"type":"input_audio_buffer.committed","event_id":"event_4","item_id":"item_1","previous_item_id":null}
+« {"type":"conversation.item.input_audio_transcription.completed","event_id":"event_5","item_id":"item_1","content_index":0,"transcript":"","usage":{"type":"duration","seconds":0.5}}
+» append silence 500 ms à 24000 Hz
+» {"type":"input_audio_buffer.commit"}
+« {"type":"input_audio_buffer.committed","event_id":"event_6","item_id":"item_2","previous_item_id":"item_1"}
+« {"type":"conversation.item.input_audio_transcription.completed","event_id":"event_7","item_id":"item_2","content_index":0,"transcript":"","usage":{"type":"duration","seconds":0.5}}
+crispasr non lancé
+processus enfants : 2
+journal <date et heure> INFO dictee route=realtime user=default audio_s=1.0 turns=2 status=closed
+processus enfants : 0

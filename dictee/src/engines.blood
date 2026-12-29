@@ -1,0 +1,80 @@
+/// Les trois rôles du moteur audio. Les routes et les tâches lisent les capacités qu'un moteur déclare et ne supposent
+/// jamais un moteur précis. Rien n'est journalisé par un moteur, dont les réponses citent le texte transcrit.
+namespace dictee
+
+/// Transcription d'un fichier WAV PCM16 mono 16 kHz, en entier ou par morceaux. `language` est un code ISO-639-1 (`fr`),
+/// ou `auto` quand aucune langue n'est imposée.
+pub shareable service FileTranscriber {
+    /// Dit si le moteur marque les personnes.
+    fn marks_speakers() -> bool;
+    /// La durée la plus longue, en secondes, d'un morceau d'une transcription en continu.
+    fn stream_chunk_s() -> f64;
+    /// Transcrit un morceau donné en octets WAV. Ses mots ne portent pas de personne.
+    fn transcribe_chunk(wav: [u8], language: str) -> Final fails { EngineError };
+    /// Transcrit le fichier entier `path` avec la personne de chaque mot, sans le charger en mémoire.
+    fn transcribe_speakers(path: str, language: str) -> Final fails { EngineError };
+    /// Les secondes d'audio que `transcribe_speakers` a dû traiter `elapsed` secondes après son départ, sur un fichier de
+    /// `duration` secondes.
+    fn speakers_progress(elapsed: f64, duration: f64) -> f64;
+    /// Dit si le moteur est prêt à transcrire.
+    fn ready() -> bool;
+}
+
+/// Ce que la route envoie à une session de dictée en direct.
+pub enum LiveIn {
+    /// Du PCM16 mono, à la fréquence déclarée à l'ouverture.
+    Audio(Vec<u8>),
+    /// Valide la prise de parole en cours.
+    Commit,
+    /// Vide l'audio de la prise de parole en cours.
+    Clear,
+}
+
+/// Les réglages d'une session de dictée en direct, fixés à son ouverture.
+pub struct LiveOptions {
+    /// La fréquence, en hertz, du PCM du client.
+    pub sample_rate: u64
+    /// Le code ISO-639-1 de la langue, ou `auto`.
+    pub language: str
+    /// Les termes dont le moteur renforce la reconnaissance, s'il le sait.
+    pub phrases: Vec<str> = []
+    /// Le silence, en millisecondes, après lequel un moteur à `server_vad` ferme seul une prise de parole.
+    pub endpointing_ms: Option<i64> = .None
+}
+
+/// Ce qu'une session de dictée en direct répond, dans l'ordre.
+pub enum LiveOut {
+    /// La session est ouverte : c'est toujours le premier événement d'une session qui s'ouvre.
+    Opened,
+    /// Un morceau de texte, avant la phrase finale.
+    Partial(str),
+    Final(str),
+    /// Le moteur a fini la prise de parole validée par un commit : tous ses textes sont partis avant lui.
+    Committed,
+    /// L'audio de la prise de parole en cours est vidé.
+    Cleared,
+    /// Un morceau d'audio est refusé, car le moteur a trop d'audio en attente. La session reste ouverte.
+    Overloaded,
+    /// La session s'arrête sur un échec : c'est son dernier événement.
+    Failed(EngineError),
+}
+
+/// Dictée en direct.
+pub shareable service LiveTranscriber {
+    /// Dit si le moteur découpe lui-même les prises de parole sur le silence.
+    fn server_vad() -> bool;
+    /// Dit si une session accepte plusieurs commits. Sinon, elle se ferme après son premier `Committed`.
+    fn many_commits() -> bool;
+    /// Mène une session de bout en bout. Elle finit quand `input` est fermé, quand sa tâche est annulée ou sur un échec
+    /// du moteur, et ne laisse alors aucun processus. Elle ferme `output` en sortant.
+    fn session(options: LiveOptions, input: std.sync.Channel<LiveIn>, output: std.sync.Channel<LiveOut>);
+}
+
+/// Synthèse vocale.
+pub shareable service Synthesizer {
+    /// La fréquence, en hertz, du PCM16 mono que `speak` rend.
+    fn sample_rate() -> u64;
+    fn speak(text: str, voice: str, language: str) -> Vec<u8> fails { EngineError };
+    fn voices() -> Vec<str> fails { EngineError };
+    fn ready() -> bool;
+}

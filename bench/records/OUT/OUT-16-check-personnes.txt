@@ -1,0 +1,3 @@
+> tools check-crispasr --only speakers
+code 1
+sortie ÉCHEC Transcription avec locuteurs (<durée> s) : un segment sans locuteur

@@ -1,0 +1,311 @@
+/// Les fonctions d'aide des cas de ce groupe : requêtes toutes faites, envois bruts, lancements à part et fichiers.
+namespace bench
+
+/// Une requête de voix d'Anna ou d'un autre compte.
+priv fn speak_req(key: str, body: str) -> Req {
+    post("/v1/audio/speech").auth(key).json(body)
+}
+
+/// Note les synthèses reçues par le faux serveur de voix. La lecture des voix est omise, car dictee la garde d'un cas
+/// à l'autre et un cas doit pouvoir se jouer seul.
+priv fn note_posts(mut b: Bench) {
+    for line in b.seen("tts") {
+        if !line.contains("/v1/audio/voices") { b.note("reçu $line") }
+    }
+}
+
+priv fn posts(b: Bench) -> u64 {
+    let n: u64 = 0
+    for line in b.seen("tts") {
+        if line.starts_with("tts POST") { n += 1 }
+    }
+    n
+}
+
+/// Attend `count` synthèses, 10 s au plus.
+priv fn wait_posts(mut b: Bench, count: u64) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 10_000_000_000
+    while posts(b) < count {
+        if std.sys.Clock.now() > until {
+            b.note("! ${posts(b)} synthèses au lieu de $count")
+            return
+        }
+        pause(5)
+    }
+}
+
+/// Un envoi de transcription : les champs, puis le fichier.
+priv fn upload(key: str, fields: Vec<(str, str)>, name: str, bytes: [u8], label: str) -> Req {
+    let form = Form.new()
+    for f in fields { form = (move form).field(f.0, f.1) }
+    form = (move form).file("file", name, "application/octet-stream", bytes)
+    post("/v1/audio/transcriptions").auth(key).form(move form, label)
+}
+
+/// Un son de `ms` millisecondes, envoyé avec les champs donnés.
+priv fn tone_req(key: str, fields: Vec<(str, str)>, ms: u64) -> Req {
+    let shown = ""
+    for f in fields { shown.push("${f.0}=${clip_label(f.1)}, ") }
+    upload(key, fields, "essai.wav", tone_wav(ms), "{${shown}file=$ms ms}")
+}
+
+priv fn clip_label(s: str) -> str {
+    if s.len() <= 120 { return s.replace("\n", "\\n").replace("\r", "\\r") }
+    let end = s.floor_char_boundary(60)
+    "${s[0..end].clone().replace("\n", "\\n")}… (${s.len()} octets)"
+}
+
+/// Une réponse `verbose_json` de CrispASR faite d'un seul segment, avec un mot par élément de `words`.
+priv fn asr_words(text: str, words: Vec<str>) -> Answer {
+    let list = ""
+    let t: u64 = 0
+    for w in words {
+        if t > 0 { list.push(", ") }
+        list.push("{\"word\": ${std.json.encode(w.clone())}, \"start\": $t.0, \"end\": $t.5}")
+        t += 1
+    }
+    Answer.json(
+        "{\"task\": \"transcribe\", \"language\": \"fr\", \"duration\": 3.0, \"text\": ${std.json.encode(text.clone())}, \"segments\": [{\"id\": 0, \"start\": 0.0, \"end\": $t.0, \"text\": ${std.json.encode(text.clone())}, \"words\": [$list]}]}",
+    )
+}
+
+/// Une réponse de CrispASR dont les mots sont ceux du texte, coupés aux espaces.
+priv fn asr_text(text: str) -> Answer {
+    let words: Vec<str> = []
+    for w in text.split(" ") {
+        if !w.is_empty() { words.push(w.clone()) }
+    }
+    asr_words(text, words)
+}
+
+priv fn llm_says(content: str) -> Answer {
+    Answer.json("{\"choices\": [{\"message\": {\"role\": \"assistant\", \"content\": ${std.json.encode(content.clone())}}}]}")
+}
+
+/// Ouvre une connexion et envoie des octets tels quels.
+priv fn open_raw(mut b: Bench, label: str, bytes: [u8]) -> Option<Wire>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    b.note("> $label")
+    match move try Wire.open(APP_PORT) {
+        .Ok(w) => {
+            let _ = w.send(bytes)
+            .Some(move w)
+        },
+        .Err(_) => {
+            b.note("! connexion refusée")
+            .None
+        },
+    }
+}
+
+/// Envoie des octets tels quels, puis note la réponse.
+priv fn raw(mut b: Bench, label: str, bytes: [u8])
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    match move open_raw(mut b, label, bytes) {
+        .Some(w) => {
+            let _ = b.receive(move w, false)
+        },
+        .None => {},
+    }
+}
+
+/// La tête d'un envoi qui annonce `length` octets, sans le corps.
+priv fn head_only(path: str, key: str, content_type: str, length: u64) -> Vec<u8> {
+    let auth = if key == "" { "" } else { "Authorization: Bearer $key\r\n" }
+    std.bytes.of_str(
+        "POST $path HTTP/1.1\r\nHost: banc.test\r\n${auth}Content-Type: $content_type\r\nContent-Length: $length\r\n\r\n",
+    )
+}
+
+/// Comme `Bench.ask`, mais trie les valeurs de l'en-tête `Allow`, que Starlette tire d'un ensemble sans ordre.
+priv fn ask_allow(mut b: Bench, r: Req)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let head = r.method == "HEAD"
+    match move b.send(r) {
+        .Some(w) => {
+            let until = std.sys.Clock.now() + 60_000_000_000
+            let .Some(reply) = w.read_head(until) else {
+                b.note("< connexion fermée sans réponse")
+                w.close()
+                return
+            }
+            let _ = w.read_body(mut reply, head, until)
+            w.close()
+            let headers: Vec<(str, str)> = []
+            for h in reply.headers {
+                if h.0 == "allow" {
+                    let names = h.1.split(", ")
+                    names.sort()
+                    headers.push((h.0.clone(), std.text.join(names, ", ")))
+                } else {
+                    headers.push((h.0.clone(), h.1.clone()))
+                }
+            }
+            reply.headers = move headers
+            b.note_reply(reply)
+        },
+        .None => {},
+    }
+}
+
+/// Les noms rangés sous `root`, triés, avec leur chemin relatif.
+priv fn tree(root: str, prefix: str, depth: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let .Ok(entries) = try std.sys.Fs.list(root) else { return out }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    for n in names {
+        let shown = "$prefix$n"
+        out.push(shown.clone())
+        if depth > 0 {
+            for inner in tree("$root/$n", "$shown/", depth - 1) { out.push(inner.clone()) }
+        }
+    }
+    out
+}
+
+priv fn note_tree(mut b: Bench, sub: str) needs { std.sys.Fs } {
+    let names = tree("${b.dir}/$sub", "", 2)
+    b.note("dossier $sub : [${std.text.join(names, ", ")}]")
+}
+
+/// La convention des shells : un signal `n` vaut le code 128 + n, comme Docker le rapporte.
+priv fn shell_status(end: str) -> str {
+    if end.starts_with("signal ") {
+        let n = std.num.parse_u64(end[7..]) ?? 0
+        return "code ${128 + n}"
+    }
+    end.clone()
+}
+
+/// L'environnement d'un lancement à part : les réglages communs du banc, complétés ou remplacés par `extra`.
+priv fn launch_env(b: Bench, extra: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env, std.sys.Process } {
+    let live = std.sys.Process.self_path() ?? "crispasr"
+    let base = base_env(b.dir, live)
+    base.push(("PATH", std.sys.Env.var("PATH") ?? "/usr/bin:/bin"))
+    base.push(("HOME", std.sys.Env.var("HOME") ?? "/root"))
+    merge_env(base, extra)
+}
+
+/// Lance un programme à part, avec ses deux sorties dans des fichiers distincts.
+priv fn spawn_apart(b: Bench, extra: Vec<(str, str)>) -> Option<std.sys.IoChild>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let _ = try std.sys.Fs.remove("${b.dir}/sortie")
+    let _ = try std.sys.Fs.remove("${b.dir}/erreur")
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: "${b.dir}/sortie", append: true },
+        stderr: .File { path: "${b.dir}/erreur", append: true },
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    match move try std.sys.spawn_io(command_of(b.target, launch_env(b, extra), b.dir), options) {
+        .Ok(child) => .Some(move child),
+        .Err(_) => .None,
+    }
+}
+
+/// Attend que le programme lancé à part réponde ou s'arrête, 20 s au plus. Rend sa fin, ou une chaîne vide s'il répond.
+priv fn settle(mut child: std.sys.IoChild) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let until = std.sys.Clock.now() + 20_000_000_000
+    loop {
+        match child.try_wait() ?? .None {
+            .Some(.Code { code }) => return "code $code",
+            .Some(.Signal { number }) => return "code ${128 + number.to_u64()}",
+            _ => {},
+        }
+        if answers() { return "" }
+        if std.sys.Clock.now() > until { return "ni réponse ni arrêt en 20 s" }
+        pause(20)
+    }
+}
+
+priv fn answers() -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move try Wire.open(APP_PORT) {
+        .Ok(w) => {
+            let _ = w.send(std.bytes.of_str(head_text("GET", "/health", [], .None)))
+            let r = w.read_head(std.sys.Clock.now() + 2_000_000_000)
+            w.close()
+            r is .Some(x) && x.status == 200
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Arrête par SIGTERM un programme lancé à part et rend sa fin.
+priv fn terminate(move c: std.sys.IoChild) -> str needs { std.sys.Process } {
+    let _ = try std.sys.Process.kill(c.pid().to_u64(), 15)
+    let end = c.wait_within(40_000_000_000) ?? .None
+    let shown = match end {
+        .Some(.Code { code }) => "code $code",
+        .Some(.Signal { number }) => "code ${128 + number.to_u64()}",
+        _ => "toujours en marche",
+    }
+    c.abort()
+    shown
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } {
+    std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? [])
+}
+
+priv fn last_line(text: str) -> str {
+    let last = ""
+    for line in text.lines() {
+        if !line.trim().is_empty() { last = line.clone() }
+    }
+    last
+}
+
+priv fn shown_settings(extra: Vec<(str, str)>) -> str {
+    let out = ""
+    for e in extra { out.push(" ${e.0}=[${e.1}]") }
+    out
+}
+
+/// Lance dictee avec ces réglages et note s'il démarre ; sinon son code de sortie et la dernière ligne de son erreur.
+priv fn launch(mut b: Bench, extra: Vec<(str, str)>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let _ = b.stop()
+    b.note("$$ dictee${shown_settings(extra)}")
+    match move spawn_apart(b, extra) {
+        .Some(child) => {
+            let end = settle(mut child)
+            if end == "" {
+                b.note("démarre")
+                let _ = terminate(move child)
+            } else {
+                child.abort()
+                let out = read_file("${b.dir}/sortie")
+                b.note("sortie $end, ${out.len()} octets sur la sortie standard")
+                b.note(last_line(read_file("${b.dir}/erreur")))
+            }
+        },
+        .None => b.note("! lancement impossible"),
+    }
+}
+
+/// Fabrique un fichier audio par ffmpeg, sans métadonnées variables, et rend ses octets.
+priv fn ffmpeg_file(b: Bench, name: str, source: str, options: Vec<str>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process } {
+    let path = "${b.dir}/$name"
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i", source.clone()]
+    for o in options { cmd.args.push(o.clone()) }
+    cmd.args.push("-fflags")
+    cmd.args.push("+bitexact")
+    cmd.args.push("-flags:a")
+    cmd.args.push("+bitexact")
+    cmd.args.push(path.clone())
+    let _ = try std.sys.Process.run_status(cmd)
+    std.sys.Fs.read(path) ?? []
+}
+
+/// Neutralise les durées mesurées d'une ligne de journal ; `Bench.note` se charge des dates et des identifiants.
+priv fn hide_durations(line: str) -> str {
+    let t = line.clone()
+    for key in ["engine_ms=", "llm_ms=", "first_ms="] { t = hide_number(t, key, "<durée>") }
+    t
+}

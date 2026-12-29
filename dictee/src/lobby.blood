@@ -1,0 +1,272 @@
+/// La salle d'attente des connexions : celles qui n'ont pas encore envoyé une tête de requête entière, qui n'ont pas fini
+/// de lire leur réponse ou qui se ferment attendent ici, sans prendre de travailleur. Un client muet ou lent ne retarde
+/// donc personne.
+namespace dictee
+
+/// Le jeton de l'écoute dans la surveillance ; aucun descripteur de connexion ne porte ce numéro.
+const LISTENING: u64 = 1
+/// Une connexion reste ouverte ce temps entre deux requêtes, comme avec uvicorn.
+const KEEP_ALIVE_NS: u64 = 5_000_000_000
+/// Un client a ce temps pour envoyer toute la tête d'une requête.
+const HEAD_NS: u64 = 120_000_000_000
+/// Un client a ce temps pour répondre à la fermeture d'une WebSocket.
+const GOODBYE_NS: u64 = 10_000_000_000
+/// Le rythme auquel les connexions rendues par les travailleurs reviennent ici.
+const LOBBY_TICK_NS: u64 = 50_000_000
+
+/// Une connexion sans travailleur : son descripteur, ce qu'elle a déjà envoyé, ce qu'elle doit encore lire et ce qui
+/// l'attend ensuite.
+pub struct Guest {
+    pub raw: i32
+    pub rx: std.bytes.Bytes
+    pub tx: std.bytes.Bytes
+    pub after: After
+}
+
+/// Une connexion qui attend, l'avancement de la lecture de sa tête et l'heure de sa fermeture.
+struct Seat {
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    after: After
+    scan: u64 = 0
+    until: u64
+}
+
+pub fn Guest.dismiss(g: Guest) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(g.raw))
+}
+
+/// Accepte les connexions, attend la tête de leur requête et les confie à `ready`. Celles que les travailleurs rendent par
+/// `back` attendent ici la requête suivante. `owed` compte les réponses que leur client n'a pas fini de lire : à
+/// l'annulation, elles repartent dans `back`, pour `see_off`.
+pub fn receive_guests(
+    listener: std.os.Fd, ready: std.sync.Channel<Guest>, back: std.sync.Channel<Guest>, owed: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let .Ok(poll) = move try watch(listener) else { return }
+    let seats = Map.new<u64, Seat>()
+    let events: Vec<std.sys.PollEvent> = []
+    while !std.tasks.scope_cancelled() {
+        let _ = try std.sys.Poll.wait(mut poll, mut events, .Some(LOBBY_TICK_NS))
+        for e in events {
+            if e.token.raw == LISTENING {
+                accept_guests(listener, mut poll, mut seats)
+            } else {
+                hear_guest(e.token.raw, mut poll, mut seats, ready, owed)
+            }
+        }
+        loop {
+            let .Ok(guest) = move back.try_recv() else { break }
+            seat_guest(move guest, mut poll, mut seats, ready)
+        }
+        dismiss_late(mut seats, owed)
+    }
+    unwatch(mut poll)
+    for raw in seats.keys() {
+        let .Some(seat) = move seats.remove(raw) else { continue }
+        let Seat { rx, tx, after, .. } = move seat
+        let guest = Guest { raw: raw.to_i32(), rx: move rx, tx: move tx, after }
+        if guest.tx.is_empty() || !back.send(guest.clone()).is_ok() { guest.dismiss() }
+    }
+}
+
+/// Finit d'écrire les réponses en cours pendant l'arrêt, jusqu'à l'annulation. Une connexion se ferme dès que la sienne
+/// est lue.
+pub fn see_off(back: std.sync.Channel<Guest>, owed: std.sync.Atomic<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let .Ok(poll) = move try std.sys.Poll.open() else { return }
+    // Plus aucune requête n'est servie.
+    let nobody = std.sync.Channel.unbounded<Guest>()
+    std.sync.Channel.close(nobody)
+    let seats = Map.new<u64, Seat>()
+    let events: Vec<std.sys.PollEvent> = []
+    while !std.tasks.scope_cancelled() {
+        loop {
+            let .Ok(guest) = move back.try_recv() else { break }
+            if guest.tx.is_empty() { guest.dismiss() } else { seat_guest(move guest, mut poll, mut seats, nobody) }
+        }
+        let _ = try std.sys.Poll.wait(mut poll, mut events, .Some(LOBBY_TICK_NS))
+        for e in events { hear_guest(e.token.raw, mut poll, mut seats, nobody, owed) }
+        dismiss_late(mut seats, owed)
+    }
+    for raw in seats.keys() { drop_guest(mut seats, raw, owed) }
+    unwatch(mut poll)
+    std.sync.Channel.release(move nobody)
+}
+
+/// Ferme les connexions dont le client a dépassé son temps.
+fn dismiss_late(mut seats: Map<u64, Seat>, owed: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    for raw in seats.keys() {
+        if seats.lookup(raw) is .Some(seat) {
+            if seat.until <= now { drop_guest(mut seats, raw, owed) }
+        }
+    }
+}
+
+fn drop_guest(mut seats: Map<u64, Seat>, raw: u64, owed: std.sync.Atomic<u64>) needs { std.sys.Net } {
+    let .Some(seat) = move seats.remove(raw) else { return }
+    if !seat.tx.is_empty() { let _ = owed.fetch_sub(1, .AcqRel) }
+    // La fermeture retire aussi la connexion de la surveillance.
+    std.sys.Net.close_quiet(std.os.from_raw(raw.to_i32()))
+}
+
+/// Surveille une connexion sous le numéro de son descripteur, pour ce qu'elle attend.
+fn seat_guest(
+    move guest: Guest, mut poll: std.sys.Poller, mut seats: Map<u64, Seat>, ready: std.sync.Channel<Guest>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Guest { raw, rx, tx, after } = move guest
+    let writing = !tx.is_empty()
+    let wait = if writing {
+        IO_NS
+    } else {
+        match after {
+            .Next => if rx.is_empty() { KEEP_ALIVE_NS } else { HEAD_NS },
+            .Drain => DRAIN_NS,
+            .Goodbye => GOODBYE_NS,
+            .Close => 0,
+        }
+    }
+    if !writing {
+        if after is .Drain {
+            let fd = std.os.from_raw(raw)
+            let _ = try std.sys.Net.shutdown_write(fd)
+            let _ = std.os.into_raw(move fd)
+        }
+        // Le client a pu envoyer la suite avant de lire sa réponse.
+        let done = match after {
+            .Next => !rx.is_empty() && head_ended(rx),
+            .Goodbye => said_goodbye(mut rx),
+            .Drain => false,
+            .Close => true,
+        }
+        if done {
+            if after is .Next { hand_over(raw, move rx, ready) } else { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+            return
+        }
+    }
+    seats.insert(raw.to_u64(), Seat { rx: move rx, tx: move tx, after, until: std.sys.Clock.now() + wait })
+    let interest = std.sys.Interest.of(if writing { .Writable } else { .Readable })
+    let watched = try std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: raw.to_u64() }, interest)
+    if watched.is_err() {
+        // Plus rien ne préviendra : la prochaine revue des sièges la ferme.
+        if seats.remove(raw.to_u64()) is .Some(seat) { seats.insert(raw.to_u64(), seat.expired()) }
+    }
+}
+
+/// Le même siège, dont le temps est écoulé.
+fn Seat.expired(s: Seat) -> Seat {
+    Seat { rx: s.rx.clone(), tx: s.tx.clone(), after: s.after, scan: s.scan, until: 0 }
+}
+
+fn head_ended(rx: std.bytes.Bytes) -> bool {
+    let scan: u64 = 0
+    !(http.next_head(rx, mut scan, HEAD_LIMITS) is .More)
+}
+
+/// Retire de `rx` les trames entières du client, et rend vrai si l'une est sa fermeture ou n'est pas lisible.
+fn said_goodbye(mut rx: std.bytes.Bytes) -> bool {
+    let read: u64 = 0
+    let ended = loop {
+        match read_frame(rx.view_of()[read..], .None) {
+            .Frame { opcode, consumed, .. } => {
+                if opcode == 8 { break true }
+                read += consumed
+            },
+            .Refused { .. } => break true,
+            .Incomplete => break false,
+        }
+    }
+    rx.consume(read)
+    ended
+}
+
+/// Confie à un travailleur une connexion dont la tête est entière, ou refusée : il y répond.
+fn hand_over(raw: i32, move rx: std.bytes.Bytes, ready: std.sync.Channel<Guest>) needs { std.sys.Net } {
+    let guest = Guest { raw, rx: move rx, tx: std.bytes.Bytes.new(), after: .Next }
+    if ready.send(move guest).is_err() { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+}
+
+/// Avance une connexion prête : elle lit la suite de sa réponse, ou envoie la suite de ce que l'on attend d'elle.
+fn hear_guest(
+    raw: u64, mut poll: std.sys.Poller, mut seats: Map<u64, Seat>, ready: std.sync.Channel<Guest>,
+    owed: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(seat) = move seats.remove(raw) else { return }
+    let fd = std.os.from_raw(raw.to_i32())
+    if !seat.tx.is_empty() {
+        if !write_some(fd, mut seat.tx) {
+            let _ = owed.fetch_sub(1, .AcqRel)
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        let kept = std.os.into_raw(move fd)
+        if !seat.tx.is_empty() {
+            seats.insert(raw, move seat)
+            return
+        }
+        let _ = owed.fetch_sub(1, .AcqRel)
+        let _ = try std.sys.Poll.deregister(mut poll, kept)
+        let Seat { rx, tx, after, .. } = move seat
+        seat_guest(Guest { raw: kept, rx: move rx, tx: move tx, after }, mut poll, mut seats, ready)
+        return
+    }
+    // Le premier octet d'une tête lui donne tout son temps, même entre deux requêtes.
+    if seat.after is .Next && seat.rx.is_empty() { seat.until = std.sys.Clock.now() + HEAD_NS }
+    let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut seat.rx, 65536)
+    let kept = std.os.into_raw(move fd)
+    let gone = match got {
+        .Ok(count) => count == 0,
+        .Err(e) => !(e.kind is .WouldBlock),
+    }
+    if gone {
+        std.sys.Net.close_quiet(std.os.from_raw(kept))
+        return
+    }
+    let ended = match seat.after {
+        .Next => !(http.next_head(seat.rx, mut seat.scan, HEAD_LIMITS) is .More),
+        .Drain => {
+            seat.rx.clear()
+            false
+        },
+        .Goodbye => said_goodbye(mut seat.rx),
+        .Close => true,
+    }
+    if !ended {
+        seats.insert(raw, move seat)
+        return
+    }
+    let _ = try std.sys.Poll.deregister(mut poll, kept)
+    let Seat { rx, after, .. } = move seat
+    if after is .Next { hand_over(kept, move rx, ready) } else { std.sys.Net.close_quiet(std.os.from_raw(kept)) }
+}
+
+fn accept_guests(listener: std.os.Fd, mut poll: std.sys.Poller, mut seats: Map<u64, Seat>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        match move try std.sys.Net.accept(listener) {
+            .Ok(fd) => {
+                let _ = try std.sys.Net.set_nonblocking(fd, true)
+                let raw = std.os.into_raw(move fd)
+                seats.insert(
+                    raw.to_u64(),
+                    Seat {
+                        rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), after: .Next,
+                        until: std.sys.Clock.now() + HEAD_NS,
+                    },
+                )
+                let watched = try std.sys.Poll.register(
+                    mut poll, raw, std.sys.Token { raw: raw.to_u64() }, std.sys.Interest.of(.Readable),
+                )
+                if watched.is_err() {
+                    let _ = seats.remove(raw.to_u64())
+                    std.sys.Net.close_quiet(std.os.from_raw(raw))
+                }
+            },
+            .Err(e) => {
+                // Une connexion déjà partie, ou plus de descripteur libre : on réessaie sans boucler à vide.
+                if !(e.kind is .WouldBlock) { let _ = try std.tasks.sleep(std.time.millis(20)) }
+                return
+            },
+        }
+    }
+}

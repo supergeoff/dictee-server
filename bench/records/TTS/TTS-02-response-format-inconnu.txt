@@ -1,0 +1,5 @@
+> POST /v1/audio/speech {"input": "Bonjour.", "response_format": "ogg"}
+< 400
+< content-length: 165
+< content-type: application/json
+{"error":{"message":"Unsupported response_format. Use one of: mp3, opus, aac, flac, wav, pcm.","type":"invalid_request_error","param":"response_format","code":null}}

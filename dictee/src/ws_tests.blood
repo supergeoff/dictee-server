@@ -1,0 +1,62 @@
+/// Tests de la lecture des trames et de la poignée de main, avec les raisons de `websockets`.
+namespace dictee
+
+fn parsed(bytes: Vec<u8>, fragments: Option<u64>) -> str {
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(bytes)
+    match read_frame(rx, fragments) {
+        .Incomplete => "incomplete",
+        .Frame { fin, opcode, payload, consumed } => "frame $fin $opcode ${payload.len()} $consumed",
+        .Refused { code, reason } => "$code $reason",
+    }
+}
+
+test "les trames acceptées et refusées" {
+    assert parsed([129u8, 130u8, 1u8, 2u8, 3u8, 4u8, 'h' ^ 1, 'i' ^ 2], .None) == "frame true 1 2 8"
+    assert parsed([129u8], .None) == "incomplete"
+    assert parsed([129u8, 130u8, 0u8, 0u8], .None) == "incomplete"
+    assert parsed([131u8, 128u8], .None) == "1002 invalid opcode"
+    assert parsed([129u8, 2u8], .None) == "1002 incorrect masking"
+    assert parsed([193u8, 128u8, 0u8, 0u8, 0u8, 0u8], .None) == "1002 reserved bits must be 0"
+    assert parsed([9u8, 128u8, 0u8, 0u8, 0u8, 0u8], .None) == "1002 fragmented control frame"
+    assert parsed([129u8, 255u8, 0u8, 0u8, 0u8, 0u8, 1u8, 16u8, 0u8, 0u8], .None) ==
+        "1009 frame with 17825792 bytes exceeds limit of 16777216 bytes"
+    assert parsed([128u8, 255u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8], .Some(10)) ==
+        "1009 frame with 16777216 bytes after reading 10 bytes exceeds limit of 16777216 bytes"
+}
+
+test "la raison d'une fermeture illisible" {
+    assert utf8_fault([255u8]) == "invalid start byte at position 0"
+    assert utf8_fault([97u8, 195u8]) == "unexpected end of data at position 1"
+    assert utf8_fault([195u8, 40u8]) == "invalid continuation byte at position 0"
+}
+
+fn opening(headers: Vec<(str, str)>) -> str {
+    let request = Request {
+        method: "GET", target: "/", path: "/", query: "", headers: headers.clone(), content_length: 0, chunked: false,
+        keep_alive: true, upgrade: true,
+    }
+    match ws_refusal(request) {
+        .Some(reply) => std.text.from_utf8_lossy(reply.body.view_of()),
+        .None => "",
+    }
+}
+
+fn good_key() -> (str, str) {
+    ("sec-websocket-key", "YmFuYy1kaWN0ZWUtMDAwMQ==")
+}
+
+fn good_version() -> (str, str) {
+    ("sec-websocket-version", "13")
+}
+
+test "les refus d'ouverture" {
+    assert opening([good_key(), good_version()]) == ""
+    let start = "Failed to open a WebSocket connection: "
+    assert opening([good_version()]) == "${start}missing Sec-WebSocket-Key header.\n"
+    assert opening([good_key()]) == "${start}missing Sec-WebSocket-Version header.\n"
+    assert opening([good_key(), good_key(), good_version()]) == "${start}invalid Sec-WebSocket-Key header: multiple values.\n"
+    assert opening([("sec-websocket-key", "abc"), good_version()]) == "${start}invalid Sec-WebSocket-Key header: abc.\n"
+    assert opening([("sec-websocket-key", ""), good_version()]) == "${start}empty Sec-WebSocket-Key header.\n"
+    assert opening([good_key(), ("sec-websocket-version", "8")]) == "${start}invalid Sec-WebSocket-Version header: 8.\n"
+}

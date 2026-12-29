@@ -1,0 +1,696 @@
+/// Le déroulé du banc : des groupes, qui partagent un programme lancé avec les mêmes réglages, et des cas, dont chacun
+/// a son enregistrement dans `bench/records/<FAMILLE>/`.
+namespace bench
+
+@derive(Copy, std.Eq)
+pub enum Mode {
+    Record,
+    Replay,
+}
+
+@derive(std.Eq)
+pub enum Target {
+    Python { dir: str },
+    Blood { program: str },
+    Image { tag: str },
+}
+
+/// Les comptes de la base préparée avant chaque lancement.
+pub const ANNA_KEY: str = "dk_bancAnna0123456789abcdefghijklmnopqrstuvwxyz"
+pub const BOB_KEY: str = "dk_bancBob00123456789abcdefghijklmnopqrstuvwxyz"
+pub const SERVICE_KEY: str = "cle-de-service-du-banc"
+pub const SESSION_SECRET: str = "secret-de-session-du-banc"
+pub const APP_PORT: u16 = 8000
+
+pub linear struct Bench {
+    pub fakes: Shared<Mutex<FakeState>>
+    pub mode: Mode
+    pub target: Target
+    pub only: Vec<str>
+    pub case_filter: str
+    pub records: str
+    pub dir: str
+    priv child: Option<std.sys.IoChild>
+    priv env: Vec<str>
+    priv families: Vec<str>
+    /// Du SQL joué après la base préparée, avant le premier lancement du groupe.
+    pub seed: str
+    priv wants_group: bool
+    /// Vrai pour un groupe qui lance lui-même ses programmes : `case` ne prépare rien et ne lance pas dictee.
+    pub manual: bool
+    priv group: str
+    priv case_id: str
+    priv out: std.bytes.Bytes
+    priv norm: Norm
+    priv log_at: u64
+    pub ran: u64
+    pub failed: Vec<str>
+}
+
+/// Une requête HTTP d'un cas. `label` remplace le corps dans l'enregistrement.
+pub struct Req {
+    pub method: str
+    pub path: str
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+    pub label: str = ""
+}
+
+pub fn get(path: str) -> Req {
+    Req { method: "GET", path: path.clone() }
+}
+
+pub fn post(path: str) -> Req {
+    Req { method: "POST", path: path.clone() }
+}
+
+pub fn Req.auth(move r: Req, key: str) -> Req {
+    r.header("Authorization", "Bearer $key")
+}
+
+pub fn Req.header(move r: Req, name: str, value: str) -> Req {
+    r.headers.push((name.clone(), value.clone()))
+    r
+}
+
+pub fn Req.json(move r: Req, body: str) -> Req {
+    r.headers.push(("Content-Type", "application/json"))
+    r.label = body.clone()
+    r.body = std.bytes.of_str(body)
+    r
+}
+
+/// Un formulaire multipart ; `label` le résume dans l'enregistrement.
+pub fn Req.form(move r: Req, move f: Form, label: str) -> Req {
+    r.headers.push(("Content-Type", "multipart/form-data; boundary=$BOUNDARY"))
+    r.label = label.clone()
+    r.body = f.finish()
+    r
+}
+
+/// Un formulaire de page, en `application/x-www-form-urlencoded`.
+pub fn Req.urlencoded(move r: Req, fields: Vec<(str, str)>, label: str) -> Req {
+    let body = ""
+    for f in fields {
+        if !body.is_empty() { body.push("&") }
+        std.enc.push_percent(mut body, f.0, .Component)
+        body.push("=")
+        std.enc.push_percent(mut body, f.1, .Component)
+    }
+    r.headers.push(("Content-Type", "application/x-www-form-urlencoded"))
+    r.label = label.clone()
+    r.body = std.bytes.of_str(body)
+    r
+}
+
+pub fn Bench.new(
+    move fakes: Shared<Mutex<FakeState>>, mode: Mode, target: Target, only: Vec<str>, case_filter: str, records: str,
+    dir: str,
+) -> Bench {
+    Bench {
+        fakes: move fakes,
+        mode,
+        target: target.clone(),
+        only: only.clone(),
+        case_filter: case_filter.clone(),
+        records: records.clone(),
+        dir: dir.clone(),
+        child: .None,
+        env: [],
+        families: [],
+        seed: "",
+        wants_group: false,
+        manual: false,
+        group: "",
+        case_id: "",
+        out: std.bytes.Bytes.new(),
+        norm: Norm.new(),
+        log_at: 0,
+        ran: 0,
+        failed: [],
+    }
+}
+
+/// Les réglages communs à tous les groupes ; `extra` les complète ou les remplace.
+pub fn base_env(dir: str, live_command: str) -> Vec<(str, str)> {
+    [
+        ("LITELLM_URL", "http://127.0.0.1:$LLM_PORT"),
+        ("LITELLM_API_KEY", "cle-llm-du-banc"),
+        ("CRISPASR_URL", "http://127.0.0.1:$ASR_PORT/"),
+        ("CRISPASR_API_KEY", "cle-crispasr-du-banc"),
+        ("TTS_URL", "http://127.0.0.1:$TTS_PORT"),
+        ("OPENWEBUI_SERVICE_KEY", SERVICE_KEY),
+        ("OIDC_ISSUER", "http://127.0.0.1:$OIDC_PORT"),
+        ("OIDC_CLIENT_ID", "dictee"),
+        ("OIDC_CLIENT_SECRET", "secret-oidc-du-banc"),
+        ("PUBLIC_URL", "https://dictee.banc.test"),
+        ("SESSION_SECRET", SESSION_SECRET),
+        ("DB_PATH", "$dir/data/dictee.db"),
+        ("LIVE_COMMAND", live_command.clone()),
+        ("LIVE_MODEL_PATH", "$dir/asr.gguf"),
+        ("LIVE_VAD_MODEL_PATH", "$dir/vad.bin"),
+        ("BENCH_LIVE_DIR", dir.clone()),
+    ]
+}
+
+pub fn merge_env(base: Vec<(str, str)>, extra: Vec<(str, str)>) -> Vec<str> {
+    let all: Map<str, str> = Map.new()
+    for e in base { all.insert(e.0.clone(), e.1.clone()) }
+    for e in extra { all.insert(e.0.clone(), e.1.clone()) }
+    let out: Vec<str> = []
+    all.for_each { k, v => if v != "<absent>" { out.push("$k=$v") } }
+    out
+}
+
+/// Ouvre un groupe de la famille `family`. Rend faux s'il ne fait pas partie de ce qui est demandé. Le programme est
+/// lancé avec `extra` au premier cas joué ; la valeur `<absent>` retire une variable.
+pub fn Bench.group(mut b: Bench, family: str, extra: Vec<(str, str)>) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    b.end_group()
+    b.group = family.clone()
+    b.seed = ""
+    b.manual = false
+    if !b.families.contains(family) { b.families.push(family.clone()) }
+    b.wants_group = b.only.is_empty() || b.only.contains(family)
+    if !b.wants_group { return false }
+    let live = std.sys.Process.self_path() ?? "crispasr"
+    let base = base_env(b.dir, live)
+    base.push(("PATH", std.sys.Env.var("PATH") ?? "/usr/bin:/bin"))
+    base.push(("HOME", std.sys.Env.var("HOME") ?? "/root"))
+    b.env = merge_env(base, extra)
+    true
+}
+
+/// Commence un cas, dont l'identifiant commence par le numéro du comportement : `TRX-03/format-inconnu`. Rend faux
+/// s'il n'est pas demandé.
+pub fn Bench.case(mut b: Bench, id: str) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    b.end_case()
+    if b.case_filter != "" && !id.contains(b.case_filter) { return false }
+    if b.child is .None && !b.manual {
+        prepare_dir(b.dir, b.seed)
+        b.start()
+    }
+    b.case_id = id.clone()
+    b.out.clear()
+    b.norm = Norm.new()
+    if b.target is .Image(_) { pause(150) }
+    b.log_at = b.log_text().len()
+    Shared.with_mutex(b.fakes) { mut s => s = FakeState.new() }
+    for name in ["live.json", "live-argv", "live-audio", "live-lire"] {
+        let _ = try std.sys.Fs.remove("${b.dir}/$name")
+    }
+    true
+}
+
+/// Le chemin de l'enregistrement d'un cas.
+priv fn record_path(b: Bench) -> str {
+    let name = b.case_id.replace("/", "-")
+    "${b.records}/${b.group}/$name.txt"
+}
+
+/// Termine le cas en cours : l'enregistre, ou le compare à son enregistrement.
+pub fn Bench.end_case(mut b: Bench) needs { std.sys.Fs, std.sys.Stdio } {
+    if b.case_id == "" { return }
+    let path = record_path(b)
+    let got = std.text.from_utf8_lossy(b.out)
+    b.ran += 1
+    if b.mode == .Record {
+        let _ = try std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")
+        if (try std.sys.write_text(path, got)).is_err() { b.failed.push("${b.case_id} : écriture impossible") }
+    } else {
+        let want = std.sys.Fs.read_text(path) ?? "(aucun enregistrement)\n"
+        if want != got {
+            std.sys.Stdio.eprintln("ÉCHEC ${b.case_id}\n${first_diff(want, got)}")
+            b.failed.push(b.case_id.clone())
+        }
+    }
+    b.case_id = ""
+}
+
+/// Les premières lignes différentes, avec leur contexte.
+pub fn first_diff(want: str, got: str) -> str {
+    let a = want.split("\n")
+    let b = got.split("\n")
+    let i: u64 = 0
+    while i < a.len() && i < b.len() && a[i] == b[i] { i += 1 }
+    let out = "  ligne ${i + 1}\n"
+    let from = if i > 3 { i - 3 } else { 0 }
+    for k in from..i { out.push("    ${clip(a[k])}\n") }
+    for k in i..std.num.min(i + 6, a.len()) { out.push("  - ${clip(a[k])}\n") }
+    for k in i..std.num.min(i + 6, b.len()) { out.push("  + ${clip(b[k])}\n") }
+    out
+}
+
+priv fn clip(s: str) -> str {
+    if s.len() <= 1500 { return s.clone() }
+    let end = s.floor_char_boundary(1500)
+    "${s[0..end]}…"
+}
+
+/// Les familles de la spec qui n'ont encore aucun groupe.
+pub fn Bench.missing(b: Bench) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in FAMILIES {
+        if !b.families.contains(f) { out.push(f.clone()) }
+    }
+    out
+}
+
+pub fn Bench.end_group(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    b.end_case()
+    let _ = b.stop()
+}
+
+/// Ajoute une ligne à l'enregistrement, neutralisée.
+pub fn Bench.note(mut b: Bench, line: str) {
+    let text = b.norm.text(line)
+    b.out.push_str("$text\n")
+}
+
+priv fn method_line(r: Req) -> str {
+    let shown = ""
+    for h in r.headers {
+        if h.0 == "Authorization" || h.0 == "Content-Type" || h.0 == "Cookie" { continue }
+        shown.push(" [${h.0}: ${h.1}]")
+    }
+    if r.label != "" { shown.push(" ${r.label}") }
+    "> ${r.method} ${r.path}$shown"
+}
+
+/// Envoie une requête sans attendre sa réponse. `None` si dictee ne répond plus.
+pub fn Bench.send(mut b: Bench, r: Req) -> Option<Wire>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    b.note(method_line(r))
+    let w = try Wire.open(APP_PORT)
+    match move w {
+        .Ok(wire) => {
+            let head = std.bytes.Bytes.new()
+            head.push_str(head_text(r.method, r.path, r.headers, .Some(r.body.len())))
+            head.push_bytes(r.body)
+            wire.send(head)
+            .Some(move wire)
+        },
+        .Err(_) => {
+            b.note("! connexion refusée")
+            .None
+        },
+    }
+}
+
+/// Lit la réponse d'une requête envoyée par `send`, la note et la rend.
+pub fn Bench.receive(mut b: Bench, move w: Wire, head_only: bool) -> Reply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let until = std.sys.Clock.now() + 60_000_000_000
+    let empty = Reply { status: 0, headers: [], body: [] }
+    let .Some(reply) = w.read_head(until) else {
+        b.note("< connexion fermée sans réponse")
+        w.close()
+        return empty
+    }
+    let whole = w.read_body(mut reply, head_only, until)
+    w.close()
+    b.note_reply(reply)
+    if !whole { b.note("! flux coupé avant sa fin") }
+    reply
+}
+
+/// Envoie une requête, attend sa réponse, note les deux et rend la réponse.
+pub fn Bench.ask(mut b: Bench, r: Req) -> Reply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    match move b.send(r) {
+        .Some(w) => b.receive(move w, r.method == "HEAD"),
+        .None => Reply { status: 0, headers: [], body: [] },
+    }
+}
+
+/// Envoie une requête, attend sa réponse et note les deux.
+pub fn Bench.http(mut b: Bench, r: Req)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let _ = b.ask(r)
+}
+
+/// Note le statut, les en-têtes triés et le corps d'une réponse. ECA-01 : `server`, `date` et `connection` sont omis.
+pub fn Bench.note_reply(mut b: Bench, r: Reply)
+    needs { std.sys.Fs, std.sys.Process } {
+    b.note("< ${r.status}")
+    let kind = r.header("content-type")
+    let is_html = kind.starts_with("text/html")
+    let lines: Vec<str> = []
+    for h in r.headers {
+        if h.0 == "server" || h.0 == "date" || h.0 == "connection" { continue }
+        if h.0 == "content-length" && (is_html || kind.starts_with("audio/")) { continue }
+        let value = if h.0 == "content-security-policy" { norm_csp(h.1) } else { h.1.clone() }
+        lines.push("< ${h.0}: $value")
+    }
+    lines.sort()
+    for l in lines { b.note(l) }
+    if r.body.is_empty() { return }
+    if is_html {
+        b.note(norm_html(r.text()))
+    } else if kind.starts_with("audio/") {
+        b.note(b.sound(kind, r.body))
+    } else if (try std.bytes.validate_utf8(r.body)).is_ok() {
+        b.note(r.text())
+    } else {
+        b.note("(${r.body.len()} octets, crc=${std.hash.crc32(r.body)})")
+    }
+}
+
+/// Décrit un son par son conteneur, son codec, sa fréquence, ses canaux et sa durée au dixième de seconde.
+pub fn Bench.sound(b: Bench, kind: str, bytes: [u8]) -> str needs { std.sys.Fs, std.sys.Process } {
+    if kind.starts_with("audio/pcm") { return "(pcm, ${(bytes.len + 2400) / 4800} dixièmes de seconde)" }
+    let path = "${b.dir}/son"
+    let owned: Vec<u8> = bytes.to_vec()
+    if (try std.sys.Fs.write(path, owned)).is_err() { return "(son illisible)" }
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = [
+        "-v", "error", "-show_entries", "stream=codec_name,sample_rate,channels:format=format_name,duration", "-of",
+        "default=noprint_wrappers=1", path,
+    ]
+    let .Ok(probe) = try std.sys.Process.run_status(cmd) else { return "(ffprobe introuvable)" }
+    let out = "(son"
+    for line in std.text.from_utf8_lossy(std.bytes.of_str(probe.stdout)).lines() {
+        if line.starts_with("duration=") {
+            let seconds = std.num.parse_f64(line[9..]) ?? 0.0
+            out.push(" durée=${(seconds * 10.0).round().to_i64()} dixièmes")
+        } else {
+            out.push(" $line")
+        }
+    }
+    out.push(")")
+    out
+}
+
+/// Prépare la prochaine réponse d'un faux service (`asr`, `tts`, `llm`, `oidc`).
+pub fn Bench.queue(mut b: Bench, key: str, move a: Answer) {
+    Shared.with_mutex(b.fakes) { mut s =>
+        let list = s.queues.lookup(key) ?? []
+        list.push(a.clone())
+        s.queues.insert(key.clone(), move list)
+    }
+}
+
+/// Fixe la réponse d'une route d'un faux service jusqu'à la fin du cas : `"asr /health"`.
+pub fn Bench.always(mut b: Bench, key: str, move a: Answer) {
+    Shared.with_mutex(b.fakes) { mut s => s.fixed.insert(key.clone(), a.clone()) }
+}
+
+/// Ouvre une barrière : les réponses qu'elle retient partent.
+pub fn Bench.open_gate(mut b: Bench, gate: str) {
+    Shared.with_mutex(b.fakes) { mut s => s.open.push(gate.clone()) }
+}
+
+/// Les requêtes reçues par un faux service depuis le début du cas.
+pub fn Bench.seen(b: Bench, service: str) -> Vec<str> {
+    Shared.with_mutex(b.fakes) { mut s =>
+        let out: Vec<str> = []
+        for line in s.seen {
+            if line.starts_with(service) { out.push(line.clone()) }
+        }
+        out
+    }
+}
+
+/// Attend que `service` ait reçu `count` requêtes, 10 s au plus.
+pub fn Bench.wait_seen(mut b: Bench, service: str, count: u64) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 10_000_000_000
+    while b.seen(service).len() < count {
+        if std.sys.Clock.now() > until {
+            b.note("! $service n'a reçu que ${b.seen(service).len()} requêtes")
+            return
+        }
+        pause(5)
+    }
+}
+
+/// Note ce qu'un faux service a reçu.
+pub fn Bench.note_seen(mut b: Bench, service: str) {
+    for line in b.seen(service) { b.note("reçu $line") }
+}
+
+/// Le plus grand nombre de requêtes qu'un faux service a eues ensemble.
+pub fn Bench.peak(b: Bench, service: str) -> u64 {
+    Shared.with_mutex(b.fakes) { mut s => s.peak.lookup(service) ?? 0 }
+}
+
+pub fn pause(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+}
+
+/// Tout le journal du programme depuis son lancement.
+pub fn Bench.log_text(b: Bench) -> str needs { std.sys.Fs } {
+    std.text.from_utf8_lossy(std.sys.Fs.read("${b.dir}/journal") ?? [])
+}
+
+/// Les lignes du journal écrites depuis le début du cas. ECA-01 : celles d'uvicorn sont omises.
+pub fn Bench.case_log(b: Bench) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    // Le journal d'un conteneur traverse le client Docker avant d'arriver au fichier.
+    if b.target is .Image(_) { pause(150) }
+    let all = b.log_text()
+    let out: Vec<str> = []
+    let tail: str = all[std.num.min(b.log_at, all.len())..].clone()
+    for line in tail.lines() {
+        if line.contains("uvicorn") || line.is_empty() { continue }
+        out.push(line.clone())
+    }
+    out
+}
+
+/// Attend `count` lignes de journal contenant `needle`, 15 s au plus, sans rien noter : un cas ne laisse pas ses lignes
+/// au suivant.
+pub fn Bench.wait_log(b: Bench, needle: str, count: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 15_000_000_000
+    while std.sys.Clock.now() <= until {
+        let hits: u64 = 0
+        for line in b.case_log() {
+            if line.contains(needle) { hits += 1 }
+        }
+        if hits >= count { return }
+        pause(20)
+    }
+}
+
+/// Attend `count` lignes de journal qui contiennent `needle`, 15 s au plus, puis les note.
+pub fn Bench.note_log(mut b: Bench, needle: str, count: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 15_000_000_000
+    loop {
+        let hits: Vec<str> = []
+        for line in b.case_log() {
+            if line.contains(needle) { hits.push(line.clone()) }
+        }
+        if hits.len() >= count || std.sys.Clock.now() > until {
+            for line in hits {
+                let text = b.norm.log(line)
+                b.out.push_str("journal $text\n")
+            }
+            if hits.len() < count { b.note("! ${hits.len()} lignes de journal « $needle » au lieu de $count") }
+            return
+        }
+        pause(20)
+    }
+}
+
+/// Remplace l'empreinte du WAV reçu par le moteur par un nom, si elle est au bit près celle de la conversion de `path` par
+/// l'ffmpeg de cette machine, avec les options de l'original. Le décodeur Opus d'ffmpeg arrondit selon le processeur : une
+/// empreinte enregistrée ne vaudrait que sur la machine qui l'a prise.
+pub fn Bench.name_converted(mut b: Bench, path: str) needs { std.sys.Fs, std.sys.Process } {
+    let wav = "${b.dir}/converti.wav"
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = [
+        "-nostdin", "-loglevel", "error", "-y", "-i", path.clone(), "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+        "-fflags", "+bitexact", "-flags:a", "+bitexact", wav.clone(),
+    ]
+    let _ = try std.sys.Process.run_status(cmd)
+    let sound = std.sys.Fs.read(wav) ?? []
+    let text = std.text.from_utf8_lossy(b.out)
+    b.out.clear()
+    b.out.push_str(text.replace("${sound.len()} octets crc=${std.hash.crc32(sound)}", "${sound.len()} octets, la conversion d'ffmpeg"))
+}
+
+/// Un dossier neuf, avec la base préparée et des modèles factices.
+pub fn prepare_dir(dir: str, seed: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let _ = try std.sys.Fs.make_dir_all("$dir/data")
+    let _ = try std.sys.write_text("$dir/asr.gguf", "modèle factice")
+    let _ = try std.sys.write_text("$dir/vad.bin", "modèle factice")
+    if (try seed_db("$dir/data/dictee.db", seed)).is_err() { std.sys.Stdio.eprintln("la base du banc est impossible à écrire") }
+}
+
+/// Lance le programme et attend qu'il réponde, 30 s au plus.
+pub fn Bench.start(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let cmd = command_of(b.target, b.env, b.dir)
+    if b.target is .Image(_) {
+        docker_remove("banc-dictee")
+        // Le faux CrispASR est le programme du banc : le conteneur doit le voir au même chemin.
+        if (try std.sys.Process.self_path()).ok() is .Some(banc) {
+            let tag = cmd.args.pop() ?? ""
+            cmd.args.push("-v")
+            cmd.args.push("$banc:$banc:ro")
+            cmd.args.push(move tag)
+        }
+        // Sans PATH, le programme se nomme par son chemin.
+        if b.env.contains(NO_PROGRAMS) { cmd.args.push("/usr/local/bin/dictee") }
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: "${b.dir}/journal", append: true },
+        stderr: .File { path: "${b.dir}/journal", append: true },
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    match move try std.sys.spawn_io(cmd, options) {
+        .Ok(child) => b.put_child(move child),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("lancement impossible : ${e.path}")
+            return
+        },
+    }
+    let until = std.sys.Clock.now() + 30_000_000_000
+    loop {
+        if healthy() { return }
+        if std.sys.Clock.now() > until || b.exited() {
+            std.sys.Stdio.eprintln("le programme n'a pas démarré :\n${b.log_text()}")
+            return
+        }
+        pause(20)
+    }
+}
+
+/// Confie au banc un programme lancé par un groupe `manual` : `stop` l'arrêtera.
+pub fn Bench.adopt(mut b: Bench, move c: std.sys.IoChild) needs { std.sys.Process } {
+    b.put_child(move c)
+}
+
+priv fn Bench.put_child(mut b: Bench, move c: std.sys.IoChild) needs { std.sys.Process } {
+    match move std.mem.replace(mut b.child, .Some(move c)) {
+        .Some(old) => {
+            old.abort()
+        },
+        .None => {},
+    }
+}
+
+/// Le numéro du programme lancé ; pour une image, celui du processus dans son conteneur.
+pub fn Bench.pid(mut b: Bench) -> Option<u64> needs { std.sys.Process } {
+    if b.target is .Image(_) {
+        let cmd = std.sys.command("docker")
+        cmd.args = ["inspect", "-f", "{{.State.Pid}}", "banc-dictee"]
+        let .Ok(found) = try std.sys.Process.run_status(cmd) else { return .None }
+        return (try std.num.parse_u64(found.stdout.trim())).ok()
+    }
+    match move std.mem.take(mut b.child) {
+        .Some(c) => {
+            let id = c.pid().to_u64()
+            b.put_child(move c)
+            .Some(id)
+        },
+        .None => .None,
+    }
+}
+
+/// Vrai si le programme lancé s'est arrêté.
+pub fn Bench.exited(mut b: Bench) -> bool needs { std.sys.Process } {
+    match move std.mem.take(mut b.child) {
+        .Some(c) => {
+            let ended = c.try_wait() ?? .None
+            b.put_child(move c)
+            ended.is_some()
+        },
+        .None => true,
+    }
+}
+
+priv fn healthy() -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move try Wire.open(APP_PORT) {
+        .Ok(w) => {
+            w.send(std.bytes.of_str(head_text("GET", "/health", [], .None)))
+            let r = w.read_head(std.sys.Clock.now() + 2_000_000_000)
+            w.close()
+            r is .Some(x) && x.status == 200
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Le PATH d'une machine sans aucun programme, dont ffmpeg.
+const NO_PROGRAMS: str = "PATH=/absent"
+
+pub fn command_of(target: Target, env: Vec<str>, dir: str) -> std.sys.Command {
+    match target {
+        .Python(path) => {
+            let cmd = std.sys.command("$path/.venv/bin/python")
+            cmd.args = ["-m", "dictee"]
+            cmd.env = .Some(env.clone())
+            cmd
+        },
+        .Blood(program) => {
+            let cmd = std.sys.command(program)
+            cmd.env = .Some(env.clone())
+            cmd
+        },
+        .Image(tag) => {
+            let cmd = std.sys.command("docker")
+            cmd.args = ["run", "--rm", "--name", "banc-dictee", "--network", "host", "--user", "0", "-v", "$dir:$dir"]
+            for e in env {
+                // L'image garde son propre PATH, sauf dans le cas qui retire ffmpeg.
+                if e.starts_with("PATH=") && e != NO_PROGRAMS || e.starts_with("HOME=") { continue }
+                cmd.args.push("-e")
+                cmd.args.push(e.clone())
+            }
+            cmd.args.push(tag.clone())
+            cmd
+        },
+    }
+}
+
+/// Retire un conteneur laissé par un passage interrompu : tuer `docker run` ne l'arrête pas.
+pub fn docker_remove(name: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("docker")
+    cmd.args = ["rm", "-f", name.clone()]
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+/// Arrête le programme par SIGTERM et rend sa fin sous forme de texte.
+pub fn Bench.stop(mut b: Bench) -> str needs { std.sys.Process } {
+    let .Some(child) = std.mem.take(mut b.child) else { return "" }
+    let c = move child
+    let _ = try std.sys.Process.kill(c.pid().to_u64(), 15)
+    let end = c.wait_within(40_000_000_000) ?? .None
+    let shown = match end {
+        // Le client Docker rend 128 + 15 pour un programme arrêté par SIGTERM.
+        .Some(.Code { code }) => if b.target is .Image(_) && code == 143 { "signal 15" } else { "code $code" },
+        .Some(.Signal { number }) => "signal $number",
+        _ => "toujours en marche",
+    }
+    c.abort()
+    if b.target is .Image(_) && shown == "toujours en marche" { docker_remove("banc-dictee") }
+    shown
+}
+
+/// Relance le programme sur la même base, avec les mêmes réglages.
+pub fn Bench.restart(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let end = b.stop()
+    b.note("arrêt : $end")
+    b.start()
+}
+
+pub fn Bench.close(move b: Bench) -> (u64, Vec<str>, Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    b.end_group()
+    let ran = b.ran
+    let missing = b.missing()
+    let failed = b.failed.clone()
+    let Bench { fakes, child, .. } = move b
+    match move child {
+        .Some(c) => {
+            c.abort()
+        },
+        .None => {},
+    }
+    Shared.release_mutex(move fakes)
+    (ran, failed, missing)
+}

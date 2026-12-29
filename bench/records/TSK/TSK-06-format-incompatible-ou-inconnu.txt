@@ -1,0 +1,70 @@
+> POST /v1/audio/transcriptions {background=true, file=4300 ms}
+< 200
+< content-length: 223
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"queued","model":"","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":4.3,"progress":0.0,"error":null,"output":null}
+> POST /v1/audio/transcriptions {model=dictee-clean, background=true, file=4400 ms}
+< 200
+< content-length: 235
+< content-type: application/json
+{"id":"<trn 2>","object":"audio.transcription.task","status":"queued","model":"dictee-clean","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":4.4,"progress":0.0,"error":null,"output":null}
+> POST /v1/audio/transcriptions {model=dictee-diarize, background=true, file=4500 ms}
+< 200
+< content-length: 237
+< content-type: application/json
+{"id":"<trn 3>","object":"audio.transcription.task","status":"queued","model":"dictee-diarize","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":4.5,"progress":0.0,"error":null,"output":null}
+> GET /v1/audio/transcriptions/<trn 1>?response_format=diarized_json
+< 400
+< content-length: 188
+< content-type: application/json
+{"error":{"message":"The requested format is incompatible with the task's processing mode.","type":"invalid_request_error","param":"response_format","code":"incompatible_response_format"}}
+> GET /v1/audio/transcriptions/<trn 2>?response_format=text
+< 200
+< content-length: 273
+< content-type: application/json
+{"id":"<trn 2>","object":"audio.transcription.task","status":"completed","model":"dictee-clean","created_at":<instant>,"completed_at":<instant>,"expires_at":<instant>,"duration":4.4,"progress":1.0,"error":null,"output":"Bonjour à tous ! Salut !"}
+> GET /v1/audio/transcriptions/<trn 2>?response_format=json
+< 200
+< content-length: 282
+< content-type: application/json
+{"id":"<trn 2>","object":"audio.transcription.task","status":"completed","model":"dictee-clean","created_at":<instant>,"completed_at":<instant>,"expires_at":<instant>,"duration":4.4,"progress":1.0,"error":null,"output":{"text":"Bonjour à tous ! Salut !"}}
+> GET /v1/audio/transcriptions/<trn 2>?response_format=srt
+< 400
+< content-length: 188
+< content-type: application/json
+{"error":{"message":"The requested format is incompatible with the task's processing mode.","type":"invalid_request_error","param":"response_format","code":"incompatible_response_format"}}
+> GET /v1/audio/transcriptions/<trn 2>?response_format=vtt
+< 400
+< content-length: 188
+< content-type: application/json
+{"error":{"message":"The requested format is incompatible with the task's processing mode.","type":"invalid_request_error","param":"response_format","code":"incompatible_response_format"}}
+> GET /v1/audio/transcriptions/<trn 2>?response_format=verbose_json
+< 400
+< content-length: 188
+< content-type: application/json
+{"error":{"message":"The requested format is incompatible with the task's processing mode.","type":"invalid_request_error","param":"response_format","code":"incompatible_response_format"}}
+> GET /v1/audio/transcriptions/<trn 2>?response_format=diarized_json
+< 400
+< content-length: 188
+< content-type: application/json
+{"error":{"message":"The requested format is incompatible with the task's processing mode.","type":"invalid_request_error","param":"response_format","code":"incompatible_response_format"}}
+> GET /v1/audio/transcriptions/<trn 3>?response_format=diarized_json
+< 200
+< content-length: 540
+< content-type: application/json
+{"id":"<trn 3>","object":"audio.transcription.task","status":"completed","model":"dictee-diarize","created_at":<instant>,"completed_at":<instant>,"expires_at":<instant>,"duration":4.5,"progress":1.0,"error":null,"output":{"task":"transcribe","duration":4.5,"text":"Bonjour à tous. Salut.","segments":[{"type":"transcript.text.segment","id":"seg_0","start":0.0,"end":1.2,"speaker":"A","text":"Bonjour à tous."},{"type":"transcript.text.segment","id":"seg_1","start":2.0,"end":2.5,"speaker":"B","text":"Salut."}]}}
+> GET /v1/audio/transcriptions/<trn 1>?response_format=xml
+< 400
+< content-length: 190
+< content-type: application/json
+{"error":{"message":"Unsupported response_format 'xml'. Use one of: json, text, srt, vtt, verbose_json, diarized_json.","type":"invalid_request_error","param":"response_format","code":null}}
+> GET /v1/audio/transcriptions/<trn 1>?response_format=JSON
+< 400
+< content-length: 191
+< content-type: application/json
+{"error":{"message":"Unsupported response_format 'JSON'. Use one of: json, text, srt, vtt, verbose_json, diarized_json.","type":"invalid_request_error","param":"response_format","code":null}}
+> GET /v1/audio/transcriptions/<trn 1>?response_format=
+< 400
+< content-length: 187
+< content-type: application/json
+{"error":{"message":"Unsupported response_format ''. Use one of: json, text, srt, vtt, verbose_json, diarized_json.","type":"invalid_request_error","param":"response_format","code":null}}

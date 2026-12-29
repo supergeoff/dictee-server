@@ -1,0 +1,137 @@
+/// Le `.env` de test, le lancement de la stack d'intégration et son arrêt.
+namespace tools
+
+const HEALTH_SECONDS: u64 = 300
+
+/// Le `.env` de test pour `compose.integration.yaml` : la passerelle est injoignable exprès et les valeurs OIDC sont factices.
+/// La première clé sert au serveur CrispASR (`CRISPASR_API_KEYS`) comme à dictee (`CRISPASR_API_KEY`).
+pub fn run_env_file(hf_token: str, ptts_model: str, crispasr_key: str, service_key: str, session_secret: str) -> str {
+    let lines: [str; 31] = [
+        "ASR_BACKEND=parakeet",
+        "ASR_MODEL_SHA256=96899b633f7513ce5ad95fa74ee39d3c5f60ab6a00b8d4472c9d154e848efb98",
+        "ASR_MODEL_URL=https://huggingface.co/cstr/fluid-speech-pro-GGUF/resolve/main/fluid-speech-pro-q8_0.gguf",
+        "CLEANUP_MODEL=simple",
+        "CRISPASR_API_KEY=$crispasr_key",
+        "CRISPASR_API_KEYS=$crispasr_key",
+        "CRISPASR_PARAKEET_LONGFORM_WINDOW=30",
+        "CRISPASR_THREADS=4",
+        "CRISPASR_WORKERS=2",
+        "DEFAULT_VOICE=Lucien",
+        "DIAR_METHOD=sortformer",
+        "DIAR_MODEL_SHA256=08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1",
+        "DIAR_MODEL_URL=https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/main/Nemotron-3-Diarization.q8_0.gguf",
+        "HF_TOKEN=$hf_token",
+        "LITELLM_API_KEY=sk-test-not-a-real-key",
+        "LITELLM_URL=http://127.0.0.1:9",
+        "LIVE_ENGINE=crispasr-stream",
+        "LIVE_MODEL_PATH=/models/current/asr.gguf",
+        "OIDC_CLIENT_ID=dictee-test",
+        "OIDC_CLIENT_SECRET=not-a-real-secret",
+        "OIDC_ISSUER=http://127.0.0.1:9",
+        "OPENWEBUI_SERVICE_KEY=$service_key",
+        "PTTS_LANG=fr",
+        "PTTS_MODEL=$ptts_model",
+        "PTTS_QUANT=q8",
+        "PUBLIC_URL=http://127.0.0.1:18000",
+        "SESSION_SECRET=$session_secret",
+        "STT_ENGINE=crispasr",
+        "TTS_ENGINE=openai",
+        "VAD_MODEL_SHA256=2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987",
+        "VAD_MODEL_URL=https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin",
+    ]
+    let out = ""
+    for line in lines { out.push("$line\n") }
+    out
+}
+
+/// Le `.env` avec des clés neuves. `HF_TOKEN` et `PTTS_MODEL` viennent de l'environnement de celui qui lance ; si l'une
+/// manque, elle est nommée et rien n'est produit.
+fn run_new_env() -> Option<str> needs { std.sys.Env, std.sys.Stdio, std.sys.Random } {
+    let given: Vec<str> = []
+    for name in ["HF_TOKEN", "PTTS_MODEL"] {
+        let value = std.sys.Env.var_non_empty(name) ?? ""
+        if value.is_empty() {
+            run_eprint("variable d'environnement manquante : $name")
+            return .None
+        }
+        given.push(value)
+    }
+    let keys: Vec<str> = []
+    for _ in 0..3 {
+        let bytes = std.sys.Random.bytes(32) ?? []
+        if bytes.len() != 32 {
+            run_eprint("tirage aléatoire impossible")
+            return .None
+        }
+        keys.push(std.enc.hex_str(bytes))
+    }
+    .Some(run_env_file(given[0], given[1], keys[0], keys[1], keys[2]))
+}
+
+/// La sous-commande `make-env` : le `.env` sur la sortie standard.
+pub fn run_make_env() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Random } {
+    let .Some(text) = run_new_env() else { return 1 }
+    let _ = try std.sys.Stdio.write_out(text)
+    0
+}
+
+/// La sous-commande `down`.
+pub fn run_down() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let done = run_compose(["down"], true)
+    if done.code == 0 { return 0 }
+    if done.code < 0 { run_eprint(done.err) }
+    1
+}
+
+fn run_wait_stack() -> bool needs { RunWorld } {
+    let started = std.sys.Clock.now()
+    while run_since(started) < HEALTH_SECONDS.to_f64() {
+        if (try run_request("$RUN_URL/health", [], .None, 10, "")) is .Ok(reply) && reply.status < 400 { return true }
+        run_pause(2000)
+    }
+    false
+}
+
+/// Écrit le `.env` avec les droits d'une redirection du shell, sans jamais en laisser une moitié.
+fn run_write_env(text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(".env", 0o666)?
+    if (try file.write_all(std.bytes.of_str(text))) is .Err(e) {
+        file.abort()
+        fail e
+    }
+    file.commit()?
+}
+
+/// La sous-commande `integration` : la stack complète avec les vrais modèles, puis tous les contrôles. La stack reste
+/// démarrée à la fin, `down` l'arrête. La version de CrispASR n'est écrite nulle part dans le dépôt : `CRISPASR_VERSION`
+/// la donne. Un `.env` déjà présent est gardé.
+pub fn run_integration() -> u8 needs { RunWorld } {
+    if std.sys.Env.var_non_empty("CRISPASR_VERSION") is .None {
+        run_eprint("CRISPASR_VERSION est requise : la valeur de CRISPASR_VERSION dans les args du compose dictee de la plateforme (CRISPASR_VERSION=<version> blood run tools.main -- integration)")
+        return 1
+    }
+    // Un `.env` présent n'est pas lu ici, et n'est donc jamais écrasé, quel que soit son contenu.
+    let present: Option<bool> = try std.sys.Fs.exists(".env")
+    let .Some(present) = present else {
+        run_eprint("impossible de savoir si .env existe : il n'est ni lu ni écrit")
+        return 1
+    }
+    if !present {
+        let .Some(text) = run_new_env() else { return 1 }
+        if (try run_write_env(text)) is .Err(_) {
+            run_eprint("écriture de .env impossible")
+            return 1
+        }
+    }
+    let up = run_compose(["up", "-d", "--build"], true)
+    if up.code != 0 {
+        if up.code < 0 { run_eprint(up.err) }
+        return 1
+    }
+    run_say("Attente de dictee sur /health (300 s au plus)...")
+    if !run_wait_stack() {
+        run_eprint("dictee ne répond pas sur /health après 300 s")
+        return 1
+    }
+    run_integration_checks([])
+}

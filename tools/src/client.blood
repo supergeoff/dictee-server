@@ -1,0 +1,109 @@
+/// Le client HTTP des outils : une requête, sa réponse entière et le moment où ses octets sont arrivés.
+namespace tools
+
+pub struct Reply {
+    pub status: u16
+    pub body: Vec<u8>
+    /// Le nombre de morceaux reçus.
+    pub chunks: u64
+    /// Le délai avant le premier morceau et avant la fin, en secondes.
+    pub first_s: Option<f64>
+    pub elapsed_s: f64
+}
+
+/// Un appel en échec, nommé comme le client HTTP de Python nomme ses erreurs.
+pub struct HttpFail {
+    pub kind: str
+    pub detail: str
+}
+
+/// Le délai, en millisecondes, de chaque phase d'un appel : connexion, en-têtes et silence entre deux morceaux.
+const TIMEOUT_MS: u64 = 120_000
+
+pub fn get_timeouts() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: TIMEOUT_MS, headers_ms: TIMEOUT_MS, total_ms: 0, idle_ms: TIMEOUT_MS }
+}
+
+fn since(start: u64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - start).to_f64() / 1e9
+}
+
+fn failed(error: http.ClientError) -> HttpFail {
+    let kind = match error {
+        .Request { kind, .. } => match kind {
+            .Connect { .. } | .Dns { .. } | .Tls { .. } => "ConnectError",
+            .Timeout { .. } => "ReadTimeout",
+            .InvalidUrl { .. } => "UnsupportedProtocol",
+            _ => "ReadError",
+        },
+        .Response { .. } => "RemoteProtocolError",
+    }
+    HttpFail { kind, detail: "$error" }
+}
+
+/// Envoie un `POST` et lit la réponse entière, quel que soit son statut.
+pub fn post(url: str, headers: Vec<(str, str)>, move body: Vec<u8>) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { HttpFail } {
+    let start = std.sys.Clock.now()
+    let request = http.ClientRequest.post(url).with_timeout(get_timeouts()).with_bytes_body(move body)
+    for header in headers {
+        request = match move try http.ClientRequest.with_header(move request, header.0, header.1) {
+            .Ok(r) => move r,
+            .Err(_) => fail HttpFail { kind: "LocalProtocolError", detail: "en-tête invalide : ${header.0}" },
+        }
+    }
+    let config = http.StreamConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 65536 }
+    let stream = match move try http.HttpStream.open(request, config) {
+        .Ok(s) => move s,
+        .Err(e) => fail failed(e),
+    }
+    defer http.HttpStream.close(move stream)
+    let reply = Reply { status: stream.status(), body: [], chunks: 0, first_s: .None, elapsed_s: 0.0 }
+    loop {
+        let chunk = match move try stream.next_chunk() {
+            .Ok(c) => move c,
+            .Err(e) => fail failed(e),
+        }
+        let .Some(data) = chunk else { break }
+        if data.is_empty() { continue }
+        if reply.first_s is .None { reply.first_s = .Some(since(start)) }
+        reply.chunks += 1
+        reply.body.append_copy(data)
+    }
+    reply.elapsed_s = since(start)
+    reply
+}
+
+/// Refuse une réponse hors des statuts 2xx.
+pub fn raise_for_status(reply: Reply, url: str) fails { HttpFail } {
+    if reply.status < 200 || reply.status > 299 {
+        fail HttpFail { kind: "HTTPStatusError", detail: "statut ${reply.status} pour l'adresse '$url'" }
+    }
+}
+
+/// Le texte à synthétiser, demandé à l'alias `speech` de la passerelle en PCM à 24 kHz, en flux et sans compression.
+pub fn speech(base: str, key: str, text: str) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { HttpFail } {
+    let url = "$base/audio/speech"
+    let payload = "{\"model\":\"speech\",\"voice\":${std.json.encode(VOICE)},\"input\":${std.json.encode(text)},\"response_format\":\"pcm\",\"stream_format\":\"audio\"}"
+    let headers: Vec<(str, str)> = [
+        ("Authorization", "Bearer $key"), ("Accept-Encoding", "identity"), ("Content-Type", "application/json"),
+    ]
+    let reply = post(url, headers, std.bytes.of_str(payload))?
+    raise_for_status(reply, url)?
+    reply
+}
+
+pub const VOICE: str = "fr-FR-Marc:MAI-Voice-2.1-Flash"
+
+/// Le corps `multipart/form-data` d'un envoi de fichier précédé de champs texte.
+pub fn multipart(boundary: str, fields: [(str, str)], filename: str, content_type: str, file: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for pair in fields {
+        out.push_bytes(std.bytes.of_str("--$boundary\r\nContent-Disposition: form-data; name=\"${pair.0}\"\r\n\r\n${pair.1}\r\n"))
+    }
+    out.push_bytes(std.bytes.of_str("--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"$filename\"\r\nContent-Type: $content_type\r\n\r\n"))
+    out.push_bytes(file)
+    out.push_bytes(std.bytes.of_str("\r\n--$boundary--\r\n"))
+    std.bytes.Bytes.into_vec(move out)
+}

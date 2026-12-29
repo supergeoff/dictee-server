@@ -1,0 +1,258 @@
+/// Le JSON tel que `json.loads` de Python le lit : `NaN` et `Infinity` sont acceptés, le dernier exemplaire d'un champ
+/// répété l'emporte, un substitut Unicode isolé passe, et une imbrication trop profonde est une erreur à part.
+namespace dictee
+
+/// La plus grande imbrication de listes et d'objets que Python lit.
+const MAX_DEPTH: u64 = 9998
+/// Le plus grand nombre de chiffres d'un entier que Python convertit.
+const MAX_INT_DIGITS: u64 = 4300
+
+/// Une valeur lue. Un entier hors de `i64` est ramené à sa borne. `get` lit un champ d'un objet.
+pub enum PyValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(PyStr),
+    List(Vec<PyValue>),
+    Object(Vec<(str, PyValue)>),
+}
+
+/// Un texte lu. Un substitut isolé, qu'un `str` ne peut pas porter, y devient U+FFFD et lève `lone_surrogate`.
+pub struct PyStr {
+    pub text: str
+    pub lone_surrogate: bool
+}
+
+@derive(Copy, std.Eq)
+pub enum PyJsonError {
+    /// `ValueError` en Python : le texte n'est pas du JSON.
+    Invalid,
+    /// `RecursionError` en Python.
+    TooDeep,
+}
+
+/// La valeur du champ `key` d'un objet, ou `None` pour un champ absent ou pour une autre valeur.
+pub fn PyValue.get(v: PyValue, key: str) -> Option<view PyValue> from { v } {
+    if v is .Object(fields) {
+        let i = fields.len()
+        while i > 0 {
+            i -= 1
+            if fields[i].0 == key { return .Some(fields[i].1) }
+        }
+    }
+    .None
+}
+
+/// Un conteneur ouvert, qui reçoit les valeurs suivantes.
+enum Open {
+    Items(Vec<PyValue>),
+    Fields(Vec<(str, PyValue)>, str),
+}
+
+@derive(Copy)
+struct PyReader {
+    at: u64
+}
+
+/// La valeur du texte entier.
+pub fn py_json(s: str) -> PyValue fails { PyJsonError } {
+    let r = PyReader { at: 0 }
+    let open: Vec<Open> = []
+    loop {
+        r.skip_space(s)
+        let value: PyValue = if r.eat(s, '{') {
+            if open.len() >= MAX_DEPTH { fail PyJsonError.TooDeep }
+            r.skip_space(s)
+            if r.eat(s, '}') {
+                .Object([])
+            } else {
+                let key = r.key(s)?
+                open.push(.Fields([], move key))
+                continue
+            }
+        } else if r.eat(s, '[') {
+            if open.len() >= MAX_DEPTH { fail PyJsonError.TooDeep }
+            r.skip_space(s)
+            if r.eat(s, ']') {
+                .List([])
+            } else {
+                open.push(.Items([]))
+                continue
+            }
+        } else {
+            r.scalar(s)?
+        }
+        // La valeur finie rejoint son conteneur, qui se ferme peut-être à son tour.
+        loop {
+            r.skip_space(s)
+            let .Ok(container) = try open.pop() else {
+                if r.at < s.len() { fail PyJsonError.Invalid }
+                return value
+            }
+            match move container {
+                .Items(items) => {
+                    items.push(move value)
+                    if r.eat(s, ',') {
+                        open.push(.Items(move items))
+                        break
+                    }
+                    if !r.eat(s, ']') { fail PyJsonError.Invalid }
+                    value = .List(move items)
+                },
+                .Fields(fields, key) => {
+                    fields.push((move key, move value))
+                    if r.eat(s, ',') {
+                        r.skip_space(s)
+                        let next = r.key(s)?
+                        open.push(.Fields(move fields, move next))
+                        break
+                    }
+                    if !r.eat(s, '}') { fail PyJsonError.Invalid }
+                    value = .Object(move fields)
+                },
+            }
+        }
+    }
+}
+
+fn PyReader.peek(r: PyReader, s: str) -> u8 {
+    if r.at < s.len() { s.byte(r.at) } else { 0 }
+}
+
+fn PyReader.eat(mut r: PyReader, s: str, byte: u8) -> bool {
+    if r.at >= s.len() || s.byte(r.at) != byte { return false }
+    r.at += 1
+    true
+}
+
+fn PyReader.word(mut r: PyReader, s: str, word: str) -> bool {
+    if r.at + word.len() > s.len() { return false }
+    for i in 0..word.len() {
+        if s.byte(r.at + i) != word.byte(i) { return false }
+    }
+    r.at += word.len()
+    true
+}
+
+fn PyReader.skip_space(mut r: PyReader, s: str) {
+    while r.eat(s, ' ') || r.eat(s, '\t') || r.eat(s, '\n') || r.eat(s, '\r') {}
+}
+
+/// Le nom d'un champ et les deux points qui le suivent.
+fn PyReader.key(mut r: PyReader, s: str) -> str fails { PyJsonError } {
+    if r.peek(s) != '"' { fail PyJsonError.Invalid }
+    let key = r.string(s)?
+    r.skip_space(s)
+    if !r.eat(s, ':') { fail PyJsonError.Invalid }
+    key.text.clone()
+}
+
+fn PyReader.scalar(mut r: PyReader, s: str) -> PyValue fails { PyJsonError } {
+    if r.peek(s) == '"' { return .Str(r.string(s)?) }
+    if r.word(s, "null") { return .Null }
+    if r.word(s, "true") { return .Bool(true) }
+    if r.word(s, "false") { return .Bool(false) }
+    if r.word(s, "NaN") { return .Float(std.num.parse_f64("nan") ?? 0.0) }
+    if r.word(s, "Infinity") { return .Float(std.f64.INFINITY) }
+    if r.word(s, "-Infinity") { return .Float(-std.f64.INFINITY) }
+    r.number(s)?
+}
+
+fn PyReader.digits(mut r: PyReader, s: str) -> u64 {
+    let start = r.at
+    while r.peek(s) >= '0' && r.peek(s) <= '9' { r.at += 1 }
+    r.at - start
+}
+
+fn PyReader.number(mut r: PyReader, s: str) -> PyValue fails { PyJsonError } {
+    let start = r.at
+    let negative = r.eat(s, '-')
+    let digits: u64 = 1
+    if !r.eat(s, '0') {
+        digits = r.digits(s)
+        if digits == 0 { fail PyJsonError.Invalid }
+    }
+    // Une partie décimale ou un exposant incomplets ne font pas partie du nombre.
+    let integer = true
+    let mark = r.at
+    if r.eat(s, '.') {
+        if r.digits(s) > 0 { integer = false } else { r.at = mark }
+    }
+    let exponent = r.at
+    if r.eat(s, 'e') || r.eat(s, 'E') {
+        let _ = r.eat(s, '+') || r.eat(s, '-')
+        if r.digits(s) > 0 { integer = false } else { r.at = exponent }
+    }
+    let text: str = s[start..r.at].clone()
+    if !integer {
+        let huge = if negative { -std.f64.INFINITY } else { std.f64.INFINITY }
+        return .Float(std.num.parse_f64(text) ?? huge)
+    }
+    if digits > MAX_INT_DIGITS { fail PyJsonError.Invalid }
+    .Int(std.num.parse_i64(text) ?? if negative { std.i64.MIN } else { std.i64.MAX })
+}
+
+/// Les quatre chiffres hexadécimaux d'un `\u`, à partir de `at`.
+fn hex_unit(s: str, at: u64) -> Option<u32> {
+    if at + 4 > s.len() { return .None }
+    let value: u32 = 0
+    for i in at..at + 4 {
+        let digit = hex_value(s.byte(i))
+        if digit > 15 { return .None }
+        value = value * 16 + digit.to_u32()
+    }
+    .Some(value)
+}
+
+/// Un texte entre guillemets, à partir de son guillemet ouvrant.
+fn PyReader.string(mut r: PyReader, s: str) -> PyStr fails { PyJsonError } {
+    r.at += 1
+    let text = ""
+    let lone = false
+    let run = r.at
+    loop {
+        if r.at >= s.len() { fail PyJsonError.Invalid }
+        let byte = s.byte(r.at)
+        if byte < 32 { fail PyJsonError.Invalid }
+        if byte != '"' && byte != '\\' {
+            r.at += 1
+            continue
+        }
+        text.push(s[run..r.at])
+        r.at += 1
+        if byte == '"' { return PyStr { text, lone_surrogate: lone } }
+        let escape = r.peek(s)
+        r.at += 1
+        if escape == 'u' {
+            let .Some(unit) = hex_unit(s, r.at) else { fail PyJsonError.Invalid }
+            r.at += 4
+            let code = unit
+            if unit >= 0xD800 && unit <= 0xDBFF && r.peek(s) == '\\' && r.at + 1 < s.len() && s.byte(r.at + 1) == 'u' {
+                if hex_unit(s, r.at + 2) is .Some(low) && low >= 0xDC00 && low <= 0xDFFF {
+                    r.at += 6
+                    code = 0x10000 + (unit - 0xD800) * 0x400 + (low - 0xDC00)
+                }
+            }
+            if code >= 0xD800 && code <= 0xDFFF {
+                lone = true
+                code = 0xFFFD
+            }
+            text.push_scalar(code)
+        } else {
+            let plain: u32 = match escape {
+                '"' => 34,
+                '\\' => 92,
+                '/' => 47,
+                'b' => 8,
+                'f' => 12,
+                'n' => 10,
+                'r' => 13,
+                't' => 9,
+                _ => { fail PyJsonError.Invalid },
+            }
+            text.push_scalar(plain)
+        }
+        run = r.at
+    }
+}

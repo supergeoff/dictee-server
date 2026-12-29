@@ -1,0 +1,5 @@
+> POST /v1/audio/speech {"input": "Salut \udc00."}
+< 400
+< content-length: 129
+< content-type: application/json
+{"error":{"message":"'input' must be valid Unicode text.","type":"invalid_request_error","param":"input","code":"invalid_value"}}

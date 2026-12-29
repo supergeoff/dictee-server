@@ -1,0 +1,7 @@
+> POST /v1/audio/speech {"input": "Bonjour. Au revoir. Merci.", "response_format": "pcm"}
+< 200
+le client raccroche
+journal <date et heure> INFO dictee user=1 route=speech model=- chars=26 sentences=3 voice=Sofia format=pcm first_ms=<durée> engine_ms=<durée> status=499
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"Bonjour.","voice":"Sofia","response_format":"pcm"}
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"Au revoir.","voice":"Sofia","response_format":"pcm"}
+reçu tts raccroché avant la réponse

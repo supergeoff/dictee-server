@@ -1,0 +1,10 @@
+> POST /v1/audio/speech {input = a, bavardage bavardage bavardage bavardage bavardage bavarda… (409 octets), response_format = pcm}
+< 200
+< content-type: audio/pcm
+< transfer-encoding: chunked
+(pcm, 162 dixièmes de seconde)
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"a,","voice":"Sofia","response_format":"pcm"}
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage","voice":"Sofia","response_format":"pcm"}
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage bavardage ,","voice":"Sofia","response_format":"pcm"}
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"fin.","voice":"Sofia","response_format":"pcm"}
+journal <date et heure> INFO dictee user=1 route=speech model=- chars=409 sentences=4 voice=Sofia format=pcm first_ms=<durée> engine_ms=<durée> status=200

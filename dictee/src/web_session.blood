@@ -1,0 +1,205 @@
+/// La session de la page, dans un cookie signé au format de l'original (`SessionMiddleware` de Starlette avec
+/// `itsdangerous`) : un cookie écrit par l'un se lit avec l'autre.
+///
+/// La valeur est `base64(json).base64url(date).base64url(HMAC-SHA1)`. La signature couvre les deux premières parties.
+namespace dictee
+
+/// Le nom du cookie.
+const COOKIE: str = "session"
+/// La durée d'une session, en secondes.
+pub const SESSION_SECONDS: i64 = 14 * 24 * 3600
+const ATTRIBUTES: str = "httponly; samesite=lax; secure"
+
+/// La session d'une requête : les champs du cookie reçu, puis ce que la route en a changé.
+pub struct Session {
+    pub fields: Vec<(str, J)>
+    /// Vrai si la route a consulté la session : la réponse porte alors `vary: Cookie`.
+    pub touched: bool
+    /// Vrai si le cookie reçu portait une session.
+    had: bool
+    modified: bool
+}
+
+/// La session de l'en-tête `Cookie`, vide si le cookie manque, n'est pas signé par `secret`, ou est trop vieux ou daté
+/// du futur à `now`.
+pub fn Session.read(cookie_header: str, secret: str, now: i64) -> Session {
+    let fields: Vec<(str, J)> = []
+    if session_cookie(cookie_header) is .Some(value) {
+        if unsign(value, secret, now) is .Some(payload) { fields = session_fields(payload) }
+    }
+    let had = !fields.is_empty()
+    Session { fields, touched: false, had, modified: false }
+}
+
+pub fn Session.get(mut s: Session, key: str) -> Option<J> {
+    s.touched = true
+    for i in 0..s.fields.len() {
+        if s.fields[i].0 == key { return .Some(s.fields[i].1.clone()) }
+    }
+    .None
+}
+
+pub fn Session.text(mut s: Session, key: str) -> Option<str> {
+    match s.get(key) {
+        .Some(.Str(value)) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+pub fn Session.set(mut s: Session, key: str, value: J) {
+    s.touched = true
+    s.modified = true
+    for i in 0..s.fields.len() {
+        if s.fields[i].0 == key {
+            s.fields[i].1 = value.clone()
+            return
+        }
+    }
+    s.fields.push((key.clone(), value.clone()))
+}
+
+pub fn Session.remove(mut s: Session, key: str) {
+    s.touched = true
+    let kept: Vec<(str, J)> = []
+    for i in 0..s.fields.len() {
+        if s.fields[i].0 != key { kept.push((s.fields[i].0.clone(), s.fields[i].1.clone())) }
+    }
+    if kept.len() != s.fields.len() {
+        s.fields = kept
+        s.modified = true
+    }
+}
+
+pub fn Session.clear(mut s: Session) {
+    s.touched = true
+    if !s.fields.is_empty() {
+        s.fields = []
+        s.modified = true
+    }
+}
+
+/// La valeur de `Set-Cookie` de la réponse, ou `None` si le navigateur garde son cookie tel quel.
+pub fn Session.set_cookie(s: Session, secret: str, now: i64) -> Option<str> {
+    if !s.modified { return .None }
+    if !s.fields.is_empty() {
+        let value = sign(dump(.Obj(s.fields.clone()), .SpacedAscii), secret, now)
+        return .Some("$COOKIE=$value; path=/; Max-Age=$SESSION_SECONDS; $ATTRIBUTES")
+    }
+    if !s.had { return .None }
+    .Some("$COOKIE=null; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; $ATTRIBUTES")
+}
+
+/// La dernière valeur du cookie de session dans l'en-tête, sans ses guillemets.
+fn session_cookie(header: str) -> Option<str> {
+    let found: Option<str> = .None
+    for part in std.text.split(header, ";") {
+        let chunk: str = part
+        let found_at: Option<u64> = try chunk.find("=")
+        let .Some(cut) = found_at else { continue }
+        if py_strip(chunk[0..cut].clone()) != COOKIE { continue }
+        let value = py_strip(chunk[cut + 1..].clone())
+        let quoted = value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"")
+        found = .Some(if quoted { value[1..value.len() - 1].clone() } else { value })
+    }
+    found
+}
+
+/// La clé de signature, dérivée du secret comme `itsdangerous.TimestampSigner`.
+fn signing_key(secret: str) -> [u8; 20] {
+    std.crypto.sha1("itsdangerous.Signersigner$secret")
+}
+
+fn signature(signed: str, secret: str) -> str {
+    let key = signing_key(secret)
+    std.enc.base64_str(std.crypto.hmac_sha1(key, signed), .UrlNoPad)
+}
+
+/// Le cookie qui porte le texte `json`, daté de `now`.
+pub fn sign(json: str, secret: str, now: i64) -> str {
+    let stamp: Vec<u8> = []
+    let shift: i64 = 56
+    while shift >= 0 {
+        let byte = ((now >> shift) & 255).to_u8()
+        if !stamp.is_empty() || byte != 0 { stamp.push(byte) }
+        shift -= 8
+    }
+    let signed = "${std.enc.base64_str(json, .Standard)}.${std.enc.base64_str(stamp, .UrlNoPad)}"
+    "$signed.${signature(signed, secret)}"
+}
+
+/// Le texte JSON d'un cookie dont la signature et la date tiennent.
+fn unsign(cookie: str, secret: str, now: i64) -> Option<Vec<u8>> {
+    let cut = last_dot(cookie)?
+    let signed: str = cookie[0..cut].clone()
+    let given: str = cookie[cut + 1..].clone()
+    let wanted = signature(signed, secret)
+    if !std.crypto.ct_eq(given, wanted) { return .None }
+    let middle = last_dot(signed)?
+    let stamp = base64_value(signed[middle + 1..].clone(), .UrlNoPad)?
+    if stamp.len() > 7 { return .None }
+    let at: i64 = 0
+    for i in 0..stamp.len() { at = at * 256 + stamp[i].to_i64() }
+    if now - at > SESSION_SECONDS || now < at { return .None }
+    base64_value(signed[0..middle].clone(), .Standard)
+}
+
+fn last_dot(text: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..text.len() {
+        if text.byte(i) == '.' { found = .Some(i) }
+    }
+    found
+}
+
+fn base64_value(text: str, alphabet: std.enc.Base64) -> Option<Vec<u8>> {
+    let got: Option<Vec<u8>> = try std.enc.base64_decode_vec(text, alphabet)
+    got
+}
+
+/// Les champs d'un objet JSON ; un champ répété garde sa place et prend la dernière valeur.
+fn session_fields(payload: Vec<u8>) -> Vec<(str, J)> {
+    let parsed: Option<std.json.Value> = try std.json.decode_value_bytes(payload, 32)
+    let .Some(value) = parsed else { return [] }
+    match to_j(value) {
+        .Obj(fields) => fields.clone(),
+        _ => [],
+    }
+}
+
+/// La même valeur JSON, sous la forme qui s'écrit.
+pub fn to_j(value: std.json.Value) -> J {
+    match value {
+        .Null => .Null,
+        .Bool { value: flag } => .Bool(flag),
+        .Number { value: number } => number_j(number.text),
+        .Str { value: text } => .Str(text.clone()),
+        .List { items } => {
+            let out: Vec<J> = []
+            for i in 0..items.len() { out.push(to_j(items[i])) }
+            .List(out)
+        },
+        .Object { keys, values } => {
+            let out: Vec<(str, J)> = []
+            let places = Map.new<str, u64>()
+            for i in 0..keys.len() {
+                let name: str = keys[i].clone()
+                if places.get_cloned(name) is .Some(at) {
+                    out[at].1 = to_j(values[i])
+                } else {
+                    places.insert(name.clone(), out.len())
+                    out.push((name, to_j(values[i])))
+                }
+            }
+            .Obj(out)
+        },
+    }
+}
+
+/// Un entier s'écrit sans point ni exposant ; tout le reste est un nombre à virgule.
+fn number_j(text: str) -> J {
+    if !text.contains(".") && !text.contains("e") && !text.contains("E") {
+        let whole: Option<i64> = try std.num.parse_i64(text)
+        if whole is .Some(n) { return .Int(n) }
+    }
+    .Float(std.num.parse_f64(text) ?? 0.0)
+}

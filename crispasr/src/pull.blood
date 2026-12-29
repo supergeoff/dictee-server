@@ -1,0 +1,183 @@
+/// Le téléchargement des modèles : chaque fichier est écrit sous un nom provisoire, vérifié par son empreinte SHA-256,
+/// puis renommé. Un fichier déjà en place et conforme n'est pas retéléchargé, donc un redéploiement ne dépend pas de
+/// Hugging Face.
+namespace crispasr
+
+/// Les nouveaux essais après un échec passager.
+const RETRIES: u32 = 3
+const MAX_REDIRECTS: u32 = 50
+/// Comme `curl`, seule la connexion a un délai : ni l'attente des en-têtes ni un silence pendant le corps n'arrêtent un
+/// téléchargement.
+const TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 0, total_ms: 0, idle_ms: 0 }
+
+/// Un téléchargement en échec, avec le code de sortie et le message que `curl -fsSL` donnerait.
+pub struct Failure {
+    pub code: u8
+    pub message: str
+    pub retry: bool = false
+}
+
+/// Télécharge les trois modèles sous les noms `asr.gguf`, `diar.gguf` et `vad.bin` de `dir`.
+pub fn pull_models(dir: str) -> u8
+    needs {
+        std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process,
+        std.tasks.Tasks,
+        http.Tls, http.HostLookup
+    } {
+    let .Some(values) = require([
+        "ASR_MODEL_URL", "ASR_MODEL_SHA256", "DIAR_MODEL_URL", "DIAR_MODEL_SHA256", "VAD_MODEL_URL",
+        "VAD_MODEL_SHA256",
+    ]) else { return 1 }
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) {
+        std.sys.Stdio.eprintln("impossible de créer le dossier $dir")
+        return 1
+    }
+    let names: Vec<str> = ["asr.gguf", "diar.gguf", "vad.bin"]
+    for i in 0..names.len() {
+        let name: str = names[i].clone()
+        let code = fetch(dir, name, values[2 * i], values[2 * i + 1])
+        if code != 0 { return code }
+    }
+    say("modèles prêts dans $dir :")
+    list(dir)
+}
+
+fn say(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$line\n")
+}
+
+fn list(dir: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("ls")
+    cmd.args = ["-l", dir.clone()]
+    let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(output) = done else { return 2 }
+    let _ = try std.sys.Stdio.write_out(output.stdout)
+    0
+}
+
+fn fetch(dir: str, name: str, url: str, sha256: str) -> u8
+    needs {
+        std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, http.Tls, http.HostLookup
+    } {
+    let target = "$dir/$name"
+    if (file_sha256(target) ?? "") == sha256.lower() {
+        say("$name déjà en place et conforme, aucun téléchargement")
+        return 0
+    }
+    say("téléchargement de $name")
+    let part = "$target.tmp"
+    let attempt: u32 = 0
+    loop {
+        match move try download(url, part) {
+            .Ok(digest) => {
+                if digest != sha256.lower() {
+                    let _ = try std.sys.Fs.remove(part)
+                    std.sys.Stdio.eprintln("empreinte inattendue pour $name (attendu $sha256)")
+                    return 1
+                }
+                if (try std.sys.Fs.rename(part, target)) is .Err(_) {
+                    std.sys.Stdio.eprintln("impossible de renommer $part")
+                    return 1
+                }
+                return 0
+            },
+            .Err(failure) => {
+                if !failure.retry || attempt >= RETRIES {
+                    std.sys.Stdio.eprintln("curl: (${failure.code}) ${failure.message}")
+                    return failure.code
+                }
+                let _ = try std.tasks.sleep(std.time.seconds(1i64 << attempt.to_i64()))
+                attempt += 1
+            },
+        }
+    }
+}
+
+/// L'empreinte d'un fichier lu par blocs, ou `None` s'il ne se lit pas.
+pub fn file_sha256(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(file) = move try std.sys.Fs.open(path, .Read) else { return .None }
+    defer std.sys.Fs.close_quiet(move file)
+    let hash = std.crypto.Sha256.new()
+    let block = std.bytes.Bytes.new()
+    loop {
+        block.clear()
+        let .Ok(got) = try std.sys.Fs.read_some(file, mut block) else { return .None }
+        if got == 0 { break }
+        hash.update(block)
+    }
+    .Some(std.enc.hex_32(hash.finish()))
+}
+
+/// Suit les redirections de `url`, écrit le corps de la réponse dans `path` au fil de sa réception et rend son
+/// empreinte.
+pub fn download(url: str, path: str) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { Failure } {
+    let config = http.StreamConfig { allow_http: true, allow_private_ips: true }
+    let next = url.clone()
+    for _ in 0..=MAX_REDIRECTS {
+        let request = http.ClientRequest.get(next).with_timeout(TIMEOUT)
+        let stream = match move try http.HttpStream.open(request, config) {
+            .Ok(s) => move s,
+            .Err(e) => fail failure_of(e),
+        }
+        let status = stream.status()
+        if http.is_redirect(status) {
+            let location = stream.header("location")
+            http.HttpStream.close(move stream)
+            let .Some(to) = location else { fail Failure { code: 47, message: "Redirect without location" } }
+            next = resolve(next, to)?
+            continue
+        }
+        defer http.HttpStream.close(move stream)
+        if status >= 400 {
+            fail Failure {
+                code: 22,
+                message: "The requested URL returned error: $status",
+                retry: http.is_retryable_status(status),
+            }
+        }
+        return save(mut stream, path)?
+    }
+    fail Failure { code: 47, message: "Maximum ($MAX_REDIRECTS) redirects followed" }
+}
+
+fn resolve(base: str, location: str) -> str fails { Failure } {
+    let bad = Failure { code: 3, message: "URL rejected" }
+    let .Ok(from) = try http.parse_url(base) else { fail bad }
+    let .Ok(to) = try http.resolve_location(from, location) else { fail bad }
+    http.url_text(to)
+}
+
+fn save(mut stream: http.HttpStream, path: str) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls } fails { Failure } {
+    let unwritable = Failure { code: 23, message: "Failure writing output to destination" }
+    let .Ok(file) = move try std.sys.Fs.open(path, .Truncate) else { fail unwritable }
+    defer std.sys.Fs.close_quiet(move file)
+    let hash = std.crypto.Sha256.new()
+    loop {
+        let chunk = match move try stream.next_chunk() {
+            .Ok(c) => move c,
+            .Err(e) => fail failure_of(e),
+        }
+        let .Some(data) = chunk else { break }
+        hash.update(data)
+        if (try std.sys.Fs.write_all(file, data)) is .Err(_) { fail unwritable }
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+/// Le code et le message d'un échec du client HTTP, sans citer l'adresse, qui peut porter un jeton.
+fn failure_of(error: http.ClientError) -> Failure {
+    match error {
+        .Request { kind, .. } => match kind {
+            .Dns { .. } => Failure { code: 6, message: "Could not resolve host", retry: true },
+            .Connect { .. } => Failure { code: 7, message: "Failed to connect to host", retry: true },
+            .Timeout { .. } => Failure { code: 28, message: "Operation timed out", retry: true },
+            .Tls { .. } => Failure { code: 35, message: "TLS connect error" },
+            .InvalidUrl { .. } => Failure { code: 3, message: "URL rejected" },
+            .BodyRead { .. } => Failure { code: 18, message: "Transfer closed with data remaining to read" },
+            _ => Failure { code: 56, message: "Failure when receiving data from the peer" },
+        },
+        .Response { .. } => Failure { code: 18, message: "Transfer closed with data remaining to read" },
+    }
+}

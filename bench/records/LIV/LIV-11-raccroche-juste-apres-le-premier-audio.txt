@@ -1,0 +1,7 @@
+> WS /v1/realtime?intent=transcription
+< 101
+« {"type":"session.created","event_id":"event_1","session":{"id":"<sess 1>","object":"realtime.transcription_session","type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"dictee","language":null},"turn_detection":null}}}}
+» append silence 100 ms à 24000 Hz
+! le client coupe la connexion
+journal <date et heure> INFO dictee route=realtime user=default audio_s=0.1 turns=0 status=closed
+processus enfants : 0

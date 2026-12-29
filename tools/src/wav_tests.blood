@@ -1,0 +1,86 @@
+namespace tools
+
+fn zeros(count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..count { out.push(0u8) }
+    out
+}
+
+/// Un WAV de PCM nul à 16 bits mono.
+fn wav(rate: u64, frames: u64) -> Vec<u8> {
+    let .Ok(out) = try pcm_to_wav(zeros(frames * 2), rate) else { return [] }
+    out
+}
+
+/// Vrai quand la lecture échoue avec un message qui contient `part`.
+fn refused(data: [u8], part: str) -> bool {
+    match try wav_data_info(data) {
+        .Ok(_) => false,
+        .Err(e) => e.message.contains(part),
+    }
+}
+
+fn info(data: [u8]) -> (u64, u64, u64, u64) {
+    let .Ok(w) = try wav_data_info(data) else { return (0, 0, 0, 0) }
+    (w.rate, w.channels, w.bits, w.data_len)
+}
+
+fn header(body: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.append_copy(std.bytes.of_str("RIFF"))
+    out.append_copy([16u8, 0u8, 0u8, 0u8])
+    out.append_copy(std.bytes.of_str(body))
+    out
+}
+
+test "la fréquence, les canaux, les bits et la taille des données se lisent" {
+    assert info(wav(24000, 2400)) == (24000, 1, 16, 4800)
+    let stereo = wav(8000, 10)
+    stereo[22] = 2u8
+    stereo[34] = 8u8
+    assert info(stereo) == (8000, 2, 8, 20)
+}
+
+test "la taille déclarée est bornée par les octets présents" {
+    let full = wav(24000, 2400)
+    assert info(full[0..full.len() - 1000]) == (24000, 1, 16, 3800)
+}
+
+test "un WAV illisible est refusé" {
+    assert refused(std.bytes.of_str("ceci n'est pas un fichier WAV du tout"), "RIFF")
+    let full = wav(24000, 2400)
+    assert refused(full[0..30], "tronqu")
+    assert refused(full[0..36], "data")
+    assert refused(header("WAVE"), "fmt introuvable")
+    let without_fmt = header("WAVEdata")
+    without_fmt.append_copy([4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    assert refused(without_fmt, "data avant")
+    let still = wav(24000, 2400)
+    for i in 24..28u64 { still[i] = 0u8 }
+    assert refused(still, "invalide")
+}
+
+test "la durée d'un PCM" {
+    let .Ok(seconds) = try pcm_duration_s(48000, 24000) else {
+        assert false
+        return
+    }
+    assert seconds == 1.0
+    assert (try pcm_duration_s(48000, 0)) is .Err(_)
+}
+
+test "un PCM mis en WAV se relit, et un nombre impair ou un taux nul est refusé" {
+    let pcm: Vec<u8> = []
+    for _ in 0..2400u64 {
+        pcm.push(1u8)
+        pcm.push(0u8)
+    }
+    let .Ok(out) = try pcm_to_wav(pcm, 24000) else {
+        assert false
+        return
+    }
+    assert info(out) == (24000, 1, 16, 4800)
+    assert out[out.len() - 4800..].to_vec() == pcm
+    assert (try pcm_to_wav([0u8, 0u8, 0u8], 24000)) is .Err(_)
+    assert (try pcm_to_wav([0u8, 0u8], 0)) is .Err(_)
+}

@@ -1,0 +1,9 @@
+> POST /v1/audio/speech {"input": "Première phrase. Deuxième phrase.", "response_format": "pcm"}
+premier son reçu avant la fin de la deuxième synthèse : true
+< 200
+< content-type: audio/pcm
+< transfer-encoding: chunked
+(pcm, 30 dixièmes de seconde)
+flux entier : true
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"Première phrase.","voice":"Sofia","response_format":"pcm"}
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"Deuxième phrase.","voice":"Sofia","response_format":"pcm"}

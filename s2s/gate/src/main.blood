@@ -1,0 +1,390 @@
+/// Relais WebSocket devant le service conversation (speech-to-speech).
+///
+/// Chaque requête doit porter `Authorization: Bearer <CONVERSATION_GATE_KEY>`, sinon 401 sans corps. Une ouverture
+/// autorisée est relayée vers le service avec le même chemin. Les journaux ne contiennent ni en-tête, ni clé, ni chemin,
+/// ni contenu de trame.
+namespace gate
+
+const PORT: u16 = 8080
+const KEY_VARIABLE: str = "CONVERSATION_GATE_KEY"
+const SERVICE_HOST: str = "conversation"
+const SERVICE_PORT: u16 = 8765
+/// Les appels servis en même temps ; les suivants attendent leur tour.
+const CONNECTIONS: u64 = 200
+const CONNECT_NS: u64 = 10_000_000_000
+/// Une connexion qui n'envoie rien se ferme après ce temps.
+const SILENT_NS: u64 = 75_000_000_000
+/// Une requête commencée doit arriver en entier dans ce temps.
+const HEAD_NS: u64 = 10_000_000_000
+/// Un client refusé qui envoie encore son corps a ce temps pour lire le refus.
+const REFUSED_NS: u64 = 2_000_000_000
+const HEALTH_NS: u64 = 5_000_000_000
+/// Le jeton de l'écoute dans la surveillance ; aucun descripteur de connexion ne porte ce numéro.
+const LISTENING: u64 = 1
+
+bundle Network = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup }
+
+pub fn main() -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random,
+    std.sys.Dns
+} {
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "healthcheck" { return if healthy(PORT) { 0 } else { 1 } }
+    let key = std.os.env(KEY_VARIABLE) ?? ""
+    if key == "" {
+        std.sys.Stdio.eprintln("$KEY_VARIABLE est requise et ne doit pas être vide : le relais refuse de démarrer.")
+        return 1
+    }
+    provide { std.tasks.PoolTasks, http.DnsLookup } { serve(key) }
+}
+
+/// Vrai si le relais local répond : sans clé, il refuse par un 401.
+fn healthy(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let local: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(0x7f000001), port }
+    let limit = std.os.Timespec { sec: (HEALTH_NS / 1_000_000_000).to_i64(), nsec: 0 }
+    let opened: Option<std.os.Fd> = try std.sys.Net.connect(local, .Some(limit))
+    let .Some(fd) = move opened else { return false }
+    defer std.sys.Net.close_quiet(move fd)
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() { return false }
+    if !send(fd, "GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n") { return false }
+    let answer = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + HEALTH_NS
+    while answer.len() < 12 && receive(fd, mut answer, deadline) {}
+    std.bytes.starts_with(answer, std.bytes.of_str("HTTP/1.1 401"))
+}
+
+fn serve(key: str) -> u8 needs { Network, std.sys.Signals, std.tasks.Tasks } {
+    let address: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(0), port: PORT }
+    let opened: Option<std.os.Fd> = try std.sys.Net.listen(address, .{ backlog: 128 })
+    let .Some(listener) = move opened else {
+        std.sys.Stdio.eprintln("le port $PORT est déjà pris : le relais refuse de démarrer.")
+        return 1
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let watched: Option<std.sys.SignalWatcher> = try std.sys.Signals.open([.Term, .Int])
+    let .Some(signals) = move watched else { return 1 }
+    let queue = std.sync.Channel.unbounded<std.os.Fd>()
+    let ids = std.sync.Atomic.new(0u64)
+    scope {
+        // `run_workers` ne fait tourner que 64 travailleurs à la fois.
+        let serving = fork {
+            std.tasks.run_workers(CONNECTIONS / 50) { _i =>
+                std.tasks.run_workers(50) { _j => work(queue, key, ids) }
+            }
+        }
+        scope {
+            let accepting = fork { accept_all(listener, queue) }
+            let _ = try std.sys.Signals.wait(signals, .None)
+            std.tasks.Task.cancel(move accepting)
+        }
+        std.sync.Channel.close(queue)
+        std.tasks.Task.cancel(move serving)
+    }
+    let _ = try std.sys.Signals.close(move signals)
+    std.sync.Channel.close_drain(move queue) { move fd => std.sys.Net.close_quiet(move fd) }
+    let _ = std.sync.Atomic.into_inner(move ids)
+    0
+}
+
+/// Accepte les connexions et confie à la file celles qui ont commencé à envoyer. Une connexion muette attend ici sans
+/// prendre de travailleur.
+fn accept_all(listener: std.os.Fd, queue: std.sync.Channel<std.os.Fd>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if (try std.sys.Net.set_nonblocking(listener, true)).is_err() { return }
+    let .Ok(poll) = move try std.sys.Poll.open() else { return }
+    let listening = std.sys.Token { raw: LISTENING }
+    let readable = std.sys.Interest.of(.Readable)
+    let watched = try std.sys.Poll.register_fd(mut poll, listener.borrow(), listening, readable)
+    // Les connexions muettes, avec l'heure de leur fermeture.
+    let silent = Map.new<u64, u64>()
+    let events: Vec<std.sys.PollEvent> = []
+    while watched.is_ok() && !std.tasks.scope_cancelled() {
+        events.clear()
+        let _ = try std.sys.Poll.wait(mut poll, mut events, .Some(1_000_000_000))
+        for e in events {
+            if e.token.raw == LISTENING {
+                accept_ready(listener, mut poll, mut silent)
+            } else if silent.remove(e.token.raw) is .Some(_) {
+                let _ = try std.sys.Poll.deregister(mut poll, e.token.raw.to_i32())
+                match move queue.send(std.os.from_raw(e.token.raw.to_i32())) {
+                    .Ok(_) => {},
+                    .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+                    .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+                }
+            }
+        }
+        let now = std.sys.Clock.now()
+        for raw in silent.keys() {
+            if (silent.lookup(raw) ?? now) <= now { drop_silent(mut silent, raw) }
+        }
+    }
+    for raw in silent.keys() { drop_silent(mut silent, raw) }
+    let _ = try std.sys.Poll.close(mut poll)
+}
+
+fn drop_silent(mut silent: Map<u64, u64>, raw: u64) needs { std.sys.Net } {
+    let _ = silent.remove(raw)
+    // La fermeture retire aussi la connexion de la surveillance.
+    std.sys.Net.close_quiet(std.os.from_raw(raw.to_i32()))
+}
+
+/// Accepte tout ce qui attend, et surveille chaque connexion sous le numéro de son descripteur.
+fn accept_ready(listener: std.os.Fd, mut poll: std.sys.Poller, mut silent: Map<u64, u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        match move try std.sys.Net.accept(listener) {
+            .Ok(fd) => {
+                let raw = std.os.into_raw(move fd)
+                silent.insert(raw.to_u64(), std.sys.Clock.now() + SILENT_NS)
+                let watched = try std.sys.Poll.register(
+                    mut poll, raw, std.sys.Token { raw: raw.to_u64() }, std.sys.Interest.of(.Readable),
+                )
+                if watched.is_err() { drop_silent(mut silent, raw.to_u64()) }
+            },
+            .Err(e) => {
+                // Une connexion déjà partie, ou plus de descripteur libre : on réessaie sans boucler à vide.
+                if !(e.kind is .WouldBlock) { let _ = try std.tasks.sleep(std.time.millis(20)) }
+                return
+            },
+        }
+    }
+}
+
+/// Sert une connexion après l'autre.
+fn work(queue: std.sync.Channel<std.os.Fd>, key: str, ids: std.sync.Atomic<u64>) needs { Network } {
+    loop {
+        match move try queue.recv() {
+            .Ok(fd) => {
+                converse(fd, key, ids)
+                std.sys.Net.close_quiet(move fd)
+            },
+            .Err(_) => return,
+        }
+    }
+}
+
+/// Répond à la requête d'une connexion, puis la ferme, ou la garde pour un appel. Un refus ne garde pas la connexion :
+/// elle ne retient aucun travailleur.
+fn converse(fd: std.os.Fd, key: str, ids: std.sync.Atomic<u64>) needs { Network } {
+    let client = Side.new(false)
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() { return }
+    let scan: u64 = 0
+    let deadline = std.sys.Clock.now() + HEAD_NS
+    let step = http.next_head(client.rx, mut scan)
+    while step is .More {
+        if !receive(fd, mut client.rx, deadline) { return }
+        step = http.next_head(client.rx, mut scan)
+    }
+    let .Whole { head, end } = step else {
+        let _ = send(fd, "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+        return
+    }
+    let headers = std.text.from_utf8_lossy(client.rx.view_span(head.headers))
+    let target = std.text.from_utf8_lossy(client.rx.view_span(head.target))
+    client.rx.consume(end)
+    let status = judge(headers, target, key)
+    let path = target[0..target.find("?") ?? target.len()]
+    if status != 401 && head.method.name() == "POST" && path == CALLS_PATH {
+        if head.expect_continue && !send(fd, "HTTP/1.1 100 Continue\r\n\r\n") { return }
+        let chunks: Option<http.ChunkedDecoder> = if head.chunked { .Some(http.ChunkedDecoder.new()) } else { .None }
+        return negotiate(fd, mut client.rx, header(headers, "content-type") ?? "", head.content_length, move chunks)
+    }
+    if status == 101 {
+        return call(fd, mut client, target, header(headers, "sec-websocket-key") ?? "", ids)
+    }
+    let headers = if head.method.name() == "HEAD" { "" } else { "content-length: 0\r\n" }
+    let body = ""
+    if status == 404 && target == "*" {
+        body = "404: Not Found"
+        headers = "content-length: 14\r\ncontent-type: text/plain; charset=utf-8\r\n"
+    }
+    let _ = send(fd, "HTTP/1.1 $status ${http.reason(status)}\r\n${headers}connection: close\r\n\r\n$body")
+    if head.content_length > 0 || head.chunked { let_go(fd) }
+}
+
+/// Finit une réponse rendue avant la fin du corps reçu. Fermer tout de suite couperait le client avant qu'il ne la lise.
+fn let_go(fd: std.os.Fd) needs { Network } {
+    let _ = try std.sys.Net.shutdown_write(fd)
+    let rest = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + REFUSED_NS
+    while receive(fd, mut rest, deadline) { rest.clear() }
+}
+
+/// Répond à l'offre WebRTC d'un appel, dont le corps suit la tête déjà lue.
+fn negotiate(
+    fd: std.os.Fd, mut rx: std.bytes.Bytes, kind: str, size: u64, move chunks: Option<http.ChunkedDecoder>,
+) needs { Network } {
+    let body = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + HEAD_NS
+    let whole = false
+    while !whole && size <= MAX_OFFER && body.len() <= MAX_OFFER {
+        if chunks is .Some(decoder) {
+            let state = decoder
+            let .Ok(used) = try state.feed(rx, mut body) else { break }
+            rx.consume(used)
+            whole = state.is_done()
+            chunks = .Some(state)
+        } else {
+            let part = std.num.min(size - body.len(), rx.len())
+            body.push_bytes(rx.view_range(0, part))
+            rx.consume(part)
+            whole = body.len() == size
+        }
+        if !whole && !receive(fd, mut rx, deadline) { return }
+    }
+    if size > MAX_OFFER || body.len() > MAX_OFFER {
+        let text = "Maximum request body size $MAX_OFFER exceeded."
+        reply(fd, 413, "text/plain", text)
+        return let_go(fd)
+    }
+    let answer: Option<str> = .None
+    if whole {
+        if offer_of(kind, body) is .Some(offer) { answer = sdp_answer(offer) }
+    }
+    match answer {
+        .Some(sdp) => {
+            log_line("realtime calls: offre SDP répondue sans média")
+            reply(fd, 200, "application/sdp", sdp)
+        },
+        .None => {
+            let _ = send(fd, "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+            if !whole { let_go(fd) }
+        },
+    }
+}
+
+fn reply(fd: std.os.Fd, status: u16, kind: str, body: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = send(
+        fd,
+        "HTTP/1.1 $status ${http.reason(status)}\r\ncontent-length: ${body.len()}\r\ncontent-type: $kind; charset=utf-8\r\nconnection: close\r\n\r\n$body",
+    )
+}
+
+/// Le statut de la réponse : 101 pour une ouverture autorisée.
+pub fn judge(headers: str, target: str, key: str) -> u16 {
+    let received = header(headers, "authorization") ?? ""
+    if !std.crypto.ct_eq(std.bytes.of_str(received), std.bytes.of_str("Bearer $key")) { return 401 }
+    if target == "*" { return 404 }
+    if !target.starts_with("/") { return 400 }
+    let upgrade = (header(headers, "upgrade") ?? "").lower()
+    let connection = (header(headers, "connection") ?? "").lower()
+    let version = header(headers, "sec-websocket-version") ?? ""
+    let nonce = try std.enc.base64_decode_vec(std.bytes.of_str(header(headers, "sec-websocket-key") ?? ""), .Standard)
+    let whole = if nonce is .Ok(bytes) { bytes.len() == 16 } else { false }
+    let known = version == "13" || version == "8" || version == "7"
+    if upgrade == "websocket" && connection.contains("upgrade") && known && whole { 101 } else { 404 }
+}
+
+/// La première valeur de l'en-tête `name`, donné en minuscules.
+fn header(headers: str, name: str) -> Option<str> {
+    for line in headers.split("\r\n") {
+        let at = line.find(":") ?? continue
+        let found: str = line[0..at].lower()
+        if found == name { return .Some(std.text.trim(line[at + 1..]).clone()) }
+    }
+    .None
+}
+
+/// Relaie un appel autorisé, du 101 à la fermeture des deux côtés.
+fn call(fd: std.os.Fd, mut client: Side, target: str, client_key: str, ids: std.sync.Atomic<u64>) needs { Network } {
+    let accept = http.websocket_accept_key(client_key)
+    let hello = "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\n"
+    if !send(fd, "${hello}sec-websocket-accept: $accept\r\n\r\n") { return }
+    let id = ids.fetch_add(1, .AcqRel) + 1
+    log_line("open id=$id")
+    let service = Side.new(true)
+    let key = std.enc.base64_str(std.sys.Random.bytes(16) ?? [], .Standard)
+    let path = if target.ends_with("?") { target[0..target.len() - 1].clone() } else { target.clone() }
+    service.tx.push_str("GET $path HTTP/1.1\r\nhost: $SERVICE_HOST:$SERVICE_PORT\r\nupgrade: websocket\r\n")
+    service.tx.push_str("connection: upgrade\r\nsec-websocket-version: 13\r\nsec-websocket-key: $key\r\n\r\n")
+    let outcome = Outcome { code: 1011, replaced: 0 }
+    match move dial() {
+        .Some(service_fd) => {
+            outcome = pump(fd, service_fd, mut client, mut service, key)
+            std.sys.Net.close_quiet(move service_fd)
+        },
+        .None => { refuse(fd) },
+    }
+    log_line("close id=$id code=${outcome.code} replaced_clear=${outcome.replaced}")
+}
+
+/// Le service ne répond pas : le client reçoit le code 1011.
+fn refuse(fd: std.os.Fd) needs { Network } {
+    let frame = http.ws_encode_frame(true, 8, [3, 243], .None)
+    if !send_bytes(fd, frame) { return }
+    let rest = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    while receive(fd, mut rest, deadline) { rest.clear() }
+}
+
+/// Se connecte au service, en dix secondes au plus.
+fn dial() -> Option<std.os.Fd> needs { Network } {
+    let deadline = std.sys.Clock.now() + CONNECT_NS
+    let names: Option<Vec<str>> = try http.HostLookup.resolve(SERVICE_HOST)
+    for name in names ?? [] {
+        let target: std.sys.SocketAddr = match http.parse_ip(name) {
+            .Some(.V4 { addr }) => .V4 { ip: std.sys.Ipv4Addr.from_bits(addr), port: SERVICE_PORT },
+            .Some(.V6 { hi, lo }) => .V6 { ip: std.sys.Ipv6Addr { hi, lo }, port: SERVICE_PORT },
+            .None => continue,
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let left = deadline - now
+        let limit = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+        let opened: Option<std.os.Fd> = try std.sys.Net.connect(target, .Some(limit))
+        let .Some(fd) = move opened else { continue }
+        if (try std.sys.Net.set_nonblocking(fd, true)).is_ok() { return .Some(move fd) }
+        std.sys.Net.close_quiet(move fd)
+    }
+    .None
+}
+
+/// Attend que `fd` se lise ou s'écrive. Rend faux après `deadline`, ou si la tâche est annulée.
+fn ready(fd: std.os.Fd, writing: bool, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let .Ok(poll) = move try std.sys.Poll.open() else { return false }
+    let want = std.sys.Interest.of(if writing { .Writable } else { .Readable })
+    let events: Vec<std.sys.PollEvent> = []
+    let now = std.sys.Clock.now()
+    let count: u64 = 0
+    if now < deadline && (try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 0 }, want)).is_ok() {
+        count = (try std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))).ok() ?? 0
+    }
+    let _ = try std.sys.Poll.close(mut poll)
+    count > 0
+}
+
+/// Lit la suite. Rend faux quand l'autre côté est parti ou n'envoie rien avant `deadline`.
+fn receive(fd: std.os.Fd, mut into: std.bytes.Bytes, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        if !ready(fd, false, deadline) { return false }
+        match try std.sys.Net.recv_upto(fd, mut into, 65536) {
+            .Ok(got) => return got > 0,
+            .Err(e) => { if !(e.kind is .WouldBlock) { return false } },
+        }
+    }
+}
+
+fn send(fd: std.os.Fd, text: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    send_bytes(fd, bytes)
+}
+
+fn send_bytes(fd: std.os.Fd, bytes: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let at: u64 = 0
+    let deadline = std.sys.Clock.now() + CONNECT_NS
+    while at < bytes.len() {
+        match try std.sys.Net.send_from(fd, bytes, at) {
+            .Ok(sent) => { at += sent },
+            .Err(e) => { if !(e.kind is .WouldBlock) || !ready(fd, true, deadline) { return false } },
+        }
+    }
+    true
+}
+
+/// Écrit `2026-12-28 13:05:43,398 gate message` sur la sortie d'erreur, en temps universel.
+fn log_line(message: str) needs { std.sys.Stdio, std.sys.Clock } {
+    let civil = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y-%m-%d %H:%M:%S,%N")
+    std.sys.Stdio.eprintln("${civil[0..23]} gate $message")
+}

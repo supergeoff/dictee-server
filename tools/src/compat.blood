@@ -1,0 +1,806 @@
+/// Le test de compatibilité du service de conversation avec le bridge d'Open WebUI. Il rejoue, à travers le relais, les
+/// événements que le bridge envoie au fournisseur Realtime.
+///
+/// Variables d'environnement : CONVERSATION_URL (wss://.../v1/realtime), CONVERSATION_GATE_KEY, LITELLM_URL (finit par
+/// /v1) et LITELLM_KEY. Aucune clé n'est affichée. Usage : `compat [--points 1,2,3] [--skip-gate]`.
+///
+/// Le point 10 envoie `input_audio_buffer.clear`, que speech-to-speech ne connaît pas : le relais doit le remplacer par
+/// du silence. Derrière un relais qui le retire sans le remplacer, le tour reste ouvert et le point échoue faute de
+/// transcription ; sans relais (`--skip-gate`), speech-to-speech répond `error` et le point échoue sur cette erreur.
+/// Avec `--skip-gate`, le point 1 n'est pas joué et CONVERSATION_GATE_KEY n'est pas requise.
+namespace tools
+
+const VOICE_MODEL: str = "medium"
+const QUESTION: str = "Bonjour, peux-tu me dire quelle heure il est à Tokyo ?"
+const SECOND_QUESTION: str = "Tu m'entends toujours ?"
+const FACTUAL_QUESTION: str = "Et à Paris ?"
+const SILENCE_S: f64 = 1.5
+/// Les secondes sans rien envoyer après la question, avant le `clear`.
+const OPEN_TURN_WAIT_S: u64 = 3
+const SLOT_RETRIES: u64 = 8
+const TRANSCRIPTION_DONE: str = "conversation.item.input_audio_transcription.completed"
+
+pub struct Settings {
+    pub url: str
+    pub key: str
+    pub litellm_url: str
+    pub litellm_key: str
+}
+
+pub struct Ctx {
+    pub settings: Settings
+    pub question: Vec<u8> = []
+    pub second_question: Vec<u8> = []
+    pub factual_question: Vec<u8> = []
+    pub notes: Vec<str> = []
+    pub item_id: str = ""
+    pub slot_retries: u64 = 0
+    /// L'échéance du point en cours.
+    pub limit: u64 = 0
+}
+
+pub struct Options {
+    pub selected: Vec<i64>
+    pub skip_gate: bool
+}
+
+/// Les points choisis et `--skip-gate`, ou `None` quand `--points` est mal formé.
+pub fn parse_options(args: [str]) -> Option<Options> {
+    let options = Options { selected: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], skip_gate: false }
+    let points: Option<u64> = .None
+    for i in 0..args.len {
+        if args[i] == "--skip-gate" { options.skip_gate = true }
+        if args[i] == "--points" && points is .None { points = .Some(i) }
+    }
+    let .Some(at) = points else { return .Some(options) }
+    if at + 1 >= args.len { return .None }
+    options.selected = []
+    for part in args[at + 1].split(",") {
+        let digits: str = part.trim().replace("+", "")
+        let number: Option<i64> = try std.num.parse_i64(digits)
+        let .Some(n) = number else { return .None }
+        options.selected.push(n)
+    }
+    .Some(options)
+}
+
+pub fn compat(args: [str]) -> u8
+    needs {
+        std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks, http.Tls, http.HostLookup
+    } {
+    let .Some(options) = parse_options(args) else {
+        say("ECHEC : --points attend une liste comme 1,2,3")
+        return 1
+    }
+    run_points(options)
+}
+
+pub fn run_points(options: Options) -> u8
+    needs {
+        std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks, http.Tls, http.HostLookup
+    } {
+    let settings = Settings {
+        url: std.sys.Env.var("CONVERSATION_URL") ?? "",
+        key: std.sys.Env.var("CONVERSATION_GATE_KEY") ?? "",
+        litellm_url: trim_slashes(std.sys.Env.var("LITELLM_URL") ?? ""),
+        litellm_key: std.sys.Env.var("LITELLM_KEY") ?? "",
+    }
+    if settings.url.is_empty() || (settings.key.is_empty() && !options.skip_gate) || settings.litellm_url.is_empty()
+        || settings.litellm_key.is_empty() {
+        let names = if options.skip_gate {
+            "CONVERSATION_URL, LITELLM_URL et LITELLM_KEY"
+        } else {
+            "CONVERSATION_URL, CONVERSATION_GATE_KEY, LITELLM_URL et LITELLM_KEY"
+        }
+        say("ECHEC : $names doivent être définies.")
+        return 1
+    }
+    let ctx = Ctx { settings }
+    if (try input_audio(mut ctx)) is .Err(e) {
+        say("ECHEC : audio d'entrée par l'alias speech : ${e.kind} ${e.detail}")
+        return 1
+    }
+    let seconds = pcm_seconds(ctx.question.len())
+    say("audio d'entrée : ${py_repr(QUESTION)}, ${fixed(seconds, 2)} s à $PCM_RATE Hz, puis $SILENCE_S s de silence, morceaux de $CHUNK_MS ms")
+    play(mut ctx, options)
+}
+
+/// Synthétise les trois questions et vérifie leur PCM.
+fn input_audio(mut ctx: Ctx)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { HttpFail } {
+    ctx.question = synthesize(ctx.settings, QUESTION)?
+    ctx.second_question = synthesize(ctx.settings, SECOND_QUESTION)?
+    checked(ctx.question)?
+    ctx.factual_question = synthesize(ctx.settings, FACTUAL_QUESTION)?
+    checked(ctx.second_question)?
+    checked(ctx.factual_question)?
+}
+
+fn checked(pcm: [u8]) fails { HttpFail } {
+    if (try check_input_pcm(pcm)) is .Err(e) { fail HttpFail { kind: "ValueError", detail: e.message } }
+}
+
+fn synthesize(settings: Settings, text: str) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { HttpFail } {
+    let reply = speech(settings.litellm_url, settings.litellm_key, text)?
+    let pcm: Vec<u8> = reply.body[0..reply.body.len() - reply.body.len() % 2].to_vec()
+    if pcm.is_empty() { fail HttpFail { kind: "ValueError", detail: "synthèse vide" } }
+    pcm
+}
+
+struct Point {
+    label: str
+    seconds: u64
+    needs_points: Vec<i64>
+}
+
+fn point_of(number: i64) -> Point {
+    let (label, seconds, needs_points): (str, u64, Vec<i64>) = match number {
+        1 => ("connexion sans clé ou avec une mauvaise clé refusée", 30, []),
+        2 => ("session.update du bridge accepté", 40, []),
+        3 => ("audio français transcrit, aucune réponse seule", 60, [2]),
+        4 => ("response.create donne de l'audio PCM 24 kHz", 120, [2, 3]),
+        5 => ("instantané de contexte accepté", 30, [2]),
+        6 => ("réponse hors conversation acceptée", 90, [2]),
+        7 => ("question pendant un appel d'outil", 330, []),
+        8 => ("30 s sans audio", 90, []),
+        9 => ("délai fin d'audio vers premier delta", 420, []),
+        _ => ("micro coupé : la question est transcrite et reçoit une réponse", 150, []),
+    }
+    Point { label: label.clone(), seconds, needs_points }
+}
+
+fn play(mut ctx: Ctx, options: Options) -> u8
+    needs {
+        std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks,
+        http.Tls, http.HostLookup
+    } {
+    // La session que les points 2 à 6 partagent : une au plus.
+    let shared: Vec<Conn> = []
+    let passed: Vec<i64> = []
+    let failed: Vec<str> = []
+    for number in 1i64..=10 {
+        if !options.selected.contains(number) { continue }
+        let point = point_of(number)
+        if number == 1 && options.skip_gate {
+            say("SKIP $number : ${point.label} : non applicable en local")
+            continue
+        }
+        if number >= 7 { close_all(mut shared) }
+        let missing: Vec<i64> = [n for n in point.needs_points if !passed.contains(n)]
+        if !missing.is_empty() {
+            say("FAIL $number : ${point.label} : non joué, le point ${missing[0]} a échoué ou n'a pas tourné")
+            failed.push("$number")
+            continue
+        }
+        ctx.limit = after_s(point.seconds)
+        for i in 0..shared.len() { shared[i].limit = ctx.limit }
+        match move try run_point(number, mut ctx, mut shared) {
+            .Ok(detail) => {
+                say("PASS $number : ${point.label} : $detail")
+                passed.push(number)
+            },
+            .Err(stop) => {
+                let why = match stop {
+                    .Fail(why) => why.clone(),
+                    .Waited => "erreur du script WaitTimeout ",
+                    .Expired => "délai de ${point.seconds} s dépassé",
+                    .Broken(why) => why.clone(),
+                    .Script(why) => "erreur du script $why",
+                }
+                say("FAIL $number : ${point.label} : $why")
+                failed.push("$number")
+            },
+        }
+    }
+    std.Vec.drain_with(move shared, { move c => c.close() })
+    for note in ctx.notes { say(note) }
+    if ctx.slot_retries > 0 {
+        say("NOTE : la place de session unique n'était pas encore libre ${ctx.slot_retries} fois après une fermeture (réessai à 1 s)")
+    }
+    if !failed.is_empty() {
+        say("RESULTAT : échec des points ${std.text.join(failed, ", ")}")
+        return 1
+    }
+    say("RESULTAT : tous les points demandés passent")
+    0
+}
+
+fn close_all(mut shared: Vec<Conn>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    while !shared.is_empty() {
+        let .Ok(conn) = move try shared.pop() else { return }
+        conn.close()
+    }
+}
+
+fn run_point(number: i64, mut ctx: Ctx, mut shared: Vec<Conn>) -> str
+    needs {
+        std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks,
+        http.Tls, http.HostLookup
+    } fails { Stop } {
+    match number {
+        1 => point1(ctx)?,
+        2 => {
+            shared.push(open_session(mut ctx, DIRECT_INSTRUCTIONS)?)
+            let kinds: Vec<str> = [kind_of(e.value) for e in shared[0].events]
+            "événements reçus : ${std.text.join(kinds, ", ")}"
+        },
+        3 => point3(mut ctx, mut shared[0])?,
+        4 => point4(ctx, mut shared[0])?,
+        5 => point5(mut shared[0])?,
+        6 => point6(mut shared[0])?,
+        7 => point7(mut ctx)?,
+        8 => point8(mut ctx)?,
+        9 => point9(mut ctx)?,
+        _ => point10(mut ctx)?,
+    }
+}
+
+fn session_url(url: str) -> str {
+    let sep = if url.contains("?") { "&" } else { "?" }
+    "$url${sep}model=$VOICE_MODEL"
+}
+
+fn dial(ctx: Ctx, headers: Vec<(str, str)>) -> http.WsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { DialFail } {
+    dial_socket(session_url(ctx.settings.url), headers)?
+}
+
+/// Ouvre une session comme le bridge : `session.created`, `session.update`, `session.updated`.
+///
+/// Le serveur n'a qu'une place de session : si elle n'est pas encore libérée après la fermeture de la session
+/// précédente, on réessaie chaque seconde et on le note.
+fn open_session(mut ctx: Ctx, instructions: str) -> Conn
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup
+    } fails { Stop } {
+    for attempt in 0..=SLOT_RETRIES {
+        let ws = match move try dial(ctx, [("Authorization", "Bearer ${ctx.settings.key}")]) {
+            .Ok(w) => move w,
+            .Err(e) => fail .Broken("${e.kind} ${e.detail}"),
+        }
+        let conn = Conn { ws, limit: ctx.limit }
+        let again = attempt < SLOT_RETRIES
+        match move try greet(mut conn, instructions, again) {
+            .Ok(true) => return move conn,
+            .Ok(false) => {
+                ctx.slot_retries += 1
+                conn.close()
+                if (try std.tasks.sleep(std.time.seconds(1))) is .Err(_) { fail .Expired }
+            },
+            .Err(stop) => {
+                conn.close()
+                fail stop.clone()
+            },
+        }
+    }
+    fail .Fail("place de session jamais libérée")
+}
+
+/// Attend `session.created`, envoie `session.update` et attend `session.updated`. Rend faux quand la place de session est
+/// prise et qu'il reste un essai.
+fn greet(mut conn: Conn, instructions: str, again: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Stop } {
+    let first = conn.wait_for({ _ => true }, 15, 0)?
+    let event = conn.events[first].value.clone()
+    if again && kind_of(event) == "error"
+        && text_field(sub(event, "error"), "type") == .Some("session_limit_reached") {
+        return false
+    }
+    if kind_of(event) != "session.created" { fail .Fail("premier événement inattendu : ${short(event)}") }
+    let mark = conn.mark()
+    conn.send(session_update(instructions, VOICE))?
+    match move try conn.wait_kind("session.updated", 15, mark) {
+        .Ok(_) => true,
+        .Err(.Waited) => fail .Fail("pas de session.updated sous 15 s"),
+        .Err(stop) => fail stop,
+    }
+}
+
+/// Le PCM concaténé des `response.output_audio.delta` de `[from, to]`, au format que le bridge lit, et leur nombre.
+fn response_audio(conn: Conn, from: u64, to: u64) -> (u64, u64) fails { Stop } {
+    let bytes: u64 = 0
+    let deltas: u64 = 0
+    for i in from..=to {
+        let event = conn.events[i].value
+        if kind_of(event) != "response.output_audio.delta" { continue }
+        for name in ["item_id", "content_index", "response_id", "delta"] {
+            if field(event, name) is .None {
+                fail .Fail("response.output_audio.delta sans $name : ${short(event)}")
+            }
+        }
+        let data = std.bytes.of_str(text_field(event, "delta") ?? "")
+        let .Ok(chunk) = try std.enc.base64_decode_vec(data, .Standard) else {
+            fail .Fail("delta audio en base64 invalide : ${short(event)}")
+        }
+        if chunk.len() % 2 != 0 { fail .Fail("delta audio de taille impaire : ${short(event)}") }
+        bytes += chunk.len()
+        deltas += 1
+    }
+    (bytes, deltas)
+}
+
+fn spoken_text(conn: Conn, from: u64, to: u64) -> str {
+    let done: Vec<str> = []
+    let deltas = ""
+    for i in from..=to {
+        let event = conn.events[i].value
+        if kind_of(event) == "response.output_audio_transcript.done" {
+            done.push(text_field(event, "transcript") ?? "")
+        } else if kind_of(event) == "response.output_audio_transcript.delta" {
+            deltas.push(text_field(event, "delta") ?? "")
+        }
+    }
+    if done.is_empty() { deltas.trim().clone() } else { std.text.join(done, " ").trim().clone() }
+}
+
+fn response_of(conn: Conn, index: u64) -> std.json.Value {
+    sub(conn.events[index].value, "response")
+}
+
+/// Le statut de la réponse, écrit comme Python le montre.
+fn status_of(response: std.json.Value) -> str {
+    match text_field(response, "status") {
+        .Some(status) => py_repr(status),
+        .None => "None",
+    }
+}
+
+fn completed(response: std.json.Value) -> bool {
+    text_field(response, "status") == .Some("completed")
+}
+
+/// Les types et les noms des éléments de sortie d'une réponse, écrits comme une liste de couples de Python.
+fn output_of(response: std.json.Value) -> str {
+    let pairs: Vec<str> = []
+    if field(response, "output") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let kind = match text_field(items[i], "type") { .Some(t) => py_repr(t), .None => "None" }
+            let name = match text_field(items[i], "name") { .Some(n) => py_repr(n), .None => "None" }
+            pairs.push("($kind, $name)")
+        }
+    }
+    "[${std.text.join(pairs, ", ")}]"
+}
+
+/// Attend `kind`, et nomme les événements reçus depuis `mark` s'il n'arrive pas.
+fn expect(mut conn: Conn, kind: str, seconds: u64, mark: u64, missing: str) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Stop } {
+    match move try conn.wait_kind(kind, seconds, mark) {
+        .Ok(i) => i,
+        .Err(.Waited) => fail .Fail("$missing ; événements : ${conn.seen(mark)}"),
+        .Err(stop) => fail stop,
+    }
+}
+
+/// Attend `response.done` au statut `completed`.
+fn completed_response(mut conn: Conn, mark: u64, missing: str) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Stop } {
+    let done = expect(mut conn, "response.done", 60, mark, missing)?
+    if !completed(response_of(conn, done)) {
+        fail .Fail("response.done avec le statut ${status_of(response_of(conn, done))} : ${short(conn.events[done].value)}")
+    }
+    done
+}
+
+fn point1(ctx: Ctx) -> str
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup
+    } fails { Stop } {
+    let cases: Vec<(str, Vec<(str, str)>)> = [
+        ("sans en-tête Authorization", []),
+        ("avec une mauvaise clé", [("Authorization", "Bearer cle-invalide-compat-test")]),
+    ]
+    let done: Vec<str> = []
+    for case in cases {
+        let ws = match move try dial(ctx, case.1.clone()) {
+            .Ok(w) => move w,
+            .Err(e) => {
+                let .Some(status) = e.status else { fail .Broken("${e.kind} ${e.detail}") }
+                if status != 401 { fail .Fail("${case.0} : HTTP $status au lieu de 401") }
+                done.push("${case.0} : HTTP 401")
+                continue
+            },
+        }
+        let first = match read_message(mut ws, after_s(5)) {
+            .Text(text) => chars_prefix(text, 200),
+            _ => "(rien reçu)",
+        }
+        ws.close(http.WsClose.normal(), 1000)
+        fail .Fail("${case.0} : connexion acceptée, premier message $first")
+    }
+    std.text.join(done, " ; ")
+}
+
+fn point3(mut ctx: Ctx, mut conn: Conn) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Stop } {
+    let mark = conn.mark()
+    conn.stream_pcm(with_silence(ctx.question))?
+    let at = expect(mut conn, TRANSCRIPTION_DONE, 30, mark, "pas de transcription sous 30 s")?
+    let event = conn.events[at].value.clone()
+    let transcript = text_field(event, "transcript") ?? ""
+    if field(event, "item_id") is .None { fail .Fail("transcription sans item_id : ${short(event)}") }
+    if !looks_french(transcript) { fail .Fail("transcription non française : ${short(event)}") }
+    ctx.item_id = text_field(event, "item_id") ?? ""
+    match move try conn.wait_kind("response.created", 4, at + 1) {
+        .Ok(_) => fail .Fail("une réponse a été lancée sans response.create"),
+        .Err(.Waited) => "transcription ${py_repr(transcript)}, aucune réponse lancée seule",
+        .Err(stop) => fail stop,
+    }
+}
+
+fn with_silence(pcm: [u8]) -> Vec<u8> {
+    let out = pcm.to_vec()
+    out.append_copy(silence(SILENCE_S))
+    out
+}
+
+fn point4(ctx: Ctx, mut conn: Conn) -> str
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup
+    } fails { Stop } {
+    let mark = conn.mark()
+    conn.send(respond_to_input(ctx.item_id))?
+    let created = expect(mut conn, "response.created", 20, mark, "pas de response.done sous 60 s")?
+    let done = expect(mut conn, "response.done", 60, mark, "pas de response.done sous 60 s")?
+    let metadata = sub(response_of(conn, created), "metadata")
+    if !only_field(metadata, "input_item_id", ctx.item_id) {
+        fail .Fail("response.created ne renvoie pas la metadata envoyée (le bridge s'en sert pour relier un appel d'outil à sa transcription) : ${short(conn.events[created].value)}")
+    }
+    if !completed(response_of(conn, done)) {
+        fail .Fail("response.done avec le statut ${status_of(response_of(conn, done))} : ${short(conn.events[done].value)}")
+    }
+    let (bytes, deltas) = response_audio(conn, mark, done)?
+    if deltas == 0 { fail .Fail("aucun response.output_audio.delta ; response.done : ${short(conn.events[done].value)}") }
+    let text = spoken_text(conn, mark, done)
+    if text.is_empty() { fail .Fail("aucune transcription de la réponse pour mesurer la durée") }
+    if bytes == 0 { fail .Script("ZeroDivisionError float division by zero") }
+    let got = pcm_seconds(bytes)
+    let reference = match move try synthesize(ctx.settings, text) {
+        .Ok(pcm) => move pcm,
+        .Err(e) => fail .Script("${e.kind} ${e.detail}"),
+    }
+    let expected = pcm_seconds(reference.len())
+    let ratio = got / expected
+    let detail = "$deltas deltas, $bytes octets, ${fixed(got, 2)} s à 24 kHz ; même texte synthétisé à 24 kHz : ${fixed(expected, 2)} s ; rapport ${fixed(ratio, 2)} ; ${fixed(chars_len(text).to_f64() / got, 1)} car./s ; texte ${py_repr(text)}"
+    if ratio < 0.8 || ratio > 1.25 { fail .Fail("durée incohérente avec du PCM 24 kHz : $detail") }
+    detail
+}
+
+/// Vrai quand `object` ne porte que le champ `name`, de valeur `value`.
+fn only_field(object: std.json.Value, name: str, value: str) -> bool {
+    let one = match object {
+        .Object { keys, .. } => keys.len() == 1,
+        _ => false,
+    }
+    one && text_field(object, name) == .Some(value.clone())
+}
+
+fn point5(mut conn: Conn) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Stop } {
+    let mark = conn.mark()
+    let first = context_events(0, [("user", QUESTION)])
+    let second = context_events(1, [("user", QUESTION), ("assistant", "Il est vingt et une heures à Tokyo.")])
+    for event in first { conn.send(event)? }
+    for event in second { conn.send(event)? }
+    conn.idle(after_s(3))?
+    conn.assert_healthy(mark)?
+    "delete + create acceptés ; événements reçus : ${conn.seen(mark)}"
+}
+
+fn point6(mut conn: Conn) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Stop } {
+    let mark = conn.mark()
+    conn.send(out_of_band_status("working"))?
+    let done = completed_response(mut conn, mark, "pas de response.done sous 60 s")?
+    let (bytes, deltas) = response_audio(conn, mark, done)?
+    if deltas == 0 { fail .Fail("réponse hors conversation sans audio : ${short(conn.events[done].value)}") }
+    "réponse acceptée, $deltas deltas, ${fixed(pcm_seconds(bytes), 2)} s d'audio"
+}
+
+pub struct ToolFlow {
+    pub request: str
+    pub second_output: str
+    pub second_error: str
+    pub deltas: u64
+    pub text: str
+    pub output: str
+    pub tools: str
+    pub recalled: bool
+}
+
+/// Rejoue le flux du client autour d'un appel d'outil en attente.
+///
+/// Question 1, `response.create` du client, appel `generate_chat_completion`. Pendant que l'appel est en attente,
+/// seconde question en audio, transcription, puis le `response.create` que le client envoie après `bridge.respond
+/// {item_id}`. Ensuite le résultat d'outil et sa lecture.
+fn tool_flow(mut ctx: Ctx, second_pcm: [u8], strict: bool) -> ToolFlow
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup
+    } fails { Stop } {
+    let conn = open_session(mut ctx, TOOL_INSTRUCTIONS)?
+    let result = try tool_turns(ctx, mut conn, second_pcm, strict)
+    conn.close()
+    match move result {
+        .Ok(flow) => move flow,
+        .Err(stop) => fail stop,
+    }
+}
+
+fn tool_turns(ctx: Ctx, mut conn: Conn, second_pcm: [u8], strict: bool) -> ToolFlow
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Stop } {
+    let mark = conn.mark()
+    conn.stream_pcm(with_silence(ctx.question))?
+    let heard = match move try conn.wait_kind(TRANSCRIPTION_DONE, 30, mark) {
+        .Ok(i) => i,
+        .Err(.Waited) => fail .Fail("première question : pas de transcription sous 30 s"),
+        .Err(stop) => fail stop,
+    }
+    let item_id = text_field(conn.events[heard].value, "item_id") ?? ""
+    mark = conn.mark()
+    conn.send(respond_to_input(item_id))?
+    let called = match move try conn.wait_for(
+        { e => kind_of(e) == "response.output_item.done" && text_field(sub(e, "item"), "type") == .Some("function_call") },
+        60,
+        mark,
+    ) {
+        .Ok(i) => i,
+        .Err(.Waited) => fail .Fail("le modèle n'a pas appelé generate_chat_completion sous 60 s ; événements : ${conn.seen(mark)}"),
+        .Err(stop) => fail stop,
+    }
+    let call_event = conn.events[called].value.clone()
+    let item = sub(call_event, "item")
+    let request = chat_request(item)
+    if text_field(item, "name") != .Some("generate_chat_completion") || text_field(item, "status") != .Some("completed")
+        || request is .None {
+        fail .Fail("appel d'outil refusé par le bridge : ${short(call_event)}")
+    }
+    let call_id = text_field(item, "call_id") ?? ""
+    let created = conn.wait_kind("response.created", 1, mark)?
+    if text_field(sub(response_of(conn, created), "metadata"), "input_item_id") != .Some(item_id.clone()) {
+        fail .Fail("response.created sans la metadata input_item_id : ${short(conn.events[created].value)}")
+    }
+    let _ = conn.wait_kind("response.done", 30, mark)?
+
+    // Appel d'outil en attente : l'utilisateur pose une seconde question.
+    mark = conn.mark()
+    conn.stream_pcm(with_silence(second_pcm))?
+    let again = match move try conn.wait_for(
+        { e => kind_of(e) == TRANSCRIPTION_DONE && text_field(e, "item_id") != .Some(item_id.clone()) },
+        30,
+        mark,
+    ) {
+        .Ok(i) => i,
+        .Err(.Waited) => fail .Fail("seconde question pendant l'appel d'outil : pas de transcription sous 30 s"),
+        .Err(stop) => fail stop,
+    }
+    conn.assert_healthy(mark)?
+
+    // Le client lance la réponse à la seconde question (bridge.respond {item_id}).
+    let second_id = text_field(conn.events[again].value, "item_id") ?? ""
+    mark = conn.mark()
+    conn.send(respond_to_input(second_id))?
+    let second_output = "[]"
+    let second_error = ""
+    // Une réponse qui n'arrive pas fait toujours échouer. Les autres échecs sont tolérés par la variante factuelle, tant
+    // que la connexion tient.
+    let problem: Option<str> = match move try second_answer(mut conn, mark) {
+        .Ok(output) => {
+            second_output = output
+            .None
+        },
+        .Err(.Waited) => fail .Fail("pas de response.done pour la seconde question ; événements : ${conn.seen(mark)}"),
+        .Err(.Fail(why)) => .Some(why.clone()),
+        .Err(stop) => fail stop,
+    }
+    if problem is .Some(why) {
+        conn.idle(after_s(2))?
+        let state = conn.closed ?? "connexion encore ouverte 2 s après"
+        if strict || conn.closed is .Some(_) { fail .Fail("$why ; $state") }
+        second_error = "$why ; $state"
+    }
+
+    // Résultat d'outil, puis lecture du résultat (bridge.result puis bridge.respond {call_id}).
+    mark = conn.mark()
+    conn.send(function_call_output(call_id, "completed", "Il est vingt et une heures à Tokyo."))?
+    conn.send(respond_to_result(call_id))?
+    let done = expect(mut conn, "response.done", 60, mark, "pas de réponse après le résultat sous 60 s")?
+    let response = response_of(conn, done)
+    if !completed(response) {
+        fail .Fail("response.done après le résultat, statut ${status_of(response)} : ${short(conn.events[done].value)}")
+    }
+    let (_, deltas) = response_audio(conn, mark, done)?
+    let output = output_of(response)
+    ToolFlow {
+        request: request ?? "",
+        second_output,
+        second_error,
+        deltas,
+        text: spoken_text(conn, mark, done),
+        tools: "['play_animation']",
+        recalled: output.contains(", 'generate_chat_completion')"),
+        output,
+    }
+}
+
+/// La demande d'un appel d'outil, quand ses arguments ne portent que `request`, un texte non vide.
+fn chat_request(item: std.json.Value) -> Option<str> {
+    let .Some(args) = parse_json(text_field(item, "arguments") ?? "") else { return .None }
+    let request = text_field(args, "request") ?? ""
+    if request.trim().is_empty() || !only_field(args, "request", request) { return .None }
+    .Some(request)
+}
+
+fn second_answer(mut conn: Conn, mark: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Stop } {
+    let done = conn.wait_kind("response.done", 60, mark)?
+    let response = response_of(conn, done)
+    if !completed(response) {
+        fail .Fail("response.done de la seconde question, statut ${status_of(response)} : ${short(conn.events[done].value)}")
+    }
+    output_of(response)
+}
+
+fn point7(mut ctx: Ctx) -> str
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup
+    } fails { Stop } {
+    let main_flow = try tool_flow(mut ctx, ctx.second_question.clone(), true)
+    // La variante factuelle ne bloque pas le point, qu'elle réussisse ou non.
+    let limit = ctx.limit
+    let own = after_s(150)
+    ctx.limit = if own < limit { own } else { limit }
+    let note = match move try tool_flow(mut ctx, ctx.factual_question.clone(), false) {
+        .Ok(v) => {
+            let verb = if v.recalled { "rappelle" } else { "ne rappelle pas" }
+            let after = if v.second_error.is_empty() { "" } else { " ; réponse à la seconde question : ${v.second_error}" }
+            "NOTE point 7, variante factuelle (${py_repr(FACTUAL_QUESTION)}) : le modèle $verb generate_chat_completion après le résultat d'outil ; tools du response.create : ${v.tools} ; sortie ${v.output}$after"
+        },
+        .Err(stop) => {
+            let why = match stop {
+                .Fail(why) => "PointFail $why",
+                .Waited => "WaitTimeout ",
+                .Expired => "TimeoutError ",
+                .Broken(why) => why.clone(),
+                .Script(why) => why.clone(),
+            }
+            "NOTE point 7, variante factuelle non conclue : $why"
+        },
+    }
+    ctx.limit = limit
+    ctx.notes.push(note)
+    let res = match move main_flow {
+        .Ok(flow) => move flow,
+        .Err(stop) => fail stop,
+    }
+    "appel ${py_repr(res.request)} ; session ouverte pendant la seconde question, sa réponse ${res.second_output} ; après le résultat : ${res.deltas} deltas, sortie ${res.output}, ${py_repr(res.text)}"
+}
+
+fn point8(mut ctx: Ctx) -> str
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup
+    } fails { Stop } {
+    let conn = open_session(mut ctx, DIRECT_INSTRUCTIONS)?
+    let result = try silent_session(ctx, mut conn)
+    conn.close()
+    match move result {
+        .Ok(detail) => move detail,
+        .Err(stop) => fail stop,
+    }
+}
+
+fn silent_session(ctx: Ctx, mut conn: Conn) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Stop } {
+    conn.idle(after_s(30))?
+    conn.assert_healthy(0)?
+    let mark = conn.mark()
+    conn.send(session_update(DIRECT_INSTRUCTIONS, VOICE))?
+    let _ = expect(mut conn, "session.updated", 10, mark, "pas de session.updated après 30 s sans audio")?
+    mark = conn.mark()
+    conn.stream_pcm(with_silence(ctx.second_question))?
+    let heard = expect(mut conn, TRANSCRIPTION_DONE, 30, mark, "pas de transcription après 30 s sans audio")?
+    let transcript = text_field(conn.events[heard].value, "transcript") ?? ""
+    "session ouverte après 30 s sans audio, session.updated reçu, puis transcription ${py_repr(transcript)}"
+}
+
+/// Les délais, en secondes : fin d'audio vers premier delta, fin d'audio vers transcription, puis le modèle.
+pub struct Delays {
+    pub total: f64
+    pub to_transcript: f64
+    pub to_audio: f64
+}
+
+fn measure_once(mut ctx: Ctx) -> Delays
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup
+    } fails { Stop } {
+    let conn = open_session(mut ctx, DIRECT_INSTRUCTIONS)?
+    let result = try timed_turn(ctx, mut conn)
+    conn.close()
+    match move result {
+        .Ok(delays) => move delays,
+        .Err(.Waited) => fail .Fail("transcription ou premier delta absent dans le délai"),
+        .Err(stop) => fail stop,
+    }
+}
+
+fn timed_turn(ctx: Ctx, mut conn: Conn) -> Delays
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Stop } {
+    let mark = conn.mark()
+    let end = conn.stream_pcm(with_silence(ctx.question))?
+    let heard = conn.wait_kind(TRANSCRIPTION_DONE, 30, mark)?
+    conn.send(respond_to_input(text_field(conn.events[heard].value, "item_id") ?? ""))?
+    let delta = conn.wait_kind("response.output_audio.delta", 60, mark)?
+    let t_tr = conn.events[heard].at
+    let t_delta = conn.events[delta].at
+    Delays { total: seconds_between(end, t_delta), to_transcript: seconds_between(end, t_tr), to_audio: seconds_between(t_tr, t_delta) }
+}
+
+fn seconds_between(from: u64, to: u64) -> f64 {
+    (to.to_i64() - from.to_i64()).to_f64() / 1e9
+}
+
+fn point9(mut ctx: Ctx) -> str
+    needs {
+        std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks,
+        http.HostLookup
+    } fails { Stop } {
+    let delays: Vec<f64> = []
+    for n in 1..=5 {
+        let d = measure_once(mut ctx)?
+        delays.push(d.total)
+        say("   essai $n : ${fixed(d.total, 2)} s (transcription ${fixed(d.to_transcript, 2)} s après la fin de l'audio, puis ${fixed(d.to_audio, 2)} s jusqu'au premier delta)")
+    }
+    delays.sort_by_key { d => (d * 1e9).to_i64() }
+    "médiane ${fixed(delays[2], 2)} s sur 5 essais (min ${fixed(delays[0], 2)} s, max ${fixed(delays[4], 2)} s)"
+}
+
+/// Micro coupé : la question est diffusée sans silence final, puis le client envoie `input_audio_buffer.clear`.
+///
+/// Témoin : pendant OPEN_TURN_WAIT_S secondes, rien n'est envoyé. Si le tour se ferme dans ce délai, le point échoue,
+/// car il ne prouve rien. Ensuite le client envoie le `clear` et n'envoie plus rien : la question est transcrite et
+/// reçoit une réponse, sans événement `error`.
+fn point10(mut ctx: Ctx) -> str
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup
+    } fails { Stop } {
+    let conn = open_session(mut ctx, DIRECT_INSTRUCTIONS)?
+    let result = try muted_turn(ctx, mut conn)
+    conn.close()
+    match move result {
+        .Ok(detail) => move detail,
+        .Err(stop) => fail stop,
+    }
+}
+
+fn muted_turn(ctx: Ctx, mut conn: Conn) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Stop } {
+    let mark = conn.mark()
+    conn.stream_pcm(trim_trailing_silence(ctx.question))?
+    conn.idle(after_s(OPEN_TURN_WAIT_S))?
+    for i in mark..conn.events.len() {
+        if closes_turn(conn.events[i].value) {
+            fail .Fail("le tour s'est fermé sans le clear : le point ne prouve rien")
+        }
+    }
+    conn.send(input_audio_buffer_clear())?
+    let heard = match move try conn.wait_for({ e => is_transcript_done(e) }, 30, mark) {
+        .Ok(i) => i,
+        .Err(.Waited) => fail .Fail("pas de transcription non vide sous 30 s après le micro coupé ; événements : ${conn.seen(mark)}"),
+        .Err(stop) => fail stop,
+    }
+    let event = conn.events[heard].value.clone()
+    if field(event, "item_id") is .None { fail .Fail("transcription sans item_id : ${short(event)}") }
+    mark = conn.mark()
+    conn.send(respond_to_input(text_field(event, "item_id") ?? ""))?
+    let done = completed_response(mut conn, mark, "pas de réponse sous 60 s après le micro coupé")?
+    let (_, deltas) = response_audio(conn, mark, done)?
+    if deltas == 0 {
+        fail .Fail("aucun response.output_audio.delta après le micro coupé : ${short(conn.events[done].value)}")
+    }
+    conn.assert_healthy(0)?
+    "transcription ${py_repr(text_field(event, "transcript") ?? "")}, réponse de $deltas deltas, session ouverte"
+}

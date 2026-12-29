@@ -1,0 +1,12 @@
+> POST /v1/audio/transcriptions {background=true, file=6100 ms}
+< 200
+< content-length: 223
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"queued","model":"","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":6.1,"progress":0.0,"error":null,"output":null}
+> POST /v1/audio/transcriptions {background=true, file=6200 ms}
+< 200
+< content-length: 223
+< content-type: application/json
+{"id":"<trn 2>","object":"audio.transcription.task","status":"queued","model":"","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":6.2,"progress":0.0,"error":null,"output":null}
+forme : true true ; tri dans l'ordre de création : true
+base horodatage de l'identifiant proche de la création : 1

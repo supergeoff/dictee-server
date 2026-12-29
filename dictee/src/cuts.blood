@@ -1,0 +1,144 @@
+/// Les points de coupe d'un audio long : des silences repérés par ffmpeg, puis des morceaux d'environ 30 s coupés dedans.
+namespace dictee
+
+/// Un silence, pour `silencedetect`, est un passage sous -35 dB d'au moins 0,3 s.
+const SILENCE_FILTER: str = "silencedetect=noise=-35.0dB:d=0.3"
+/// La durée la plus longue d'un morceau, en secondes. Il vise les trois quarts et fait au moins la moitié.
+pub const MAX_CHUNK_S: f64 = 40.0
+/// Une ligne de ffmpeg plus longue n'est jamais une ligne de `silencedetect` : seule sa fin est gardée.
+const MAX_LINE: u64 = 4096
+
+/// Un silence de `start` à `end` secondes.
+@derive(Copy, std.Eq)
+pub struct Silence {
+    pub start: f64
+    pub end: f64
+}
+
+/// Le milieu du silence : une coupe y est le plus loin possible de la parole des deux côtés.
+pub fn Silence.middle(s: Silence) -> f64 {
+    (s.start + s.end) / 2.0
+}
+
+/// Les silences vus jusqu'ici, et le début de celui qui n'est pas fini.
+struct Scan {
+    silences: Vec<Silence> = []
+    open: Option<f64> = .None
+}
+
+/// Les silences d'un WAV de `duration` secondes, dans l'ordre, repérés par une seule passe de ffmpeg.
+///
+/// Un silence encore ouvert à la fin se ferme à `duration`. Un fichier que ffmpeg ne lit pas, ou une passe de plus de
+/// `timeout_s` secondes, donnent `Unreadable`.
+pub fn detect_silences(wav: str, duration: f64, timeout_s: f64 = 600.0) -> Vec<Silence>
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { MediaError } {
+    let args: Vec<str> = [
+        // `silencedetect` écrit ses résultats au niveau info.
+        "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info", "-protocol_whitelist", "file",
+        "-i", wav.clone(), "-af", SILENCE_FILTER, "-f", "null", "-",
+    ]
+    let child = spawn_ffmpeg(args, .Null, .Null)?
+    let scan = Scan {}
+    match try read_silences(mut child, mut scan, timeout_s) {
+        .Ok(_) => {},
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            fail e.clone()
+        },
+    }
+    let code = finish(move child)?
+    if code != 0 { fail MediaError.Unreadable("ffmpeg could not scan the file for silences (exit $code)") }
+    if scan.open is .Some(start) { scan.silences.push(Silence { start, end: duration }) }
+    std.mem.take(mut scan.silences)
+}
+
+/// Lit la sortie d'erreur ligne à ligne jusqu'à sa fin.
+fn read_silences(mut child: std.sys.IoChild, mut scan: Scan, timeout_s: f64)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { MediaError } {
+    let deadline = std.sys.Clock.now() + (timeout_s * 1e9).to_u64()
+    let pending = std.bytes.Bytes.new()
+    loop {
+        check_cancelled()?
+        if std.sys.Clock.now() >= deadline {
+            fail MediaError.Unreadable("scanning for silences took longer than ${seconds_text(timeout_s)} seconds")
+        }
+        let .Some(got) = read_errors(mut child, mut pending, WAIT_NS)? else { continue }
+        if got == 0 { break }
+        loop {
+            let at = std.bytes.find(pending, 0, pending.len(), b"\n")
+            if at >= pending.len() { break }
+            read_line(mut scan, std.text.from_utf8_lossy(pending.view_range(0, at)))
+            pending.consume(at + 1)
+        }
+        if pending.len() > MAX_LINE { pending.consume(pending.len() - MAX_LINE) }
+    }
+}
+
+/// Retient ce qu'une ligne dit d'un silence. Seules les lignes du filtre comptent ; une fin sans début est ignorée.
+fn read_line(mut scan: Scan, line: str) {
+    if !line.starts_with("[silencedetect @ ") { return }
+    let close = line.find("]") ?? line.len() - 1
+    let rest: str = line[close + 1..].clone()
+    let starts = rest.starts_with(" silence_start: ")
+    if !starts && !rest.starts_with(" silence_end: ") { return }
+    let value: str = rest[(rest.find(": ") ?? 0) + 2..].clone()
+    let number: str = value[0..value.find(" ") ?? value.len()].clone()
+    let .Ok(seconds) = try std.num.parse_f64(std.text.trim(number)) else { return }
+    if starts {
+        scan.open = .Some(seconds)
+    } else if scan.open is .Some(start) {
+        scan.silences.push(Silence { start, end: seconds })
+        scan.open = .None
+    }
+}
+
+/// La coupe du morceau qui commence à `start`, parmi les milieux de silence `middles`, triés : le plus proche de la
+/// cible parmi ceux de la fenêtre, le plus tôt à égalité, ou la cible sans milieu dans la fenêtre.
+fn next_cut(middles: Vec<f64>, start: f64, max_chunk_s: f64) -> f64 {
+    let min_s = max_chunk_s * 0.5
+    let target_s = max_chunk_s * 0.75
+    let cut = start + target_s
+    let best = max_chunk_s
+    let found = false
+    for middle in middles {
+        // La fenêtre se mesure par la soustraction que donne la durée du morceau, sans autre arrondi.
+        let since = middle - start
+        if since < min_s || since > max_chunk_s { continue }
+        let gap = (since - target_s).abs()
+        if !found || gap < best {
+            cut = middle
+            best = gap
+            found = true
+        }
+    }
+    cut
+}
+
+/// Les points de coupe, en secondes, d'un audio de `duration` secondes : aucun morceau ne dépasse `max_chunk_s`.
+///
+/// Tant que le reste dépasse `max_chunk_s`, le morceau se coupe dans le silence dont le milieu est le plus proche des
+/// trois quarts du maximum après son début, entre la moitié et le maximum, ou à ces trois quarts sans un tel silence.
+pub fn plan_cuts(duration: f64, silences: [Silence], max_chunk_s: f64 = MAX_CHUNK_S) -> Vec<f64> {
+    let middles: Vec<f64> = []
+    for silence in silences { middles.push(silence.middle()) }
+    std.perf.stats.sort_f64(mut middles)
+    let cuts: Vec<f64> = []
+    let start = 0.0
+    while duration - start > max_chunk_s {
+        start = next_cut(middles, start, max_chunk_s)
+        cuts.push(start)
+    }
+    cuts
+}
+
+/// Les morceaux `(début, fin)` que forment les coupes : ils couvrent tout l'audio, bout à bout.
+pub fn chunk_bounds(duration: f64, cuts: [f64]) -> Vec<(f64, f64)> {
+    let bounds = Vec.new<(f64, f64)>()
+    let start: f64 = 0.0
+    for cut in cuts {
+        bounds.push((start, cut))
+        start = cut
+    }
+    bounds.push((start, duration))
+    bounds
+}

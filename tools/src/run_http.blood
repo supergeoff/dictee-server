@@ -1,0 +1,84 @@
+/// Les appels HTTP des outils d'intégration, avec leurs propres délais.
+namespace tools
+
+pub struct RunReply {
+    pub status: u16
+    pub body: Vec<u8>
+    /// Le délai avant le premier octet, avant le repère demandé et avant la fin, en secondes.
+    pub first_s: Option<f64>
+    pub marked_s: Option<f64>
+    pub elapsed_s: f64
+}
+
+pub fn RunReply.text(r: RunReply) -> str {
+    std.text.from_utf8_lossy(r.body)
+}
+
+pub fn RunReply.excerpt(r: RunReply) -> str {
+    chars_prefix(r.text(), 200)
+}
+
+pub fn RunReply.json(r: RunReply) -> std.json.Value fails { RunFail } {
+    let .Some(value) = parse_json(r.text()) else { fail RunFail { message: "JSONDecodeError : la réponse n'est pas du JSON" } }
+    value
+}
+
+fn run_transport(error: http.ClientError) -> RunFail {
+    let kind = match error {
+        .Request { kind, .. } => match kind {
+            .Connect { .. } | .Dns { .. } | .Tls { .. } => "ConnectError",
+            .Timeout { .. } => "ReadTimeout",
+            .InvalidUrl { .. } => "UnsupportedProtocol",
+            _ => "ReadError",
+        },
+        .Response { .. } => "RemoteProtocolError",
+    }
+    RunFail { message: "$kind : $error" }
+}
+
+/// Envoie un appel et lit la réponse entière, quel que soit son statut. Chaque phase dure `timeout_s` au plus.
+/// Un corps vide part en `GET`, les autres en `POST`.
+pub fn run_request(
+    url: str, headers: Vec<(str, str)>, move body: Option<Vec<u8>>, timeout_s: u64, marker: str,
+) -> RunReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { RunFail } {
+    let start = std.sys.Clock.now()
+    let limit = timeout_s * 1000
+    let timeouts = http.ClientTimeout { connect_ms: 10_000, headers_ms: limit, total_ms: 0, idle_ms: limit }
+    let request = match move body {
+        .Some(data) => http.ClientRequest.post(url).with_bytes_body(move data),
+        .None => http.ClientRequest.get(url),
+    }
+    request = request.with_timeout(timeouts)
+    for header in headers {
+        request = match move try http.ClientRequest.with_header(move request, header.0, header.1) {
+            .Ok(r) => move r,
+            .Err(_) => fail RunFail { message: "LocalProtocolError : en-tête invalide : ${header.0}" },
+        }
+    }
+    let config = http.StreamConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 65536 }
+    let stream = match move try http.HttpStream.open(request, config) {
+        .Ok(s) => move s,
+        .Err(e) => fail run_transport(e),
+    }
+    defer http.HttpStream.close(move stream)
+    let reply = RunReply { status: stream.status(), body: [], first_s: .None, marked_s: .None, elapsed_s: 0.0 }
+    loop {
+        let chunk = match move try stream.next_chunk() {
+            .Ok(c) => move c,
+            .Err(e) => fail run_transport(e),
+        }
+        let .Some(data) = chunk else { break }
+        if data.is_empty() { continue }
+        if reply.first_s is .None { reply.first_s = .Some(run_since(start)) }
+        reply.body.append_copy(data)
+        if reply.marked_s is .None && !marker.is_empty() && run_has(reply.body, marker) {
+            reply.marked_s = .Some(run_since(start))
+        }
+    }
+    reply.elapsed_s = run_since(start)
+    reply
+}
+
+pub fn run_has(data: [u8], text: str) -> bool {
+    std.bytes.find(data, 0, data.len, std.bytes.of_str(text)) < data.len
+}

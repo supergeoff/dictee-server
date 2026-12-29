@@ -1,0 +1,12 @@
+> POST /v1/audio/transcriptions {stream=true, file=essai.wav 32044 octets}
+< 200
+< cache-control: no-cache
+< content-type: text/event-stream; charset=utf-8
+< transfer-encoding: chunked
+data: {"type": "transcript.text.delta", "delta": "Été <b> & \"c\" \\ d\ne\r\tf   \u0001  😀 /"}
+
+data: {"type": "transcript.text.done", "text": "Été <b> & \"c\" \\ d\ne\r\tf   \u0001  😀 /"}
+
+
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 32044 octets crc=3567774625]
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=1.0 engine_ms=<durée> llm_ms=- decision=- mismatch=0 status=200 task=-

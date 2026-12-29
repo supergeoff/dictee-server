@@ -1,0 +1,6 @@
+> POST /v1/audio/speech {"input": "é", "response_format": "pcm"}
+< 200
+< content-type: audio/pcm
+< transfer-encoding: chunked
+(pcm, 0 dixièmes de seconde)
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"é","voice":"Sofia","response_format":"pcm"}

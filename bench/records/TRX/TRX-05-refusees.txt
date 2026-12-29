@@ -1,0 +1,114 @@
+> POST /v1/audio/transcriptions {language=french, file=essai.wav 16044 octets}
+< 400
+< content-length: 172
+< content-type: application/json
+{"error":{"message":"Unsupported language 'french'. Send an ISO-639-1 code such as 'fr' or 'en', or 'auto'.","type":"invalid_request_error","param":"language","code":null}}
+> POST /v1/audio/transcriptions {language=f, file=essai.wav 16044 octets}
+< 400
+< content-length: 167
+< content-type: application/json
+{"error":{"message":"Unsupported language 'f'. Send an ISO-639-1 code such as 'fr' or 'en', or 'auto'.","type":"invalid_request_error","param":"language","code":null}}
+> POST /v1/audio/transcriptions {language=fra, file=essai.wav 16044 octets}
+< 400
+< content-length: 169
+< content-type: application/json
+{"error":{"message":"Unsupported language 'fra'. Send an ISO-639-1 code such as 'fr' or 'en', or 'auto'.","type":"invalid_request_error","param":"language","code":null}}
+> POST /v1/audio/transcriptions {language=fr_FR, file=essai.wav 16044 octets}
+< 400
+< content-length: 171
+< content-type: application/json
+{"error":{"message":"Unsupported language 'fr_FR'. Send an ISO-639-1 code such as 'fr' or 'en', or 'auto'.","type":"invalid_request_error","param":"language","code":null}}
+> POST /v1/audio/transcriptions {language=fr-FRA, file=essai.wav 16044 octets}
+< 400
+< content-length: 172
+< content-type: application/json
+{"error":{"message":"Unsupported language 'fr-FRA'. Send an ISO-639-1 code such as 'fr' or 'en', or 'auto'.","type":"invalid_request_error","param":"language","code":null}}
+> POST /v1/audio/transcriptions {language=fr-, file=essai.wav 16044 octets}
+< 400
+< content-length: 169
+< content-type: application/json
+{"error":{"message":"Unsupported language 'fr-'. Send an ISO-639-1 code such as 'fr' or 'en', or 'auto'.","type":"invalid_request_error","param":"language","code":null}}
+> POST /v1/audio/transcriptions {language=-fr, file=essai.wav 16044 octets}
+< 400
+< content-length: 169
+< content-type: application/json
+{"error":{"message":"Unsupported language '-fr'. Send an ISO-639-1 code such as 'fr' or 'en', or 'auto'.","type":"invalid_request_error","param":"language","code":null}}
+> POST /v1/audio/transcriptions {language=1f, file=essai.wav 16044 octets}
+< 400
+< content-length: 168
+< content-type: application/json
+{"error":{"message":"Unsupported language '1f'. Send an ISO-639-1 code such as 'fr' or 'en', or 'auto'.","type":"invalid_request_error","param":"language","code":null}}
+> POST /v1/audio/transcriptions {language=é, file=essai.wav 16044 octets}
+< 400
+< content-length: 168
+< content-type: application/json
+{"error":{"message":"Unsupported language 'é'. Send an ISO-639-1 code such as 'fr' or 'en', or 'auto'.","type":"invalid_request_error","param":"language","code":null}}
+> POST /v1/audio/transcriptions {language=fé, file=essai.wav 16044 octets}
+< 400
+< content-length: 169
+< content-type: application/json
+{"error":{"message":"Unsupported language 'fé'. Send an ISO-639-1 code such as 'fr' or 'en', or 'auto'.","type":"invalid_request_error","param":"language","code":null}}
+> POST /v1/audio/transcriptions {language=und, file=essai.wav 16044 octets}
+< 400
+< content-length: 169
+< content-type: application/json
+{"error":{"message":"Unsupported language 'und'. Send an ISO-639-1 code such as 'fr' or 'en', or 'auto'.","type":"invalid_request_error","param":"language","code":null}}
+> POST /v1/audio/transcriptions {language=UND, file=essai.wav 16044 octets}
+< 400
+< content-length: 169
+< content-type: application/json
+{"error":{"message":"Unsupported language 'UND'. Send an ISO-639-1 code such as 'fr' or 'en', or 'auto'.","type":"invalid_request_error","param":"language","code":null}}
+> POST /v1/audio/transcriptions {language=automatic, file=essai.wav 16044 octets}
+< 400
+< content-length: 175
+< content-type: application/json
+{"error":{"message":"Unsupported language 'automatic'. Send an ISO-639-1 code such as 'fr' or 'en', or 'auto'.","type":"invalid_request_error","param":"language","code":null}}
+> POST /v1/audio/transcriptions {language= fr, file=essai.wav 16044 octets}
+< 400
+< content-length: 169
+< content-type: application/json
+{"error":{"message":"Unsupported language ' fr'. Send an ISO-639-1 code such as 'fr' or 'en', or 'auto'.","type":"invalid_request_error","param":"language","code":null}}
+> POST /v1/audio/transcriptions {language=fr , file=essai.wav 16044 octets}
+< 400
+< content-length: 169
+< content-type: application/json
+{"error":{"message":"Unsupported language 'fr '. Send an ISO-639-1 code such as 'fr' or 'en', or 'auto'.","type":"invalid_request_error","param":"language","code":null}}
+> POST /v1/audio/transcriptions {language= auto, file=essai.wav 16044 octets}
+< 400
+< content-length: 171
+< content-type: application/json
+{"error":{"message":"Unsupported language ' auto'. Send an ISO-639-1 code such as 'fr' or 'en', or 'auto'.","type":"invalid_request_error","param":"language","code":null}}
+> POST /v1/audio/transcriptions {language=auto , file=essai.wav 16044 octets}
+< 400
+< content-length: 171
+< content-type: application/json
+{"error":{"message":"Unsupported language 'auto '. Send an ISO-639-1 code such as 'fr' or 'en', or 'auto'.","type":"invalid_request_error","param":"language","code":null}}
+> POST /v1/audio/transcriptions {language= , file=essai.wav 16044 octets}
+< 400
+< content-length: 167
+< content-type: application/json
+{"error":{"message":"Unsupported language ' '. Send an ISO-639-1 code such as 'fr' or 'en', or 'auto'.","type":"invalid_request_error","param":"language","code":null}}
+> POST /v1/audio/transcriptions {language=fr\n, file=essai.wav 16044 octets}
+< 400
+< content-length: 170
+< content-type: application/json
+{"error":{"message":"Unsupported language 'fr\n'. Send an ISO-639-1 code such as 'fr' or 'en', or 'auto'.","type":"invalid_request_error","param":"language","code":null}}
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-

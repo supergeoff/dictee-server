@@ -1,0 +1,7 @@
+> POST /v1/audio/transcriptions {model=dictee-diarize, file=3300 ms}
+< 200
+< content-length: 45
+< content-type: application/json
+{"text":"A : Bonjour à tous.\n\nB : Salut."}
+journal <date et heure> INFO dictee task=<trn 1> user=default mode=diarize audio_s=3.3 chunks=- starts=1 retries=0 engine_ms=<durée> llm_ms=- status=completed error=-
+journal <date et heure> INFO dictee user=default route=transcriptions model=dictee-diarize mode=diarize audio_s=3.3 engine_ms=- llm_ms=- decision=- mismatch=- status=200 task=<trn 1>

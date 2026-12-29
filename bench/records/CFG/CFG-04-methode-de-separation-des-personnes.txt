@@ -1,0 +1,6 @@
+> POST /v1/audio/transcriptions {model=dictee-diarize, file=1100 ms}
+< 200
+< content-length: 45
+< content-type: application/json
+{"text":"A : Bonjour à tous.\n\nB : Salut."}
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="diarize" = true] [name="diarize_method" = sortformer] [name="file"; filename="audio.wav" audio/wav 35244 octets crc=3342047383]

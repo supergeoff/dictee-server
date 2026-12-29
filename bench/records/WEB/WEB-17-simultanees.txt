@@ -1,0 +1,13 @@
+> GET /voice/preview?voice=John
+> GET /voice/preview?voice=john
+< 200
+< accept-ranges: bytes
+< content-type: audio/mpeg
+< vary: Cookie
+(son codec_name=mp3 sample_rate=24000 channels=1 format_name=mp3 durée=6 dixièmes)
+< 200
+< accept-ranges: bytes
+< content-type: audio/mpeg
+< vary: Cookie
+(son codec_name=mp3 sample_rate=24000 channels=1 format_name=mp3 durée=6 dixièmes)
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"Bonjour, voici la voix qui lira vos textes.","voice":"John","response_format":"pcm"}

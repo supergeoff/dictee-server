@@ -1,0 +1,43 @@
+/// Les tests de la réponse aux offres WebRTC. Le banc compare les réponses entières à celles de l'original (GAT-11).
+namespace gate
+
+const OFFER: str = "v=0\r\na=group:BUNDLE 0 1\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111 126\r\na=ice-pwd:secretdeloffre\r\na=mid:0\r\na=rtpmap:111 opus/48000/2\r\na=candidate:1 1 udp 1 192.0.2.10 5000 typ host\r\nm=application 9 DTLS/SCTP 5000\r\na=mid:1\r\n"
+
+test "la réponse reprend chaque section sans correspondant joignable (GAT-11)" {
+    provide { std.sys.Random.Live } {
+        let answer = sdp_answer(OFFER) ?? ""
+        assert answer.starts_with("v=0\r\n") && answer.ends_with("\r\n")
+        assert answer.contains("a=group:BUNDLE 0 1\r\n")
+        assert answer.contains("m=audio 9 UDP/TLS/RTP/SAVPF 111 126\r\n") && answer.contains("a=rtpmap:111 opus/48000/2\r\n")
+        assert !answer.contains("secretdeloffre") && !answer.contains("192.0.2.10")
+        assert answer != (sdp_answer(OFFER) ?? "")
+        assert sdp_answer("v=0\r\ns=-\r\n") is .None
+        for odd in ["m=", "m=\n", "m= ", "m=audio", "m=application", "m=é"] { assert sdp_answer(odd) is .Some(_) }
+    }
+}
+
+test "un formulaire coupé ou abîmé n'importe où ne fait jamais tomber le relais (GAT-11)" {
+    let kind = "multipart/form-data; boundary=\"l\\im\""
+    let whole = "avant\r\n--lim\r\nContent-Disposition: form-data; name=\"sdp\"\r\n\r\nm=audio\r\nfin\r\n--lim--\r\n"
+    let bytes = std.bytes.of_str(whole)
+    assert offer_of(kind, bytes) == .Some("m=audio\r\nfin")
+    let end = whole.find("--lim--") ?? 0
+    for n in 0..bytes.len() {
+        assert n >= end + 7 || offer_of(kind, bytes[0..n]) is .None
+        for wrong in [0u8, 10, 13, 34, 45, 58, 59, 61, 92, 195] {
+            let broken = bytes.clone()
+            broken[n] = wrong
+            let _ = offer_of(kind, broken)
+        }
+    }
+    for n in 0..kind.len() { let _ = offer_of(kind[0..n], bytes) }
+    for odd in ["multipart/form-data;", "multipart/form-data; boundary", "multipart/form-data;=;boundary=\"", "", ";"] {
+        assert offer_of(odd, bytes) is .None
+    }
+}
+
+test "un en-tête de partie démesuré est refusé aussitôt (GAT-11)" {
+    let long = std.text.join(Vec.filled(200_000, ";a=\"b"), "")
+    let body = "--l\r\nContent-Disposition: form-data; name=\"sdp\"$long\r\n\r\nm=audio\r\n--l--\r\n"
+    assert offer_of("multipart/form-data; boundary=l", std.bytes.of_str(body)) is .None
+}

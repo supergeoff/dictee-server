@@ -1,0 +1,6 @@
+> WS /v1/realtime?intent=transcription
+< 101
+« {"type":"session.created","event_id":"event_1","session":{"id":"<sess 1>","object":"realtime.transcription_session","type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"dictee","language":null},"turn_detection":null}}}}
+» clear en deux trames
+« {"type":"input_audio_buffer.cleared","event_id":"event_2"}
+journal <date et heure> INFO dictee route=realtime user=default audio_s=0.0 turns=0 status=closed

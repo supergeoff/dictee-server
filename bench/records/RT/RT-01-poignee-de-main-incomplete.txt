@@ -1,0 +1,12 @@
+> GET /v1/realtime?intent=transcription [Connection: Upgrade] [Upgrade: websocket] [Sec-WebSocket-Version: 13]
+< 400
+< content-length: 73
+< content-type: text/plain; charset=utf-8
+Failed to open a WebSocket connection: missing Sec-WebSocket-Key header.
+
+> GET /v1/realtime?intent=transcription [Connection: Upgrade] [Upgrade: websocket] [Sec-WebSocket-Version: 8] [Sec-WebSocket-Key: <jeton 1>==]
+< 400
+< content-length: 80
+< content-type: text/plain; charset=utf-8
+Failed to open a WebSocket connection: invalid Sec-WebSocket-Version header: 8.
+

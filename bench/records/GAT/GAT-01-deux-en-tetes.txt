@@ -1,0 +1,13 @@
+> GET / [faux, puis clé]
+< 401
+< content-length: 0
+> GET / [clé, puis faux]
+< 404
+< content-length: 0
+> GET / [nom en minuscules]
+< 404
+< content-length: 0
+> WS /v1/realtime [faux, puis clé]
+< 401
+< content-length: 0
+demandes reçues par le service : 0

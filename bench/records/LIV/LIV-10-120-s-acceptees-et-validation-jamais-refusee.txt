@@ -1,0 +1,16 @@
+> WS /v1/realtime?intent=transcription
+< 101
+« {"type":"session.created","event_id":"event_1","session":{"id":"<sess 1>","object":"realtime.transcription_session","type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"dictee","language":null},"turn_detection":null}}}}
+» {"type":"session.update","session":{"type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":8000}}}}}
+« {"type":"session.updated","event_id":"event_2","session":{"id":"<sess 1>","object":"realtime.transcription_session","type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":8000},"transcription":{"model":"dictee","language":null},"turn_detection":null}}}}
+» append silence 100000 ms à 8000 Hz
+» append silence 20000 ms à 8000 Hz
+« rien
+» {"type":"input_audio_buffer.commit"}
+« {"type":"input_audio_buffer.committed","event_id":"event_3","item_id":"item_1","previous_item_id":null}
+« {"type":"conversation.item.input_audio_transcription.completed","event_id":"event_4","item_id":"item_1","content_index":0,"transcript":"","usage":{"type":"duration","seconds":120.0}}
+» append silence 100000 ms à 8000 Hz
+» {"type":"input_audio_buffer.commit"}
+« {"type":"input_audio_buffer.committed","event_id":"event_5","item_id":"item_2","previous_item_id":"item_1"}
+« {"type":"conversation.item.input_audio_transcription.completed","event_id":"event_6","item_id":"item_2","content_index":0,"transcript":"","usage":{"type":"duration","seconds":100.0}}
+journal <date et heure> INFO dictee route=realtime user=default audio_s=220.0 turns=2 status=closed

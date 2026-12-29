@@ -1,0 +1,162 @@
+/// Types partagés entre les moteurs audio, la reformulation, le registre et les routes.
+namespace dictee
+
+@derive(std.Eq, std.Json)
+pub struct Word {
+    pub text: str
+    pub start: f64
+    pub end: f64
+    pub speaker: Option<str> = .None
+}
+
+/// Phrase finale d'une transcription.
+pub struct Final {
+    pub text: str
+    pub words: Vec<Word>
+}
+
+@derive(std.Eq, std.Json)
+pub struct Segment {
+    pub id: str
+    pub start: f64
+    pub end: f64
+    pub speaker: str
+    pub text: str
+}
+
+/// La transcription à rendre, dans le format que la requête demande.
+pub struct Transcript {
+    pub text: str
+    pub words: Vec<Word>
+    pub duration: f64
+    pub language: str
+    pub segments: Option<Vec<Segment>> = .None
+}
+
+@derive(Copy, std.Eq)
+pub enum Mode {
+    Raw,
+    Clean,
+    Diarize,
+}
+
+pub fn Mode.name(m: Mode) -> str {
+    match m {
+        .Raw => "raw",
+        .Clean => "clean",
+        .Diarize => "diarize",
+    }
+}
+
+pub fn mode_named(name: str) -> Option<Mode> {
+    match name {
+        "raw" => .Some(.Raw),
+        "clean" => .Some(.Clean),
+        "diarize" => .Some(.Diarize),
+        _ => .None,
+    }
+}
+
+/// Un terme du glossaire et les formes sous lesquelles il est parfois mal entendu.
+@derive(std.Eq, std.Json)
+pub struct GlossaryEntry {
+    pub term: str
+    pub heard_as: Vec<str> = []
+}
+
+/// Les réglages d'un compte, valeurs par défaut comprises.
+pub struct Profile {
+    pub glossary: Vec<GlossaryEntry> = []
+    pub instructions: str
+    pub voice: str
+}
+
+/// Réglages figés à la création d'une tâche : une reprise travaille avec eux, pas avec ceux du compte à ce moment.
+/// `language` est le code que le moteur reçoit ; `instructions` n'est rempli que pour `Mode.Clean`.
+pub struct TaskParams {
+    pub language: str
+    pub mode: Mode
+    pub glossary: Vec<GlossaryEntry>
+    pub instructions: Option<str>
+}
+
+/// Résultat d'une tâche sous sa forme neutre : le format de réponse se choisit à la lecture.
+@derive(std.Eq, std.Json)
+pub struct TaskResult {
+    pub text: str
+    pub words: Vec<Word>
+    pub segments: Option<Vec<Segment>>
+    pub duration: f64
+    pub language: str
+    pub cleaned: Option<str> = .None
+    pub decision: Option<str> = .None
+}
+
+/// Un morceau d'un fichier entier : sa tranche d'audio en secondes, son texte et ses mots, déjà décalés.
+pub struct Chunk {
+    pub idx: i64
+    pub start: f64
+    pub end: f64
+    pub text: str
+    pub words: Vec<Word>
+}
+
+/// Statuts d'une tâche, ceux du mode `background` d'OpenAI.
+@derive(Copy, std.Eq)
+pub enum Status {
+    Queued,
+    InProgress,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+pub fn Status.name(s: Status) -> str {
+    match s {
+        .Queued => "queued",
+        .InProgress => "in_progress",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+    }
+}
+
+pub fn status_named(name: str) -> Option<Status> {
+    match name {
+        "queued" => .Some(.Queued),
+        "in_progress" => .Some(.InProgress),
+        "completed" => .Some(.Completed),
+        "failed" => .Some(.Failed),
+        "cancelled" => .Some(.Cancelled),
+        _ => .None,
+    }
+}
+
+/// Vrai pour une tâche finie : réussie, en échec ou annulée.
+pub fn Status.is_final(s: Status) -> bool {
+    s == .Completed || s == .Failed || s == .Cancelled
+}
+
+/// Une tâche telle que la base la garde. `owner` vaut `None` pour le compte par défaut. Les dates sont des secondes
+/// Unix entières.
+pub struct Task {
+    pub id: str
+    pub owner: Option<i64>
+    pub model: str
+    pub params: TaskParams
+    pub response_format: str
+    pub granularities: Vec<str>
+    pub upload_sha256: str
+    pub status: Status
+    pub error_code: Option<str>
+    pub error_message: Option<str>
+    pub duration: f64
+    pub progress: f64
+    pub cuts: Option<Vec<f64>>
+    pub result: Option<TaskResult>
+    pub attempts: i64
+    pub created_at: i64
+    pub started_at: Option<i64>
+    pub completed_at: Option<i64>
+    pub expires_at: Option<i64>
+}

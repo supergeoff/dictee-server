@@ -1,0 +1,492 @@
+/// Les cas de la transcription (famille TRX), et les aides que les familles FMT et SSE partagent.
+namespace bench
+
+pub fn transcription_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if b.group("TRX", []) {
+        trx_models(mut b)
+        trx_clean_formats(mut b)
+        trx_formats(mut b)
+        trx_languages(mut b)
+        trx_tasks(mut b)
+        trx_prompt(mut b)
+        trx_texts(mut b)
+        trx_waiting(mut b)
+    }
+    if b.group("TRX", [("LONG_AUDIO_SECONDS", "5"), ("MAX_QUEUED_LONG", "1")]) { trx_long_lane(mut b) }
+    format_cases(mut b)
+    stream_cases(mut b)
+}
+
+/// Un son de `ms` millisecondes en WAV mono 16 kHz.
+pub fn tone_wav(ms: u64) -> Vec<u8> {
+    wav_of(triangle_pcm(16000, ms, 8000), 16000)
+}
+
+/// Un son propre à `name`, pour que deux cas d'un même groupe ne rejoignent jamais la même tâche.
+priv fn tone(name: str, ms: u64) -> Vec<u8> {
+    let amplitude = 1000 + (std.hash.crc32(std.bytes.of_str(name)).to_u64() % 28000).to_i64()
+    wav_of(triangle_pcm(16000, ms, amplitude), 16000)
+}
+
+/// Résume une valeur de champ pour l'enregistrement.
+priv fn shown_value(value: str) -> str {
+    if value.len() > 120 { return "(${value.len()} octets)" }
+    value.replace("\r", "\\r").replace("\n", "\\n")
+}
+
+/// Une requête de transcription : les champs `before`, le fichier s'il n'est pas vide, puis les champs `after`.
+priv fn transcribe_parts(
+    key: str, before: Vec<(str, str)>, filename: str, kind: str, sound: Vec<u8>, after: Vec<(str, str)>,
+) -> Req {
+    let form = Form.new()
+    let label = "{"
+    for f in before {
+        form = form.field(f.0, f.1)
+        label.push("${f.0}=${shown_value(f.1)}, ")
+    }
+    if !sound.is_empty() {
+        label.push("file=$filename ${sound.len()} octets")
+        form = form.file("file", filename, kind, sound)
+    } else {
+        label.push("sans fichier")
+    }
+    for f in after {
+        form = form.field(f.0, f.1)
+        label.push(", ${f.0}=${shown_value(f.1)}")
+    }
+    label.push("}")
+    post("/v1/audio/transcriptions").auth(key).form(move form, label)
+}
+
+priv fn transcribe(key: str, fields: Vec<(str, str)>, sound: Vec<u8>) -> Req {
+    transcribe_parts(key, fields, "essai.wav", "audio/wav", sound, [])
+}
+
+/// Note les requêtes reçues par le moteur et le LLM, puis les `lines` lignes de journal attendues.
+priv fn aftermath(mut b: Bench, lines: u64) needs { std.sys.Fs, std.sys.Clock } {
+    b.note_seen("asr")
+    b.note_seen("llm")
+    b.note_log("user=", lines)
+}
+
+/// Une transcription synchrone d'Anna, réussie (ligne de la tâche et ligne de la requête) ou refusée (une ligne).
+priv fn one(mut b: Bench, fields: Vec<(str, str)>, sound: Vec<u8>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let reply = b.ask(transcribe(ANNA_KEY, fields, sound))
+    let lines: u64 = if reply.status == 200 { 2 } else { 1 }
+    aftermath(mut b, lines)
+}
+
+/// Une requête refusée avant tout travail.
+priv fn refused(mut b: Bench, fields: Vec<(str, str)>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    b.http(transcribe(ANNA_KEY, fields, tone_wav(500)))
+}
+
+/// Un mot de la réponse du moteur ; les instants sont écrits tels quels en JSON.
+priv fn wd(text: str, start: str, end: str) -> str {
+    "{\"word\": ${std.json.encode(text)}, \"start\": $start, \"end\": $end}"
+}
+
+/// Un segment de la réponse du moteur ; `speaker` est la valeur JSON de la personne, vide sans personne.
+priv fn seg(speaker: str, words: Vec<str>) -> str {
+    let who = if speaker == "" { "" } else { "\"speaker\": $speaker, " }
+    "{$who\"words\": [${std.text.join(words, ", ")}]}"
+}
+
+/// La réponse du moteur : son texte entier et ses segments.
+priv fn said(text: str, segments: Vec<str>) -> Answer {
+    Answer.json("{\"text\": ${std.json.encode(text)}, \"segments\": [${std.text.join(segments, ", ")}]}")
+}
+
+/// La réponse enregistrée du vrai CrispASR pour un silence.
+priv fn silence_answer() -> Answer {
+    said("", [seg("", [])])
+}
+
+/// Fabrique avec ffmpeg un son dans un autre conteneur que le WAV.
+priv fn encoded(b: Bench, name: str, codec: str, ms: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let path = "${b.dir}/$name"
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = [
+        "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=${ms}ms:sample_rate=16000",
+        "-c:a", codec.clone(), "-flags", "+bitexact", "-fflags", "+bitexact", "-y", path.clone(),
+    ]
+    let _ = try std.sys.Process.run_status(cmd)
+    std.sys.Fs.read(path) ?? []
+}
+
+// TRX-01 : le nom de modèle et le format choisissent le traitement.
+priv fn trx_models(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("TRX-01/json") {
+        one(mut b, [("model", "cohere-transcribe")], tone("TRX-01/json", 3000))
+    }
+    if b.case("TRX-01/sans-modele") {
+        one(mut b, [], tone("TRX-01/sans-modele", 1100))
+    }
+    if b.case("TRX-01/dictee-diarize") {
+        one(mut b, [("model", "dictee-diarize")], tone("TRX-01/dictee-diarize", 1200))
+    }
+    if b.case("TRX-01/gpt-4o-transcribe-diarize") {
+        one(mut b, [("model", "gpt-4o-transcribe-diarize")], tone("TRX-01/gpt", 1300))
+    }
+    if b.case("TRX-01/dictee-clean") {
+        one(mut b, [("model", "dictee-clean")], tone("TRX-01/clean", 1400))
+    }
+    if b.case("TRX-01/casse-du-modele") {
+        one(mut b, [("model", "Dictee-Diarize")], tone("TRX-01/casse", 1500))
+    }
+    if b.case("TRX-01/diarized-json-force") {
+        one(mut b, [("model", "whisper-1"), ("response_format", "diarized_json")], tone("TRX-01/force", 1600))
+    }
+    if b.case("TRX-01/diarized-json-sur-clean") {
+        one(mut b, [("model", "dictee-clean"), ("response_format", "diarized_json")], tone("TRX-01/force2", 1700))
+    }
+    if b.case("TRX-01/mp3") {
+        let sound = encoded(b, "essai.mp3", "libmp3lame", 1800)
+        b.http(transcribe_parts(ANNA_KEY, [("model", "dictee")], "essai.mp3", "audio/mpeg", sound, []))
+        aftermath(mut b, 2)
+    }
+    if b.case("TRX-01/ogg-opus") {
+        let sound = encoded(b, "essai.ogg", "libopus", 1900)
+        b.http(transcribe_parts(ANNA_KEY, [("model", "dictee")], "essai.ogg", "audio/ogg", sound, []))
+        aftermath(mut b, 2)
+        b.name_converted("${b.dir}/essai.ogg")
+    }
+}
+
+// TRX-02 : `dictee-clean` ne reformule qu'en `json` et `text`.
+priv fn trx_clean_formats(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("TRX-02/json") {
+        one(mut b, [("model", "dictee-clean"), ("response_format", "json")], tone("TRX-02/json", 2000))
+    }
+    if b.case("TRX-02/text") {
+        one(mut b, [("model", "dictee-clean"), ("response_format", "text")], tone("TRX-02/text", 2100))
+    }
+    if b.case("TRX-02/srt") {
+        one(mut b, [("model", "dictee-clean"), ("response_format", "srt")], tone("TRX-02/srt", 2200))
+    }
+    if b.case("TRX-02/vtt") {
+        one(mut b, [("model", "dictee-clean"), ("response_format", "vtt")], tone("TRX-02/vtt", 2300))
+    }
+    if b.case("TRX-02/verbose-json") {
+        one(mut b, [("model", "dictee-clean"), ("response_format", "verbose_json")], tone("TRX-02/vj", 2400))
+    }
+}
+
+// TRX-03 : les formats acceptés, et la priorité de l'erreur de format parmi les autres.
+priv fn trx_formats(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("TRX-03/json-explicite") {
+        one(mut b, [("response_format", "json")], tone("TRX-03/json", 2500))
+    }
+    if b.case("TRX-03/vide-vaut-json") {
+        one(mut b, [("response_format", "")], tone("TRX-03/vide", 2600))
+    }
+    if b.case("TRX-03/format-inconnu") {
+        one(mut b, [("response_format", "xml")], tone_wav(500))
+    }
+    if b.case("TRX-03/casse") {
+        refused(mut b, [("response_format", "JSON")])
+        refused(mut b, [("response_format", " json")])
+        refused(mut b, [("response_format", "é'\"<>")])
+    }
+    if b.case("TRX-03/premier-champ-gagne") {
+        one(mut b, [("response_format", "text"), ("response_format", "xml")], tone("TRX-03/double", 2700))
+    }
+    if b.case("TRX-03/priorite-des-erreurs") {
+        refused(mut b, [("language", "french"), ("response_format", "xml"), ("stream", "oui")])
+        refused(mut b, [("response_format", "xml"), ("stream", "oui"), ("background", "oui")])
+        refused(mut b, [("stream", "oui"), ("background", "non"), ("prompt", "a\n".repeat(501))])
+        refused(mut b, [("stream", "true"), ("background", "true"), ("prompt", "a\n".repeat(501))])
+    }
+    if b.case("TRX-03/champs-autour-du-fichier") {
+        b.http(transcribe_parts(
+            ANNA_KEY, [("response_format", "xml")], "essai.wav", "audio/wav", tone_wav(500), [("language", "french")],
+        ))
+        b.http(transcribe_parts(
+            ANNA_KEY, [], "essai.wav", "audio/wav", tone_wav(500), [("language", "french"), ("response_format", "xml")],
+        ))
+        b.note_log("user=", 2)
+    }
+    if b.case("TRX-03/sans-fichier") {
+        b.http(transcribe(ANNA_KEY, [("response_format", "xml")], []))
+        b.http(transcribe(ANNA_KEY, [("response_format", "json")], []))
+        b.note_log("user=", 2)
+    }
+}
+
+/// Une transcription en `verbose_json`, qui montre la langue envoyée au moteur et celle que la réponse annonce.
+priv fn spoken(mut b: Bench, language: str, ms: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    one(mut b, [("language", language.clone()), ("response_format", "verbose_json")], tone("TRX-04/$language", ms))
+}
+
+// TRX-04 et TRX-05 : les langues acceptées et refusées.
+priv fn trx_languages(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("TRX-04/fr") { spoken(mut b, "fr", 1010) }
+    if b.case("TRX-04/majuscules") { spoken(mut b, "FR", 1020) }
+    if b.case("TRX-04/region") { spoken(mut b, "fr-FR", 1030) }
+    if b.case("TRX-04/region-casse-inverse") { spoken(mut b, "EN-gb", 1040) }
+    if b.case("TRX-04/code-inconnu-de-deux-lettres") { spoken(mut b, "zz", 1050) }
+    if b.case("TRX-04/absente") {
+        one(mut b, [("response_format", "verbose_json")], tone("TRX-04/absente", 1060))
+    }
+    if b.case("TRX-04/vide") { spoken(mut b, "", 1070) }
+    if b.case("TRX-04/auto") { spoken(mut b, "auto", 1080) }
+    if b.case("TRX-04/auto-majuscules") { spoken(mut b, "AuTo", 1090) }
+    if b.case("TRX-04/premier-champ-gagne") {
+        one(
+            mut b, [("language", "de"), ("language", "french"), ("response_format", "verbose_json")],
+            tone("TRX-04/double", 1095),
+        )
+    }
+    if b.case("TRX-05/refusees") {
+        for code in [
+            "french", "f", "fra", "fr_FR", "fr-FRA", "fr-", "-fr", "1f", "é", "fé", "und", "UND", "automatic",
+            " fr", "fr ", " auto", "auto ", " ", "fr\n",
+        ] {
+            refused(mut b, [("language", code.clone())])
+        }
+        b.note_seen("asr")
+        b.note_log("user=", 19)
+    }
+}
+
+// TRX-06 : sans `stream`, une tâche ; une réunion part en une seule fois avec les personnes.
+priv fn trx_tasks(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("TRX-06/brut-50s-en-morceaux") {
+        one(mut b, [("model", "dictee")], tone("TRX-06/brut", 50000))
+    }
+    if b.case("TRX-06/reunion-50s-en-une-fois") {
+        one(mut b, [("model", "dictee-diarize"), ("language", "fr")], tone("TRX-06/reunion", 50000))
+    }
+    if b.case("TRX-06/envoi-identique-rejoint") {
+        let sound = tone("TRX-06/identique", 1900)
+        b.http(transcribe(ANNA_KEY, [("model", "dictee")], sound.clone()))
+        b.http(transcribe(ANNA_KEY, [("model", "autre"), ("response_format", "srt")], sound))
+        aftermath(mut b, 3)
+    }
+}
+
+// TRX-07 et TRX-08 : le `prompt` complète le glossaire du compte.
+priv fn trx_prompt(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let heard = "Le némo tron parle à light LLM de kubernetaise et de paul duval."
+    if b.case("TRX-07/glossaire-et-prompt-brut") {
+        b.queue("asr", said(heard, []))
+        one(
+            mut b,
+            [("prompt", "Kubernetes (souvent entendu : kubernetaise)\nNemotron (often heard as: paul)\nPaul Duval")],
+            tone("TRX-07/brut", 1110),
+        )
+    }
+    if b.case("TRX-07/prompt-vers-la-reformulation") {
+        b.queue("asr", said(heard, []))
+        one(
+            mut b,
+            [
+                ("model", "dictee-clean"),
+                (
+                    "prompt",
+                    "Zeta\n# commentaire\nVoici une phrase de contexte qui est longue.\nAlpha.\nVraiment ?\nModel Context Protocol\nNode.js\nun deux trois quatre cinq\nun deux trois quatre cinq six\nZeta\nNemotron\nla passerelle (souvent entendu : autre)",
+                ),
+            ],
+            tone("TRX-07/clean", 1120),
+        )
+    }
+    if b.case("TRX-07/prompt-sans-glossaire-de-compte") {
+        b.queue("asr", said(heard, []))
+        b.http(transcribe(BOB_KEY, [("model", "dictee-clean"), ("prompt", "Kubernetes, Nemotron")], tone("TRX-07/bob", 1130)))
+        aftermath(mut b, 2)
+    }
+    if b.case("TRX-07/prompt-blanc") {
+        let sound = tone("TRX-07/blanc", 1140)
+        b.http(transcribe(ANNA_KEY, [], sound.clone()))
+        b.http(transcribe(ANNA_KEY, [("prompt", "  \n \t ")], sound.clone()))
+        b.http(transcribe(ANNA_KEY, [("prompt", "Ceci est une phrase de contexte assez longue.")], sound.clone()))
+        b.http(transcribe(ANNA_KEY, [("prompt", "Kubernetes")], sound))
+        aftermath(mut b, 6)
+    }
+    if b.case("TRX-08/bornes-incluses") {
+        one(mut b, [("prompt", "é".repeat(20000))], tone("TRX-08/car", 1150))
+        one(mut b, [("prompt", "a\n".repeat(500))], tone("TRX-08/lignes", 1160))
+    }
+    if b.case("TRX-08/trop-de-caracteres") {
+        one(mut b, [("prompt", "a".repeat(20001))], tone_wav(500))
+    }
+    if b.case("TRX-08/trop-de-lignes") {
+        refused(mut b, [("prompt", "${"a\n".repeat(500)}a")])
+    }
+    if b.case("TRX-08/autres-fins-de-ligne") {
+        // Python coupe aussi les lignes sur CR, tabulation verticale, saut de page et U+2028.
+        refused(mut b, [("prompt", "a\r".repeat(501))])
+        refused(mut b, [("prompt", "a\u{2028}".repeat(501))])
+        refused(mut b, [("prompt", "a\u{000c}".repeat(501))])
+        b.note_log("user=", 3)
+    }
+    if b.case("TRX-08/crlf-compte-une-ligne") {
+        one(mut b, [("prompt", "a\r\n".repeat(500))], tone("TRX-08/crlf", 1170))
+    }
+}
+
+/// Les trois réponses du moteur pour un audio de trois morceaux, dont celui du milieu est blanc.
+priv fn queue_three(mut b: Bench) {
+    b.queue("asr", said("  Bonjour à tous.  ", [seg("", [wd("Bonjour", "0.5", "1.0"), wd("tous.", "1.0", "1.5")])]))
+    b.queue("asr", said("   ", [seg("", [])]))
+    b.queue("asr", said("Salut.", [seg("", [wd("Salut.", "0.5", "1.0")])]))
+}
+
+/// Un silence envoyé avec ces champs ; la durée le distingue des autres cas.
+priv fn silent(mut b: Bench, fields: Vec<(str, str)>, ms: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    b.queue("asr", silence_answer())
+    one(mut b, fields, wav_of(triangle_pcm(16000, ms, 0), 16000))
+}
+
+// TRX-09 à TRX-13 : textes vides, personnes, granularités, silence et champs ignorés.
+priv fn trx_texts(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("TRX-09/morceau-vide") {
+        queue_three(mut b)
+        one(mut b, [("response_format", "verbose_json"), ("timestamp_granularities[]", "word")], tone("TRX-09", 100000))
+    }
+    if b.case("TRX-09/reunion-blancs") {
+        b.queue("asr", said("  Oui.  ", [seg("\"0\"", [wd("Oui.", "0.0", "0.5")])]))
+        one(mut b, [("model", "dictee-diarize")], tone("TRX-09/reunion", 1210))
+    }
+    if b.case("TRX-10/sans-personne") {
+        b.queue("asr", said("Un. Deux.", [seg("", [wd("Un.", "0.0", "0.5")]), seg("null", [wd("Deux.", "1.0", "1.5")])]))
+        one(mut b, [("response_format", "diarized_json")], tone("TRX-10", 1220))
+    }
+    if b.case("TRX-11/defaut") {
+        one(mut b, [("response_format", "verbose_json")], tone("TRX-11/defaut", 1310))
+    }
+    if b.case("TRX-11/word-crochets") {
+        one(mut b, [("response_format", "verbose_json"), ("timestamp_granularities[]", "word")], tone("TRX-11/c", 1320))
+    }
+    if b.case("TRX-11/word-sans-crochets") {
+        one(mut b, [("response_format", "verbose_json"), ("timestamp_granularities", "word")], tone("TRX-11/s", 1330))
+    }
+    if b.case("TRX-11/les-deux") {
+        one(
+            mut b,
+            [
+                ("response_format", "verbose_json"), ("timestamp_granularities[]", "word"),
+                ("timestamp_granularities", "segment"),
+            ],
+            tone("TRX-11/deux", 1340),
+        )
+    }
+    if b.case("TRX-11/valeur-inconnue") {
+        one(mut b, [("response_format", "verbose_json"), ("timestamp_granularities[]", "Word")], tone("TRX-11/i", 1350))
+    }
+    if b.case("TRX-12/json") { silent(mut b, [], 1360) }
+    if b.case("TRX-12/text") { silent(mut b, [("response_format", "text")], 1370) }
+    if b.case("TRX-12/srt") { silent(mut b, [("response_format", "srt")], 1380) }
+    if b.case("TRX-12/vtt") { silent(mut b, [("response_format", "vtt")], 1390) }
+    if b.case("TRX-12/verbose-json") {
+        silent(mut b, [("response_format", "verbose_json"), ("timestamp_granularities[]", "word"), ("timestamp_granularities[]", "segment")], 1400)
+    }
+    if b.case("TRX-12/diarized-json") { silent(mut b, [("response_format", "diarized_json")], 1410) }
+    if b.case("TRX-12/clean") { silent(mut b, [("model", "dictee-clean")], 1420) }
+    if b.case("TRX-12/diarize-json") { silent(mut b, [("model", "dictee-diarize")], 1430) }
+    if b.case("TRX-13/champs-ignores") {
+        one(
+            mut b,
+            [
+                ("chunking_strategy", "auto"), ("temperature", "0.7"), ("known_speaker_names[]", "Anna"),
+                ("known_speaker_references[]", "data:audio/wav;base64,AAAA"), ("include[]", "logprobs"),
+                ("inconnu", "x"),
+            ],
+            tone("TRX-13", 1440),
+        )
+    }
+}
+
+/// Envoie une transcription dont le moteur est retenu, raccroche, puis laisse la tâche finir.
+priv fn transcription_hang_up(mut b: Bench, move w: Wire)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    b.wait_seen("asr", 1)
+    w.close()
+    b.note("le client raccroche")
+    b.note_log("status=499", 1)
+    b.open_gate("moteur")
+    b.note_log("chunks=", 1)
+}
+
+// TRX-15 : client qui raccroche sans `stream`, et `background=true`.
+priv fn trx_waiting(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("TRX-15/client-qui-raccroche") {
+        b.queue("asr", Answer.held(said("Fini.", []), "moteur"))
+        let sound = tone("TRX-15/raccroche", 1510)
+        match move b.send(transcribe(ANNA_KEY, [], sound.clone())) {
+            .Some(w) => transcription_hang_up(mut b, move w),
+            .None => {},
+        }
+        // Le même envoi retrouve la tâche finie sans rappeler le moteur.
+        b.http(transcribe(ANNA_KEY, [], sound))
+        b.note_seen("asr")
+        b.note_log("route=transcriptions", 2)
+    }
+    if b.case("TRX-15/background") {
+        b.queue("asr", Answer.held(said("Fini.", []), "moteur"))
+        b.http(transcribe(ANNA_KEY, [("background", "TRUE")], tone("TRX-15/bg", 1520)))
+        b.note_log("route=transcriptions", 1)
+        b.wait_seen("asr", 1)
+        b.open_gate("moteur")
+        aftermath(mut b, 2)
+    }
+}
+
+/// Une longue tâche est retenue au moteur ; les autres envois montrent les règles de la file.
+priv fn fill_lane(mut b: Bench, move first: Wire)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    b.wait_seen("asr", 1)
+    b.note("-- une courte passe pendant la longue")
+    b.http(transcribe(ANNA_KEY, [], tone("TRX-14/courte", 2000)))
+    b.note("-- une seconde longue attend son tour")
+    b.http(transcribe(ANNA_KEY, [("background", "true")], tone("TRX-14/seconde", 7000)))
+    b.note("-- la troisième est refusée, sous toutes ses formes")
+    b.http(transcribe(ANNA_KEY, [], tone("TRX-14/troisieme", 8000)))
+    b.http(transcribe(BOB_KEY, [("background", "true")], tone("TRX-14/quatrieme", 9000)))
+    b.http(transcribe(ANNA_KEY, [("stream", "true")], tone("TRX-14/flux", 10000)))
+    b.note("moteur appelé ${b.seen("asr").len()} fois avant la libération")
+    b.open_gate("longue")
+    let _ = b.receive(move first, false)
+    b.note_log("chunks=", 3)
+    b.note_seen("asr")
+    b.note_log("route=transcriptions", 6)
+}
+
+priv fn trx_long_lane(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("TRX-14/file-des-longues") {
+        b.queue("asr", Answer.held(said("Première.", []), "longue"))
+        match move b.send(transcribe(ANNA_KEY, [], tone("TRX-14/premiere", 6000))) {
+            .Some(w) => fill_lane(mut b, move w),
+            .None => {},
+        }
+    }
+    if b.case("TRX-14/seuil-exclu") {
+        // Un audio de la durée exacte du seuil n'est pas long : il passe à côté de la longue retenue.
+        b.queue("asr", Answer.held(said("Première.", []), "longue"))
+        match move b.send(transcribe(ANNA_KEY, [], tone("TRX-14/seuil-a", 6100))) {
+            .Some(w) => {
+                b.wait_seen("asr", 1)
+                b.http(transcribe(ANNA_KEY, [], tone("TRX-14/seuil-b", 5000)))
+                b.open_gate("longue")
+                let _ = b.receive(move w, false)
+            },
+            .None => {},
+        }
+        b.note_seen("asr")
+        b.note_log("chunks=", 2)
+    }
+}

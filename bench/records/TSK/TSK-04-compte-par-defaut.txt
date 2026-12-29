@@ -1,0 +1,27 @@
+> POST /v1/audio/transcriptions {background=true, file=4200 ms}
+< 200
+< content-length: 223
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"queued","model":"","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":4.2,"progress":0.0,"error":null,"output":null}
+> GET /v1/audio/transcriptions/<trn 1>
+< 200
+< content-length: 268
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"completed","model":"","created_at":<instant>,"completed_at":<instant>,"expires_at":<instant>,"duration":4.2,"progress":1.0,"error":null,"output":{"text":"Bonjour à tous. Salut."}}
+> GET /v1/audio/transcriptions/<trn 1>
+< 404
+< content-length: 156
+< content-type: application/json
+{"error":{"message":"No transcription task found with id '<trn 1>'.","type":"invalid_request_error","param":null,"code":"not_found"}}
+> GET /v1/audio/transcriptions/<trn 1> [X-OpenWebUI-User-Email: inconnu@exemple.test]
+< 200
+< content-length: 268
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"completed","model":"","created_at":<instant>,"completed_at":<instant>,"expires_at":<instant>,"duration":4.2,"progress":1.0,"error":null,"output":{"text":"Bonjour à tous. Salut."}}
+> GET /v1/audio/transcriptions/<trn 1> [X-OpenWebUI-User-Email: anna@exemple.test]
+< 404
+< content-length: 156
+< content-type: application/json
+{"error":{"message":"No transcription task found with id '<trn 1>'.","type":"invalid_request_error","param":null,"code":"not_found"}}
+base tâche : NULL
+journal <date et heure> INFO dictee task=<trn 1> user=default mode=raw audio_s=4.2 chunks=1 starts=1 retries=0 engine_ms=<durée> llm_ms=- status=completed error=-

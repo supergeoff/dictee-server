@@ -1,0 +1,81 @@
+> POST /v1/realtime/calls [sdp=v%3D0%0D%0Am%3Daudio+9+RTP%2FAVP+0%0D%0Aa%3Dmid%3Aa&session=%7B%7D]
+< 200
+< content-length: 439
+< content-type: application/sdp; charset=utf-8
+v=0
+o=- 0 0 IN IP4 127.0.0.1
+s=-
+t=0 0
+a=group:BUNDLE a
+a=msid-semantic: WMS
+m=audio 9 RTP/AVP 0
+c=IN IP4 127.0.0.1
+a=rtcp:9 IN IP4 127.0.0.1
+a=candidate:1 1 udp 2113937151 127.0.0.1 9 typ host
+a=ice-ufrag:<8 caractères, lettres et chiffres>
+a=ice-pwd:<22 caractères, lettres et chiffres>
+a=ice-options:trickle
+a=fingerprint:<103 caractères, majuscules : true, empreinte 1>
+a=setup:active
+a=mid:a
+a=recvonly
+
+> POST /v1/realtime/calls [session=1&sdp=m%3Daudio&sdp=x<fin de ligne>]
+< 200
+< content-length: 429
+< content-type: application/sdp; charset=utf-8
+v=0
+o=- 0 0 IN IP4 127.0.0.1
+s=-
+t=0 0
+a=group:BUNDLE 1
+a=msid-semantic: WMS
+m=audio 9
+c=IN IP4 127.0.0.1
+a=rtcp:9 IN IP4 127.0.0.1
+a=candidate:1 1 udp 2113937151 127.0.0.1 9 typ host
+a=ice-ufrag:<8 caractères, lettres et chiffres>
+a=ice-pwd:<22 caractères, lettres et chiffres>
+a=ice-options:trickle
+a=fingerprint:<103 caractères, majuscules : true, empreinte 1>
+a=setup:active
+a=mid:1
+a=recvonly
+
+> POST /v1/realtime/calls [sdp=m%3Daudio+9+x+%25+%zz+%E9+%]
+< 200
+< content-length: 443
+< content-type: application/sdp; charset=utf-8
+v=0
+o=- 0 0 IN IP4 127.0.0.1
+s=-
+t=0 0
+a=group:BUNDLE 1
+a=msid-semantic: WMS
+m=audio 9 x % %zz � %
+c=IN IP4 127.0.0.1
+a=rtcp:9 IN IP4 127.0.0.1
+a=candidate:1 1 udp 2113937151 127.0.0.1 9 typ host
+a=ice-ufrag:<8 caractères, lettres et chiffres>
+a=ice-pwd:<22 caractères, lettres et chiffres>
+a=ice-options:trickle
+a=fingerprint:<103 caractères, majuscules : true, empreinte 1>
+a=setup:active
+a=mid:1
+a=recvonly
+
+> POST /v1/realtime/calls [sdp=v%3D0]
+< 400
+< content-length: 0
+> POST /v1/realtime/calls [sdp=]
+< 400
+< content-length: 0
+> POST /v1/realtime/calls [sdp]
+< 400
+< content-length: 0
+> POST /v1/realtime/calls []
+< 400
+< content-length: 0
+> POST /v1/realtime/calls [autre=m%3Daudio]
+< 400
+< content-length: 0

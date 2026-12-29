@@ -1,0 +1,11 @@
+> POST /v1/audio/transcriptions {model=dictee-clean, stream=true, file=1400 ms}
+< 200
+< cache-control: no-cache
+< content-type: text/event-stream; charset=utf-8
+< transfer-encoding: chunked
+data: {"type": "transcript.text.delta", "delta": "un deux trois"}
+
+data: {"type": "transcript.text.done", "text": "un deux trois"}
+
+
+journal <date et heure> INFO dictee user=2 route=transcriptions model=dictee-clean mode=clean audio_s=1.4 engine_ms=<durée> llm_ms=<durée> decision=short mismatch=- status=200 task=-

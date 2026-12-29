@@ -1,0 +1,578 @@
+/// La page de configuration : connexion par le fournisseur d'identité, clés d'API, glossaire, consignes et voix de chacun, avec leurs
+/// fichiers fixes.
+///
+/// Chaque `POST` vérifie la session puis le jeton anti-CSRF avant d'agir. Une réponse qui a lu la session porte
+/// `vary: Cookie`, et le cookie ne change que si la session change.
+namespace dictee
+
+/// Le texte fixe de l'aperçu d'une voix.
+pub const PREVIEW_TEXT: str = "Bonjour, voici la voix qui lira vos textes."
+const MAX_INSTRUCTIONS_CHARS: u64 = 20_000
+const MAX_LABEL_CHARS: u64 = 100
+const MAX_FORM_BYTES: u64 = 256 * 1024
+/// Au-delà, joserfc et python-multipart refusent le formulaire.
+const MAX_FORM_FIELDS: u64 = 1000
+
+/// La page charge htmx et son envoi partiel ; tout le reste vient de dictee ou est refusé.
+const CSP: str = "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; img-src 'self'; font-src 'self'; media-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+const LOGIN_FAILED: str = "La connexion avec le fournisseur d'identité a échoué."
+
+/// Tout ce qu'une page peut appeler, en plus des comptes.
+pub bundle WebCalls = {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process,
+    std.sys.Stdio, http.HostLookup, std.tasks.Tasks, Accounts, Synthesizer, WebCache,
+}
+
+/// Une adresse de la page.
+@derive(Copy)
+pub enum Page {
+    Index,
+    Login,
+    Callback,
+    Logout,
+    CreateKey,
+    RevokeKey,
+    Settings,
+    ResetInstructions,
+    Preview,
+    Asset(Asset),
+}
+
+@derive(Copy)
+pub enum Asset {
+    Icon,
+    TouchIcon,
+    Font,
+    Htmx,
+}
+
+/// La page d'un chemin et la méthode qu'elle accepte ; `GET` accepte aussi `HEAD`.
+pub fn page_of(path: str) -> Option<(Page, str)> {
+    match path {
+        "/" => .Some((.Index, "GET")),
+        "/login" => .Some((.Login, "GET")),
+        "/auth/callback" => .Some((.Callback, "GET")),
+        "/logout" => .Some((.Logout, "POST")),
+        "/keys" => .Some((.CreateKey, "POST")),
+        "/settings" => .Some((.Settings, "POST")),
+        "/settings/reset-instructions" => .Some((.ResetInstructions, "POST")),
+        "/voice/preview" => .Some((.Preview, "GET")),
+        "/icon.svg" => .Some((.Asset(.Icon), "GET")),
+        "/apple-touch-icon.png" => .Some((.Asset(.TouchIcon), "GET")),
+        "/fonts/Figtree-Variable.ttf" => .Some((.Asset(.Font), "GET")),
+        "/htmx.min.js" => .Some((.Asset(.Htmx), "GET")),
+        _ => if revoked_key(path) is .Some(_) { .Some((.RevokeKey, "POST")) } else { .None },
+    }
+}
+
+/// Le numéro de clé, en chiffres, d'un chemin `/keys/<numéro>/revoke`.
+fn revoked_key(path: str) -> Option<str> {
+    if !path.starts_with("/keys/") || !path.ends_with("/revoke") || path.len() <= 13 { return .None }
+    let id: str = path[6..path.len() - 7].clone()
+    for i in 0..id.len() {
+        if id.byte(i) < '0' || id.byte(i) > '9' { return .None }
+    }
+    .Some(id)
+}
+
+/// Pourquoi une page est refusée : le statut, la phrase et le lien qu'elle propose.
+struct Denied {
+    status: u16
+    message: str
+    /// Vrai pour le lien vers la connexion, faux pour le retour à la page de configuration.
+    login: bool
+}
+
+fn denied(status: u16, message: str) -> Denied {
+    Denied { status, message: message.clone(), login: false }
+}
+
+fn denied_to_login(status: u16, message: str) -> Denied {
+    Denied { status, message: message.clone(), login: true }
+}
+
+/// Répond à une requête d'une adresse de la page, avec la méthode qu'elle accepte.
+pub fn web_reply(mut c: Conn, r: Request, page: Page, settings: Settings) -> Reply
+    needs { WebCalls } fails { Gone } {
+    let session = Session.read(r.header("cookie") ?? "", settings.session_secret, now_unix())
+    let reply = try { route(mut c, r, page, settings, mut session)? } catch {
+        Denied { status, message, login } => {
+            let link = if login { "/login" } else { "/" }
+            let text = if login { "Se connecter" } else { "Retour à la page de configuration" }
+            page_reply(status, message_page(message, link, text))
+        },
+        ApiError { status, message, kind, code, param } => json_reply(status, envelope(message, kind, param, code)),
+        StoreError { .. } => unexpected_error("OperationalError").reply(),
+        Gone { .. } => fail Gone {},
+    }
+    if session.touched { reply.headers.push(("vary", "Cookie")) }
+    if session.set_cookie(settings.session_secret, now_unix()) is .Some(cookie) {
+        reply.headers.push(("set-cookie", cookie))
+    }
+    reply
+}
+
+fn route(mut c: Conn, r: Request, page: Page, settings: Settings, mut session: Session) -> Reply
+    needs { WebCalls } fails { Denied, ApiError, StoreError, Gone } {
+    match page {
+        .Index => {
+            let .Some(user) = session_user(mut session)? else { return redirect(302, "/login") }
+            render_index(r, settings, mut session, user, .None)?
+        },
+        .Login => login(settings, mut session)?,
+        .Callback => callback(r, settings, mut session)?,
+        .Logout => {
+            let _ = read_post(mut c, r, mut session)?
+            session.clear()
+            page_reply(200, message_page("Vous êtes déconnecté de dictee.", "/login", "Se connecter"))
+        },
+        .CreateKey => {
+            let (user, fields) = read_post(mut c, r, mut session)?
+            let label = clean_field(last_value(fields, "label") ?? "")
+            let length = py_len(label)
+            if length < 1 || length > MAX_LABEL_CHARS {
+                fail denied(400, "Le libellé de la clé compte de 1 à $MAX_LABEL_CHARS caractères.")
+            }
+            let key = Accounts.create_key(user, label)?
+            render_index(r, settings, mut session, user, .Some(key))?
+        },
+        .RevokeKey => {
+            let (user, _fields) = read_post(mut c, r, mut session)?
+            // Un numéro trop grand pour la base n'est celui d'aucune clé.
+            let number: Option<i64> = py_int(revoked_key(r.path) ?? "")
+            let revoked = match number {
+                .Some(id) => Accounts.revoke_key(user, id)?,
+                .None => false,
+            }
+            if !revoked { fail denied(404, "Cette clé n'existe pas ou est déjà révoquée.") }
+            redirect(303, "/?saved=1")
+        },
+        .Settings => save_settings(mut c, r, settings, mut session)?,
+        .ResetInstructions => {
+            let (user, _fields) = read_post(mut c, r, mut session)?
+            Accounts.save_settings(user, .None, .Some(""), .None)?
+            redirect(303, "/?saved=1")
+        },
+        .Preview => preview(r, mut session)?,
+        .Asset(asset) => asset_reply(asset),
+    }
+}
+
+fn redirect(status: u16, location: str) -> Reply {
+    Reply { status, headers: [("location", location.clone())] }
+}
+
+fn page_reply(status: u16, html: str) -> Reply {
+    let reply = text_reply(status, "text/html; charset=utf-8", html)
+    reply.headers.push(("content-security-policy", CSP.clone()))
+    reply.headers.push(("cache-control", "no-store"))
+    reply
+}
+
+/// Les octets d'un fichier embarqué.
+pub fn web_asset_bytes(encoded: str) -> Vec<u8> {
+    let decoded: Option<Vec<u8>> = try std.enc.base64_decode_vec(encoded, .Standard)
+    decoded ?? []
+}
+
+/// Le texte d'un fichier embarqué.
+pub fn web_asset_text(encoded: str) -> str {
+    std.text.from_utf8_lossy(web_asset_bytes(encoded))
+}
+
+fn asset_reply(asset: Asset) -> Reply {
+    let (media, encoded) = match asset {
+        .Icon => ("image/svg+xml", ICON_SVG),
+        .TouchIcon => ("image/png", TOUCH_ICON_PNG),
+        .Font => ("font/ttf", FIGTREE_TTF),
+        .Htmx => ("text/javascript; charset=utf-8", HTMX_JS),
+    }
+    Reply {
+        status: 200,
+        headers: [("content-type", media.clone()), ("cache-control", "public, max-age=86400")],
+        body: web_asset_bytes(encoded),
+    }
+}
+
+/// Compte de la session, ou `None` sans session.
+///
+/// La session porte le numéro du compte et le `sub` le fournisseur d'identité de la connexion. Si le compte n'existe plus, si son numéro
+/// appartient à un autre `sub` ou si la session ne dit pas le sien, elle est vidée et traitée comme absente.
+fn session_user(mut session: Session) -> Option<i64> needs { Accounts } fails { StoreError } {
+    let user: i64 = match session.get("user_id") {
+        .Some(.Int(id)) => id,
+        _ => return .None,
+    }
+    let sub = session.text("sub")
+    if sub is .Some(claimed) && Accounts.user_sub(user)? is .Some(stored) && stored == claimed { return .Some(user) }
+    session.clear()
+    .None
+}
+
+/// Le compte et les champs textuels d'un `POST` : 403 sans session ou sans jeton anti-CSRF valide. Sans session, le corps
+/// n'est pas lu, et un corps trop grand est refusé sur la foi de `Content-Length` avant d'en lire un octet.
+fn read_post(mut c: Conn, r: Request, mut session: Session) -> (i64, Vec<(str, str)>)
+    needs { Accounts, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Denied, StoreError, Gone } {
+    let user = session_user(mut session)?
+    let expired = "Votre session a expiré. Connectez-vous de nouveau."
+    let .Some(id) = user else { fail denied_to_login(403, expired) }
+    let .Some(expected) = session.text("csrf") else { fail denied_to_login(403, expired) }
+    let too_big = "Le formulaire est trop volumineux."
+    if r.content_length > MAX_FORM_BYTES { fail denied(413, too_big) }
+    let .Some(body) = c.whole_body(MAX_FORM_BYTES)? else { fail denied(413, too_big) }
+    let .Some(fields) = form_fields(r.header("content-type") ?? "", body) else {
+        fail denied(400, "Le formulaire n'a pas pu être lu.")
+    }
+    if !std.crypto.ct_eq(last_value(fields, "csrf") ?? "", expected) {
+        fail denied(403, "Le formulaire a expiré. Rechargez la page et recommencez.")
+    }
+    (id, fields)
+}
+
+/// Les champs textuels d'un formulaire, comme Starlette les lit ; `None` s'il est illisible. Un champ répété garde sa
+/// dernière valeur, et un fichier du même nom l'efface. Un autre type de corps ne porte aucun champ.
+pub fn form_fields(content_type: str, body: Vec<u8>) -> Option<Vec<(str, str)>> {
+    let kind = py_strip(std.text.split(content_type, ";")[0])
+    if std.text.eq_ignore_ascii_case(kind, "application/x-www-form-urlencoded") { return urlencoded_fields(body) }
+    if !std.text.eq_ignore_ascii_case(kind, "multipart/form-data") { return .Some([]) }
+    multipart_fields(content_type, body)
+}
+
+fn urlencoded_fields(body: Vec<u8>) -> Option<Vec<(str, str)>> {
+    // Python lit les octets en latin-1 puis décode les `%XX` : un octet hors ASCII envoyé tel quel reste un caractère.
+    let text = ""
+    for b in body { text.push_scalar(b.to_u32()) }
+    let fields = form_pairs(text)
+    if fields.len() > MAX_FORM_FIELDS { return .None }
+    .Some(fields)
+}
+
+fn multipart_fields(content_type: str, body: Vec<u8>) -> Option<Vec<(str, str)>> {
+    let boundary = form_boundary(content_type)?
+    let parts = Multipart.new(boundary)
+    parts.rx.push_bytes(body)
+    let fields: Vec<(str, str)> = []
+    let data: Vec<u8> = []
+    let name = ""
+    let is_file = false
+    let count: u64 = 0
+    loop {
+        let got: Option<Piece> = try parts.next()
+        match got? {
+            .More => break,
+            .Part { name: field, is_file: file } => {
+                count += 1
+                if field.is_empty() || count > MAX_FORM_FIELDS + 1 { return .None }
+                name = field.clone()
+                is_file = file
+                data = []
+            },
+            .Data(bytes) => data.append_move(bytes.clone()),
+            .PartEnd => {
+                let kept: Vec<(str, str)> = []
+                for i in 0..fields.len() {
+                    if fields[i].0 != name { kept.push((fields[i].0.clone(), fields[i].1.clone())) }
+                }
+                fields = kept
+                if !is_file { fields.push((name.clone(), std.text.from_utf8_lossy(data))) }
+            },
+            .NextPart => {},
+        }
+    }
+    .Some(fields)
+}
+
+/// Texte d'un formulaire : sauts de ligne `\n` et sans espace de bord, comme on le compare et le range.
+fn clean_field(text: str) -> str {
+    py_strip(text.replace("\r\n", "\n"))
+}
+
+fn public_url(settings: Settings) -> str {
+    trim_slashes(settings.public_url)
+}
+
+fn render_index(r: Request, settings: Settings, mut session: Session, user: i64, new_key: Option<str>) -> Reply
+    needs { Accounts, Synthesizer, WebCache, std.sys.Stdio, std.sys.Clock } fails { StoreError } {
+    let stored = Accounts.settings_of(user)?
+    let glossary = stored.glossary.clone()
+    let profile = effective_profile(stored, settings.default_voice)
+    let voices: Vec<str> = []
+    // La page reste utile sans la liste des voix : clés, glossaire et consignes ne dépendent pas du moteur.
+    match move try list_voices() {
+        .Ok(found) => voices = found,
+        .Err(e) => warning("voices unavailable class=${e.class_name()}"),
+    }
+    let current_voice = resolve_voice(profile.voice, "", voices, settings.default_voice)
+    let index = Index {
+        csrf: session.text("csrf") ?? "",
+        api_url: "${public_url(settings)}/v1",
+        keys: Accounts.list_keys(user)?,
+        new_key: new_key.clone(),
+        glossary,
+        instructions: profile.instructions.clone(),
+        voices,
+        current_voice,
+        saved: last_value(r.query_pairs(), "saved") is .Some(value) && value == "1",
+    }
+    page_reply(200, index_page(index))
+}
+
+fn login(settings: Settings, mut session: Session) -> Reply needs { WebCalls } fails { Denied } {
+    let redirect_uri = "${public_url(settings)}/auth/callback"
+    match move try begin_login(mut session, settings, redirect_uri) {
+        .Ok(url) => redirect(302, url),
+        .Err(e) => {
+            warning("login unavailable class=${e.class}")
+            fail denied_to_login(502, "Le service de connexion ne répond pas. Réessayez dans un instant.")
+        },
+    }
+}
+
+/// Refuse une connexion dont l'échange avec le fournisseur d'identité a échoué ; seule la classe du refus est journalisée.
+fn login_failed(e: Refused) -> Denied needs { std.sys.Stdio, std.sys.Clock } {
+    warning("login refused class=${e.class}")
+    denied_to_login(400, LOGIN_FAILED)
+}
+
+/// `(sub, email, nom)` d'un `userinfo`, ou `None` s'il manque le `sub` ou l'email ; l'email tient lieu de nom.
+fn identity_of(claims: Option<J>) -> Option<(str, str, str)> {
+    let found = claims?
+    let sub = claim_text(found, "sub")?
+    let email = claim_text(found, "email")?
+    if py_strip(sub).is_empty() || py_strip(email).is_empty() { return .None }
+    let name = claim_text(found, "name") ?? ""
+    let shown = if py_strip(name).is_empty() { email.clone() } else { name }
+    .Some((sub, email, shown))
+}
+
+/// Retour du fournisseur d'identité : ouvre une session pour le compte, créé au premier passage.
+///
+/// Le jeton d'identité dit qui se connecte ; s'il ne porte pas le `sub` ou l'email, le point `userinfo` les donne. Un
+/// email déjà pris par un autre compte refuse la connexion : rattacher le compte existant au nouvel identifiant
+/// laisserait quiconque met l'email d'un autre dans le fournisseur d'identité prendre sa place.
+fn callback(r: Request, settings: Settings, mut session: Session) -> Reply
+    needs { WebCalls } fails { Denied, StoreError } {
+    let exchange = match move try finish_login(mut session, settings, r.query_pairs()) {
+        .Ok(done) => done,
+        .Err(e) => fail login_failed(e),
+    }
+    let identity = identity_of(exchange.claims.clone())
+    if identity is .None {
+        let info = match move try fetch_userinfo(settings, exchange.token.clone()) {
+            .Ok(found) => found,
+            .Err(e) => fail login_failed(e),
+        }
+        identity = identity_of(.Some(info))
+        // Les valeurs de `userinfo` ne valent que pour le `sub` du jeton d'identité (OpenID Connect Core, 5.3.2).
+        if identity is .Some(found) && exchange.claims is .Some(claims) && claim_text(claims, "sub") is .Some(known)
+            && known != found.0 {
+            warning("login refused reason=userinfo_subject_mismatch")
+            fail denied_to_login(400, LOGIN_FAILED)
+        }
+    }
+    let .Some((sub, email, name)) = identity else {
+        fail denied_to_login(400, "le fournisseur d'identité n'a pas transmis l'identifiant ou l'email du compte.")
+    }
+    let user = match move try Accounts.upsert_user(sub, email, name) {
+        .Ok(id) => id,
+        .Err(e) => {
+            // La base refuse un email qu'un autre compte porte déjà ; toute autre panne reste une erreur.
+            if Accounts.user_by_email(email)? is .Some(other) && (Accounts.user_sub(other)? ?? "") != sub {
+                fail denied_to_login(409, "Un autre compte utilise déjà cet email. Adressez-vous à l'administrateur.")
+            }
+            fail e
+        },
+    }
+    // La session est vidée avant d'être remplie : un cookie déposé avant la connexion ne devient pas celui du compte.
+    session.clear()
+    session.set("user_id", .Int(user))
+    session.set("sub", .Str(sub))
+    let .Ok(secret) = try std.sys.Random.bytes(32) else { fail login_failed(Refused { class: "OSError" }) }
+    session.set("csrf", .Str(std.enc.base64_str(secret, .UrlNoPad)))
+    info("login user=$user")
+    redirect(303, "/")
+}
+
+/// Enregistre les champs reçus, parmi `glossary`, `instructions` et `voice` ; un champ absent garde sa valeur. Tout est
+/// validé avant d'enregistrer quoi que ce soit, et un formulaire qui n'en porte aucun est refusé.
+fn save_settings(mut c: Conn, r: Request, settings: Settings, mut session: Session) -> Reply
+    needs { WebCalls } fails { Denied, StoreError, Gone } {
+    let (user, fields) = read_post(mut c, r, mut session)?
+    let glossary: Option<str> = .None
+    if last_value(fields, "glossary") is .Some(text) {
+        let cleaned = clean_field(text)
+        if glossary_too_large(cleaned) {
+            fail denied(400, "Le glossaire est limité à $MAX_GLOSSARY_CHARS caractères et à $MAX_GLOSSARY_LINES lignes.")
+        }
+        glossary = .Some(cleaned)
+    }
+    let instructions: Option<str> = .None
+    if last_value(fields, "instructions") is .Some(text) {
+        let cleaned = clean_field(text)
+        if py_len(cleaned) > MAX_INSTRUCTIONS_CHARS {
+            fail denied(400, "Les consignes sont limitées à $MAX_INSTRUCTIONS_CHARS caractères.")
+        }
+        // Les consignes qui égalent celles par défaut sont rangées vides.
+        instructions = .Some(if cleaned == DEFAULT_INSTRUCTIONS { "" } else { cleaned })
+    }
+    let voice: Option<str> = .None
+    if last_value(fields, "voice") is .Some(name) {
+        voice = match move try known_voice(name) {
+            .Ok(found) => .Some(found),
+            .Err(e) => {
+                if e is .Voices(cause) {
+                    warning("voices unavailable class=${cause.class_name()}")
+                    fail denied(502, "Le moteur vocal ne répond pas, la liste des voix est indisponible. Rien n'a été enregistré.")
+                }
+                fail denied(400, "Cette voix n'existe pas.")
+            },
+        }
+    }
+    if glossary is .None && instructions is .None && voice is .None {
+        fail denied(400, "Aucune modification : le formulaire ne contient ni glossaire, ni consignes, ni voix.")
+    }
+    Accounts.save_settings(user, glossary, instructions, voice)?
+    redirect(303, "/?saved=1")
+}
+
+/// Pourquoi un nom de voix n'est pas pris : la liste manque, ou le moteur ne le propose pas.
+@derive(Copy)
+enum VoiceError {
+    Voices(EngineError),
+    Unknown,
+}
+
+/// La voix du moteur que `requested` désigne, sans tenir compte de la casse, écrite comme lui l'écrit.
+fn known_voice(requested: str) -> str
+    needs { Synthesizer, WebCache, std.sys.Stdio, std.sys.Clock } fails { VoiceError } {
+    let voices = match move try list_voices() {
+        .Ok(found) => found,
+        .Err(e) => fail VoiceError.Voices(e),
+    }
+    let voice = resolve_voice(py_strip(requested), "", voices, "")
+    if voice.is_empty() { fail VoiceError.Unknown }
+    voice
+}
+
+/// L'aperçu d'une voix : `PREVIEW_TEXT` en mp3, synthétisé une fois par voix puis gardé. Le texte n'est pas journalisé.
+fn preview(r: Request, mut session: Session) -> Reply
+    needs { WebCalls } fails { Denied, ApiError, StoreError } {
+    if session_user(mut session)? is .None { fail denied_to_login(401, "Connectez-vous pour écouter les voix.") }
+    let voice = match move try known_voice(last_value(r.query_pairs(), "voice") ?? "") {
+        .Ok(found) => found,
+        .Err(e) => {
+            if e is .Voices(cause) { fail engine_failure(cause) }
+            fail denied(400, "Cette voix n'existe pas.")
+        },
+    }
+    let mp3 = preview_of(voice)?
+    mp3_reply(mp3, r.header("range") ?? "")
+}
+
+fn preview_of(voice: str) -> Vec<u8> needs { WebCalls } fails { ApiError } {
+    // Safari demande plusieurs fois le même aperçu : les requêtes suivantes attendent la première.
+    loop {
+        if WebCache.preview(voice) is .Some(mp3) { return mp3 }
+        if WebCache.claim_preview(voice) { break }
+        let .Ok(_) = try std.tasks.sleep(std.time.millis(20)) else { fail unexpected_error("CancelledError") }
+    }
+    let made = try synthesize(voice)
+    match made {
+        .Ok(mp3) => {
+            WebCache.finish_preview(voice, .Some(mp3.clone()))
+            mp3.clone()
+        },
+        .Err(e) => {
+            WebCache.finish_preview(voice, .None)
+            fail e.clone()
+        },
+    }
+}
+
+fn synthesize(voice: str) -> Vec<u8>
+    needs { Synthesizer, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ApiError } {
+    let pcm = match move try Synthesizer.speak(PREVIEW_TEXT, voice, LANGUAGE) {
+        .Ok(samples) => samples,
+        .Err(e) => fail engine_failure(e),
+    }
+    let input = std.sync.Channel.unbounded<Vec<u8>>()
+    let _ = input.send(move pcm)
+    std.sync.Channel.close(input)
+    let mp3: Vec<u8> = []
+    let encoded = try encode_stream(input, "mp3", 1.0, Synthesizer.sample_rate(), |block| {
+        mp3.append_copy(block.to_vec())
+        true
+    })
+    std.sync.Channel.close_drain(move input) { move _left => {} }
+    if encoded.is_err() { fail unexpected_error("RuntimeError") }
+    mp3
+}
+
+/// La plage demandée par un en-tête `Range` d'une seule plage : la forme `bytes=<début>-<fin>`, chaque borne facultative,
+/// d'au plus quinze chiffres. `None` pour tout autre texte.
+fn byte_range(header: str) -> Option<(Option<u64>, Option<u64>)> {
+    let at: u64 = range_spaces(header, 0)
+    if at + 5 > header.len() { return .None }
+    for i in 0..5 {
+        let b = header.byte(at + i)
+        let lower = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if lower != "bytes".byte(i) { return .None }
+    }
+    at = range_spaces(header, at + 5)
+    if at >= header.len() || header.byte(at) != '=' { return .None }
+    at = range_spaces(header, at + 1)
+    let (first, after_first) = digits(header, at)?
+    at = range_spaces(header, after_first)
+    if at >= header.len() || header.byte(at) != '-' { return .None }
+    at = range_spaces(header, at + 1)
+    let (last, after_last) = digits(header, at)?
+    if range_spaces(header, after_last) != header.len() { return .None }
+    .Some((first, last))
+}
+
+fn range_spaces(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && (text.byte(at) == ' ' || (text.byte(at) >= 9 && text.byte(at) <= 13)) { at += 1 }
+    at
+}
+
+/// Le nombre écrit à partir de `from`, et ce qui le suit ; `None` s'il a plus de quinze chiffres.
+fn digits(text: str, from: u64) -> Option<(Option<u64>, u64)> {
+    let at = from
+    let value: u64 = 0
+    while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' {
+        if at - from >= 15 { return .None }
+        value = value * 10 + (text.byte(at) - '0').to_u64()
+        at += 1
+    }
+    let number: Option<u64> = if at == from { .None } else { .Some(value) }
+    .Some((number, at))
+}
+
+/// Le mp3, ou la seule plage qu'un en-tête `Range` demande, comme Safari l'exige d'un `<audio>`. Un en-tête absent, mal
+/// formé ou de plusieurs plages est ignoré ; une plage qui commence après la fin donne 416.
+pub fn mp3_reply(mp3: Vec<u8>, range: str) -> Reply {
+    let size = mp3.len()
+    let headers: Vec<(str, str)> = [("accept-ranges", "bytes"), ("content-type", "audio/mpeg")]
+    let (first, last) = byte_range(range) ?? (.None, .None)
+    let reversed = first is .Some(from) && last is .Some(to) && to < from
+    if (first is .None && last is .None) || reversed { return Reply { status: 200, headers, body: mp3.clone() } }
+    // `bytes=-n` demande les n derniers octets, aucun si n vaut 0.
+    let start: u64 = match first {
+        .Some(from) => from,
+        .None => {
+            let count = last ?? 0
+            if count == 0 { size } else if count >= size { 0 } else { size - count }
+        },
+    }
+    // Avant toute soustraction : un mp3 vide n'a aucune plage.
+    if start >= size {
+        return Reply { status: 416, headers: [("accept-ranges", "bytes"), ("content-range", "bytes */$size")] }
+    }
+    let end: u64 = match first {
+        .Some(_) => std.num.min(last ?? size, size - 1),
+        .None => size - 1,
+    }
+    headers.push(("content-range", "bytes $start-$end/$size"))
+    Reply { status: 206, headers, body: mp3[start..end + 1].to_vec() }
+}

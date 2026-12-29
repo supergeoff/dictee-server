@@ -1,0 +1,7 @@
+> POST /v1/audio/speech {"input": "Bonjour.", "response_format": "pcm"} [Authorization: bearer <dk 1>]
+< 200
+< content-type: audio/pcm
+< transfer-encoding: chunked
+(pcm, 3 dixièmes de seconde)
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"Bonjour.","voice":"Aria","response_format":"pcm"}
+journal <date et heure> INFO dictee user=1 route=speech model=- chars=8 sentences=1 voice=Aria format=pcm first_ms=<durée> engine_ms=<durée> status=200

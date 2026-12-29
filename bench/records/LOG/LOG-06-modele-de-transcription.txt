@@ -1,0 +1,11 @@
+> POST /v1/audio/transcriptions {model=a b=c\nd, stream=true, file=3500 ms}
+< 200
+< cache-control: no-cache
+< content-type: text/event-stream; charset=utf-8
+< transfer-encoding: chunked
+data: {"type": "transcript.text.delta", "delta": "Bonjour à tous. Salut."}
+
+data: {"type": "transcript.text.done", "text": "Bonjour à tous. Salut."}
+
+
+journal <date et heure> INFO dictee user=1 route=transcriptions model=a?b?c?d mode=raw audio_s=3.5 engine_ms=<durée> llm_ms=- decision=- mismatch=0 status=200 task=-

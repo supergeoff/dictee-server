@@ -1,0 +1,74 @@
+/// Fait dire la même phrase par chacune des voix du serveur de voix, pour choisir la voix par défaut.
+///
+/// `voices [--no-open]` demande la stack de `integration` démarrée. Il écrit `.integration/voices/<Voix>.mp3` et ouvre le
+/// dossier avec `open` (macOS), sauf avec `--no-open`.
+namespace tools
+
+const VOICE_TEXT: str = "Bonjour, voici la voix qui lira vos textes. Elle servira aussi au mode appel d'Open WebUI."
+
+/// Vrai pour le début d'un mp3 : une étiquette ID3, ou une trame MPEG couche 3.
+pub fn run_is_mp3(data: [u8]) -> bool {
+    (try run_signed(data, "mp3")) is .Ok(_)
+}
+
+fn run_speak_voices(folder: str) -> bool needs { RunWorld } fails { RunFail } {
+    let listing = run_request("$VOICE_URL/v1/audio/voices", [], .None, 10, "")?
+    run_expect(listing.status == 200, "HTTP ${listing.status} sur la liste des voix")?
+    let voices: Vec<str> = []
+    for voice in run_list(sub(listing.json()?, "voices")) {
+        if voice is .Str { value } { voices.push(value.clone()) }
+    }
+    let key = run_env_value("OPENWEBUI_SERVICE_KEY")?
+    let all_fine = true
+    for voice in voices {
+        let body = "{\"input\":${std.json.encode(VOICE_TEXT)},\"voice\":${std.json.encode(voice)},\"response_format\":\"mp3\"}"
+        let headers = run_auth(key)
+        headers.push(("Content-Type", "application/json"))
+        let reply = run_request("$RUN_URL/v1/audio/speech", headers, .Some(std.bytes.of_str(body)), 300, "")?
+        if reply.status != 200 {
+            run_say("ÉCHEC $voice : HTTP ${reply.status} ${reply.excerpt()}")
+            all_fine = false
+            continue
+        }
+        if !run_is_mp3(reply.body.view_of()) {
+            let head = reply.body[0..std.num.min(4, reply.body.len())]
+            run_say("ÉCHEC $voice : la réponse commence par ${run_bytes_repr(head)}, pas par un mp3")
+            all_fine = false
+            continue
+        }
+        // Le nom vient du serveur de voix : il ne sort pas du dossier.
+        run_expect(!voice.contains("/") && !voice.starts_with("."), "nom de voix refusé : ${py_repr(voice)}")?
+        let path = "$folder/$voice.mp3"
+        run_expect((try std.sys.Fs.write(path, reply.body)) is .Ok(_), "écriture impossible : $path")?
+        run_say("OK $voice : ${reply.body.len()} octets, synthèse en ${fixed(reply.elapsed_s, 1)} s, $path")
+    }
+    all_fine
+}
+
+/// La sous-commande `voices`.
+pub fn run_voices(args: [str]) -> u8 needs { RunWorld } {
+    let open = true
+    for arg in args {
+        if arg == "-h" || arg == "--help" {
+            run_say("usage: voices [-h] [--no-open]")
+            return 0
+        }
+        if arg != "--no-open" {
+            run_eprint("usage: voices [-h] [--no-open]\nvoices: error: unrecognized arguments: $arg")
+            return 2
+        }
+        open = false
+    }
+    let _ = try std.sys.Fs.make_dir_all(".integration/voices")
+    let folder = std.sys.Fs.resolve(".integration/voices") ?? ".integration/voices"
+    let fine = match move try run_speak_voices(folder) {
+        .Ok(fine) => fine,
+        .Err(e) => {
+            run_eprint(e.message)
+            return 1
+        },
+    }
+    run_say("Dossier : $folder")
+    if fine && open { let _ = run_command("open", [folder.clone()], false) }
+    if fine { 0 } else { 1 }
+}

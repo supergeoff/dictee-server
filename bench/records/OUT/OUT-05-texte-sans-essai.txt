@@ -1,0 +1,6 @@
+> tools probe
+code 1
+sortie 1. speech pcm : premier octet <durée> s, total <durée> s (premier/total <durée>), 1 morceaux, 24000 octets, 0.50 s d'audio à 24000 Hz
+sortie ATTENTION : l'audio semble arriver d'un seul bloc, pas de flux.
+sortie 2. transcription : "l'autre chose"
+erreur ECHEC : la transcription ne contient pas « essai ».

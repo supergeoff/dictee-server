@@ -1,0 +1,138 @@
+/// Lecture d'un envoi multipart : les champs en mémoire, la partie `file` sur disque, bloc par bloc.
+///
+/// Le corps n'est jamais lu en entier avant d'être jugé : un envoi trop gros est refusé dès son `Content-Length`, ou dès
+/// que les octets reçus dépassent la limite. L'empreinte du fichier se calcule pendant son écriture. Rien n'est
+/// journalisé ici.
+namespace dictee
+
+const MIB: u64 = 1048576
+/// Un champ reste en mémoire : sa taille et le nombre de parties sont bornés.
+const MAX_FIELD_BYTES: u64 = 1048576
+const MAX_PARTS: u64 = 100
+
+/// Un envoi en cours de lecture.
+pub struct Upload {
+    limit_mb: u64
+    parser: Multipart
+    received: u64
+    parts: u64
+    /// Toutes les valeurs reçues, dans l'ordre d'arrivée.
+    pub fields: Vec<(str, str)>
+    pub has_file: bool
+    hash: std.crypto.Sha256
+}
+
+pub fn payload_too_large(limit_mb: u64) -> ApiError {
+    ApiError {
+        status: 413,
+        message: "The request body is larger than the limit of $limit_mb MB.",
+        param: .Some("file"),
+        code: .Some("payload_too_large"),
+    }
+}
+
+/// Prépare la lecture. Refuse un corps annoncé trop gros, ou qui n'est pas du multipart.
+pub fn Upload.begin(r: Request, limit_mb: u64) -> Upload fails { ApiError } {
+    if r.content_length > limit_mb * MIB { fail payload_too_large(limit_mb) }
+    let .Some(boundary) = form_boundary(r.header("content-type") ?? "") else {
+        fail ApiError { status: 400, message: "Send the request as multipart/form-data." }
+    }
+    Upload {
+        limit_mb,
+        parser: Multipart.new(boundary),
+        received: 0,
+        parts: 0,
+        fields: [],
+        has_file: false,
+        hash: std.crypto.Sha256.new(),
+    }
+}
+
+/// Le premier exemplaire du champ `name`.
+pub fn Upload.field(u: Upload, name: str) -> Option<str> {
+    for f in u.fields {
+        if f.0 == name { return .Some(f.1.clone()) }
+    }
+    .None
+}
+
+/// L'empreinte SHA-256 de la partie `file`, une fois l'envoi lu.
+pub fn Upload.sha256(u: Upload) -> str {
+    let out: [u8; 32] = [0; 32]
+    u.hash.finish_into(mut out)
+    std.enc.hex_32(out)
+}
+
+/// Lit la suite du corps. Rend faux quand il est fini.
+fn Upload.receive(mut u: Upload, mut c: Conn) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ApiError, Gone } {
+    let before = u.parser.rx.len()
+    let more = c.read_body(mut u.parser.rx)?
+    u.received += u.parser.rx.len() - before
+    if u.received > u.limit_mb * MIB { fail payload_too_large(u.limit_mb) }
+    more
+}
+
+fn Upload.step(mut u: Upload) -> Piece fails { ApiError } {
+    let .Ok(piece) = move try u.parser.next() else {
+        fail ApiError { status: 400, message: "The multipart body is malformed." }
+    }
+    if piece is .NextPart || (piece is .PartEnd && u.parser.open()) {
+        u.parts += 1
+        if u.parts > MAX_PARTS { fail ApiError { status: 400, message: "The form has too many parts." } }
+    }
+    piece
+}
+
+/// Lit les champs jusqu'au début de la partie `file`, sans rien écrire de celle-ci : l'appelant peut encore refuser
+/// l'envoi. Rend faux si le corps se termine sans elle.
+pub fn Upload.read_fields(mut u: Upload, mut c: Conn) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ApiError, Gone } {
+    let name = ""
+    let kept = false
+    let value = std.bytes.Bytes.new()
+    loop {
+        match move u.step()? {
+            .More => { if !u.receive(mut c)? { return false } },
+            .Part { name: part, is_file } => {
+                if is_file && part == "file" && !u.has_file {
+                    u.has_file = true
+                    return true
+                }
+                name = part
+                kept = !is_file
+                value.clear()
+            },
+            .Data(bytes) => {
+                if kept {
+                    value.push_bytes(bytes)
+                    if value.len() > MAX_FIELD_BYTES {
+                        fail ApiError { status: 400, message: "A form field is too large." }
+                    }
+                }
+            },
+            .PartEnd => { if kept { u.fields.push((name.clone(), std.text.from_utf8_lossy(value.view_of()))) } },
+            .NextPart => {},
+        }
+    }
+}
+
+/// Écrit la partie `file` à `path`, puis lit les champs qui la suivent.
+pub fn Upload.read_file(mut u: Upload, mut c: Conn, path: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { ApiError, Gone, std.sys.IoError } {
+    {
+        let fd = move std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        loop {
+            match move u.step()? {
+                .More => { if !u.receive(mut c)? { return } },
+                .Data(bytes) => {
+                    std.sys.Fs.write_all(fd, bytes)?
+                    u.hash.update(bytes)
+                },
+                _ => { break },
+            }
+        }
+    }
+    let _ = u.read_fields(mut c)?
+}

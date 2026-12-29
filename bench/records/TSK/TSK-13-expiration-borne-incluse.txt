@@ -1,0 +1,17 @@
+> GET /v1/audio/transcriptions/<trn 1>
+< 404
+< content-length: 156
+< content-type: application/json
+{"error":{"message":"No transcription task found with id '<trn 1>'.","type":"invalid_request_error","param":null,"code":"not_found"}}
+> POST /v1/audio/transcriptions/<trn 1>/cancel
+< 404
+< content-length: 156
+< content-type: application/json
+{"error":{"message":"No transcription task found with id '<trn 1>'.","type":"invalid_request_error","param":null,"code":"not_found"}}
+avant son échéance : 200
+tâche en file créée en 1970, sans échéance
+> GET /v1/audio/transcriptions/<trn 2>
+< 200
+< content-length: 220
+< content-type: application/json
+{"id":"<trn 2>","object":"audio.transcription.task","status":"queued","model":"dictee","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":3.0,"progress":0.0,"error":null,"output":null}

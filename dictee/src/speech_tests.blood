@@ -1,0 +1,266 @@
+/// La route de synthèse : découpage, choix de la voix, champs du corps et client qui raccroche.
+namespace dictee
+
+/// Le texte sans aucune espace : ce qu'un découpage ne doit ni perdre ni réordonner.
+fn squash(text: str) -> str {
+    std.text.join(py_split(text), "")
+}
+
+fn parts(text: str) -> Vec<str> {
+    split_sentences(text, MAX_SENTENCE_CHARS)
+}
+
+test "TTS-10 découpage sur la ponctuation finale et les sauts de ligne" {
+    assert parts("Bonjour. Ça va ? Oui !\nTrès bien") == ["Bonjour.", "Ça va ?", "Oui !", "Très bien"]
+    assert parts("Ça va\u{a0}? Oui\u{202f}!") == ["Ça va\u{a0}?", "Oui\u{202f}!"]
+    assert parts("Alors… Vraiment ?! Oui...") == ["Alors…", "Vraiment ?!", "Oui..."]
+    assert parts("Il vaut 3.14 euros. Voir example.org maintenant.")
+        == ["Il vaut 3.14 euros.", "Voir example.org maintenant."]
+    assert parts("Elle dit « Salut. » Puis elle part. Il répond \"Non.\" Fin")
+        == ["Elle dit « Salut. »", "Puis elle part.", "Il répond \"Non.\"", "Fin"]
+    assert parts("Elle dit «\u{a0}Salut.\u{a0}» Puis") == ["Elle dit «\u{a0}Salut.\u{a0}»", "Puis"]
+    assert parts("  \n\n Un.   \r\n  \n Deux  ") == ["Un.", "Deux"]
+    assert parts("").is_empty() && parts(" \n\t ").is_empty()
+}
+
+test "TTS-10 une phrase trop longue se coupe aux virgules, aux espaces puis au caractère" {
+    let clauses: Vec<str> = []
+    for i in 0..40 { clauses.push("la clause numéro $i continue") }
+    let sentence = "${std.text.join(clauses, ", ")}."
+    let cut = parts(sentence)
+    assert cut.len() > 1 && squash(std.text.join(cut, "")) == squash(sentence)
+    for i in 0..cut.len() - 1 { assert py_len(cut[i]) <= MAX_SENTENCE_CHARS && cut[i].ends_with(",") }
+    let long = "mot ".repeat(100)
+    let mixed = parts("Court, ${long}mot, fin.")
+    assert mixed[0] == "Court," && mixed[mixed.len() - 1] == "fin."
+    let glued = parts("a".repeat(700))
+    assert glued == ["a".repeat(300), "a".repeat(300), "a".repeat(100)]
+}
+
+test "TTS-10 un morceau sans lettre ni chiffre rejoint son voisin" {
+    assert parts("Oui ! ... Non") == ["Oui ! ...", "Non"]
+    assert parts("Oui. ... ... Non") == ["Oui. ... ...", "Non"]
+    assert parts("Oui.\n?\nNon") == ["Oui. ?", "Non"]
+    assert parts("Oui. ?!") == ["Oui. ?!"]
+    assert parts("? Bonjour.") == ["? Bonjour."]
+    assert parts("...\n!\nBonjour. Salut") == ["... ! Bonjour.", "Salut"]
+    assert split_sentences("abcde , fghij", 5) == ["abcde ,", "fghij"]
+    assert split_sentences("abcde fghij ,", 5) == ["abcde", "fghij ,"]
+    assert split_sentences("Oui. ... Non", 4) == ["Oui. ...", "Non"]
+    assert parts("?!") == ["?!"]
+    assert parts("... ?\n!") == ["...", "?", "!"]
+}
+
+test "TTS-16 une longue suite de signes se découpe en temps linéaire" {
+    provide { std.sys.Clock.Live } {
+        for text in ["${".".repeat(4095)}x", "${"!?".repeat(2047)}x", "${".)".repeat(2047)}x"] {
+            let started = std.sys.Clock.now()
+            assert squash(std.text.join(parts(text), "")) == squash(text)
+            assert std.sys.Clock.now() - started < 500_000_000
+        }
+    }
+}
+
+test "TTS-08 la voix demandée, celle du compte puis la voix par défaut, sans la casse" {
+    provide { std.sys.SystemStdio, std.sys.Clock.Live } {
+        let voices: Vec<str> = ["John", "Sofia", "Aria", "Jason", "Leo"]
+        assert resolve_voice("alloy", "Sofia", voices, "Leo") == "Sofia"
+        assert resolve_voice("leo", "Sofia", voices, "Leo") == "Leo"
+        assert resolve_voice("", "SOFIA", voices, "Leo") == "Sofia"
+        assert resolve_voice("JASON", "Sofia", voices, "John") == "Jason"
+        assert resolve_voice("", "Aria", voices, "John") == "Aria"
+        assert resolve_voice("alloy", "Zorg", voices, "leo") == "Leo"
+        assert resolve_voice("", "Zorg", ["John"], "Lucien") == "Lucien"
+        assert resolve_voice("Leo", "", [], "Lucien") == "Lucien"
+        assert resolve_voice("alloy", "", ["John"], "") == ""
+        assert resolve_voice("strasse", "", ["Straße"], "") == "Straße"
+    }
+}
+
+/// Les champs retenus, ou le statut, le paramètre et le code du refus.
+fn params_of(body: [u8]) -> str {
+    let trace = SpeechTrace { started: 0 }
+    try {
+        let p = speech_params(body, mut trace)?
+        "${p.format} ${py_float(p.speed)} ${p.voice ?? "-"} ${p.text}"
+    } catch {
+        ApiError { status, param, code, .. } => "$status ${param ?? "-"} ${code ?? "-"}",
+    }
+}
+
+fn params(body: str) -> str {
+    params_of(std.bytes.of_str(body))
+}
+
+test "TTS-03 TTS-04 les champs sont lus comme json.loads les lit" {
+    assert params("{\"input\": \"a\"}") == "mp3 1.0 - a"
+    assert params("{\"input\": \"a\", \"input\": \"b\", \"speed\": 2, \"voice\": \"x\"}") == "mp3 2.0 x b"
+    for speed in ["5", "0", "-1", "\"2\"", "true", "[1.5]", "NaN", "Infinity", "1e999"] {
+        assert params("{\"input\": \"a\", \"speed\": $speed}") == "400 speed -"
+    }
+    assert params("{\"input\": \"a \\ud800\"}") == "400 input invalid_value"
+    assert params("{\"input\": \"\\ud800\"}") == "400 input invalid_value"
+    assert params("{\"input\": \"a\", \"response_format\": \"\\ud800\"}") == "400 response_format -"
+    assert params("{\"input\": NaN}") == "400 input invalid_type"
+    assert params("[NaN]") == "400 - -"
+    let bom: Vec<u8> = [0xEF, 0xBB, 0xBF]
+    bom.append_copy(b"{\"input\": \"a\"}")
+    assert params_of(bom) == "mp3 1.0 - a"
+    let wide: Vec<u8> = []
+    for byte in b"{\"input\": \"a\"}" {
+        wide.push(byte)
+        wide.push(0)
+    }
+    assert params_of(wide) == "mp3 1.0 - a"
+}
+
+test "LOG-06 une valeur du client ne forge pas de ligne de journal" {
+    assert loggable("tts-1.5/é_中:²") == "tts-1.5/é_中:²"
+    assert loggable("a b\nuser=1\u{301}") == "a?b?user?1?"
+    assert loggable("x".repeat(100)) == "x".repeat(64)
+    assert loggable("") == "-"
+}
+
+/// Ce que la fausse voix signale : une synthèse demandée, ou abandonnée.
+enum Heard {
+    Asked(str),
+    Cancelled,
+}
+
+/// Une voix qui rend un dixième de seconde de silence, sauf pour la phrase « Lent. », qu'elle ne finit jamais.
+layer Synthesizer.Fake(heard: std.sync.Channel<Heard>, rate: u64): Synthesizer needs { std.tasks.Tasks } {
+    fn sample_rate() -> u64 {
+        rate
+    }
+
+    fn speak(text: str, voice: str, language: str) -> Vec<u8> fails { EngineError } {
+        let _ = heard.try_send(.Asked(text.clone()))
+        if text == "Lent." && (try std.tasks.sleep(std.time.millis(30_000))).is_err() {
+            let _ = heard.try_send(.Cancelled)
+            fail EngineError.Unavailable
+        }
+        Vec.filled<u8>(4410, 0u8)
+    }
+
+    fn voices() -> Vec<str> fails { EngineError } {
+        ["Lucien"]
+    }
+
+    fn ready() -> bool {
+        true
+    }
+}
+
+fn next_heard(heard: std.sync.Channel<Heard>) -> str {
+    match move heard.recv_timeout(5_000_000_000) {
+        .Ok(.Asked(text)) => text.clone(),
+        .Ok(.Cancelled) => "[cancelled]",
+        .Err(_) => "[nothing]",
+    }
+}
+
+/// Sert une seule requête par la route de synthèse.
+fn serve_speech(listener: std.os.Fd, app: App, served: std.sync.Channel<bool>) needs { World } {
+    let .Ok(fd) = move try std.sys.Net.accept(listener) else { return }
+    let .Some(c) = Conn.open(move fd, std.bytes.Bytes.new()) else { return }
+    if first_request(mut c) is .Some(request) {
+        match move try speech_route(mut c, request, app) {
+            .Ok(reply) => if move reply is .Some(whole) { let _ = try c.send(whole) },
+            .Err(_) => {},
+        }
+    }
+    c.close()
+    let _ = served.try_send(true)
+}
+
+/// Envoie `text` à la route, lit jusqu'à ce que `until` paraisse dans la réponse, puis raccroche.
+fn say_and_leave(port: u16, text: str, until: str, heard: std.sync.Channel<Heard>, asked: u64) -> str
+    needs { World } {
+    let .Ok(fd) = move try std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr.from_bits(2130706433), port }, .None) else {
+        return ""
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let .Ok(poll) = move try watch(fd) else { return "" }
+    defer unwatch(mut poll)
+    let body = "{\"input\": \"$text\", \"response_format\": \"pcm\"}"
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("POST /v1/audio/speech HTTP/1.1\r\nhost: t\r\nauthorization: Bearer cle-de-service\r\n")
+    tx.push_str("content-length: ${body.len()}\r\n\r\n$body")
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    let _ = try write_fd(fd, mut poll, tx, deadline)
+    let rx = std.bytes.Bytes.new()
+    for _ in 0..asked { assert next_heard(heard) != "[nothing]" }
+    while !until.is_empty() && !std.text.from_utf8_lossy(rx).contains(until) {
+        let got: Option<u64> = try read_fd(fd, mut poll, mut rx, 65536, deadline)
+        if (got ?? 0) == 0 { break }
+    }
+    std.text.from_utf8_lossy(rx)
+}
+
+fn speech_test_settings() -> Settings fails { BadSettings } {
+    let env = Map.new<str, str>()
+    for name in [
+        "LITELLM_URL", "LITELLM_API_KEY", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "PUBLIC_URL",
+        "SESSION_SECRET", "CRISPASR_API_KEY",
+    ] {
+        env.insert(name.clone(), "x")
+    }
+    env.insert("OPENWEBUI_SERVICE_KEY", "cle-de-service")
+    read_settings(env)?
+}
+
+test "TTS-13 un client qui part arrête la synthèse en cours et ffmpeg" {
+    provide {
+        TestHost, std.sys.SystemProcess, std.sys.SystemStdio, Store.File("/nonexistent/dictee.db"),
+        Crispasr("http://127.0.0.1:1", "cle", "sortformer"),
+        CrispasrStream("crispasr", "/nonexistent", "/nonexistent", 1, 1, [], "ffmpeg"),
+    } {
+        let settings = speech_test_settings()?
+        let any: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(2130706433), port: 0 }
+        let listener = std.sys.Net.listen(any, .{ backlog: 4 })?
+        let port: u16 = std.sys.Net.local_port(listener) ?? 0
+        let app = App.new(settings, "/tmp")
+        let heard = std.sync.Channel.unbounded<Heard>()
+        let served = std.sync.Channel.unbounded<bool>()
+        // Une fréquence que seul ce test donne à ffmpeg.
+        provide { Synthesizer.Fake(heard, 22051) } {
+            provide { WebCache.Memory } {
+                // En plein flux : le son de la première phrase est parti, la deuxième est en cours.
+                scope {
+                    let server = fork { serve_speech(listener, app, served) }
+                    let got = say_and_leave(port, "Vite. Lent. Jamais.", "\r\n\r\n", heard, 2)
+                    assert got.starts_with("HTTP/1.1 200 OK\r\n") && got.contains("content-type: audio/pcm\r\n")
+                    assert served.recv_timeout(5_000_000_000).is_ok()
+                    std.tasks.Task.join_ok(move server)
+                }
+                assert next_heard(heard) == "[cancelled]"
+                assert !running("22051")
+                assert heard.try_recv().is_err()
+                // Avant le premier son.
+                scope {
+                    let server = fork { serve_speech(listener, app, served) }
+                    assert say_and_leave(port, "Lent. Jamais.", "", heard, 1) == ""
+                    assert served.recv_timeout(5_000_000_000).is_ok()
+                    std.tasks.Task.join_ok(move server)
+                }
+                assert next_heard(heard) == "[cancelled]"
+                assert heard.try_recv().is_err()
+            }
+        }
+        // ffmpeg refuse cette fréquence : la réponse, déjà ouverte, se termine sans son et la synthèse s'arrête.
+        provide { Synthesizer.Fake(heard, std.u64.MAX) } {
+            provide { WebCache.Memory } {
+                scope {
+                    let server = fork { serve_speech(listener, app, served) }
+                    let got = say_and_leave(port, "Vite. Lent.", "0\r\n\r\n", heard, 0)
+                    assert got.starts_with("HTTP/1.1 200 OK\r\n") && got.ends_with("\r\n\r\n0\r\n\r\n")
+                    std.tasks.Task.join_ok(move server)
+                }
+            }
+        }
+        std.sys.Net.close_quiet(move listener)
+        std.sync.Channel.release(move heard)
+        std.sync.Channel.release(move served)
+        app.close()
+    }
+}

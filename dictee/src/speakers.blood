@@ -1,0 +1,61 @@
+/// Étiquettes des personnes que le moteur marque sur les mots, puis regroupement en segments.
+namespace dictee
+
+/// Des mots à grouper ne portent pas tous une personne : `label_speakers` doit passer avant.
+@derive(Copy)
+pub struct MissingSpeaker {}
+
+/// Les mots avec leur personne en A, B, C..., dans l'ordre de première apparition. Un mot sans personne prend celle du
+/// mot précédent, et les premiers mots la première qui apparaît ensuite. Sans aucune personne, tous sont de A.
+pub fn label_speakers(words: [Word]) -> Vec<Word> {
+    let current: Option<str> = .None
+    for word in words {
+        if word.speaker is .Some(first) {
+            current = .Some(first.clone())
+            break
+        }
+    }
+    let labels = Map.new<str, str>()
+    let labelled: Vec<Word> = []
+    for word in words {
+        if word.speaker is .Some(speaker) { current = .Some(speaker.clone()) }
+        // La clé vide ne sert que si aucun mot n'a de personne.
+        let raw: str = current ?? ""
+        let label = labels.lookup(raw) ?? speaker_label(labels.len())
+        labels.insert(raw.clone(), label.clone())
+        labelled.push(Word { text: word.text.clone(), start: word.start, end: word.end, speaker: .Some(label.clone()) })
+    }
+    labelled
+}
+
+/// L'étiquette de la personne de rang `index` : A à Z, puis S27, S28...
+fn speaker_label(index: u64) -> str {
+    if index >= 26 { return "S${index + 1}" }
+    let letter = ""
+    letter.push_scalar(65 + index.to_u32())
+    letter
+}
+
+/// Les mots consécutifs d'une même personne, en segments `seg_0`, `seg_1`...
+pub fn build_segments(words: [Word]) -> Vec<Segment> fails { MissingSpeaker } {
+    let segments: Vec<Segment> = []
+    for word in words {
+        let .Some(speaker) = word.speaker else { fail MissingSpeaker {} }
+        let count = segments.len()
+        if count > 0 && segments[count - 1].speaker == speaker {
+            segments[count - 1].end = word.end
+            segments[count - 1].text.push(" ${word.text}")
+        } else {
+            segments.push(
+                Segment {
+                    id: "seg_$count",
+                    start: word.start,
+                    end: word.end,
+                    speaker: speaker.clone(),
+                    text: word.text.clone(),
+                },
+            )
+        }
+    }
+    segments
+}

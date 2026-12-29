@@ -1,0 +1,7 @@
+> POST /v1/audio/transcriptions {model=whisper-1, file=3000 ms}
+< 200
+< content-length: 34
+< content-type: application/json
+{"text":"Bonjour à tous. Salut."}
+journal <date et heure> INFO dictee task=<trn 1> user=1 mode=raw audio_s=3.0 chunks=1 starts=1 retries=0 engine_ms=<durée> llm_ms=- status=completed error=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=whisper-1 mode=raw audio_s=3.0 engine_ms=- llm_ms=- decision=- mismatch=- status=200 task=<trn 1>

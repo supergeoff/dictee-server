@@ -1,33 +1,47 @@
-FROM ghcr.io/astral-sh/uv:0.13.5-python3.13-trixie-slim AS base
+FROM debian:trixie-20261020-slim AS build
 
-# Le venv du projet vit dans /app/.venv ; `python` doit être celui du venv pour le healthcheck du compose.
-ENV UV_COMPILE_BYTECODE=1 \
-    UV_LINK_MODE=copy \
-    UV_PYTHON_DOWNLOADS=never \
-    PYTHONUNBUFFERED=1 \
-    PATH=/app/.venv/bin:${PATH}
+ARG BLOOD_VERSION=0.0.25
+ARG BLOOD_SHA256_AMD64=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+ARG BLOOD_SHA256_ARM64=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
+# TARGETARCH est posé par BuildKit ; sans lui (builder classique), on lit l'architecture du système.
+ARG TARGETARCH
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg \
-    && rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+    case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+      amd64) ARCH=x86_64; EXPECTED="${BLOOD_SHA256_AMD64}" ;; \
+      arm64) ARCH=arm64; EXPECTED="${BLOOD_SHA256_ARM64}" ;; \
+      *) echo "architecture non prise en charge" >&2; exit 1 ;; \
+    esac; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates clang curl git libc6-dev lld; \
+    rm -rf /var/lib/apt/lists/*; \
+    curl -fsSL -o /tmp/blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-${ARCH}.tar.gz"; \
+    echo "${EXPECTED}  /tmp/blood.tar.gz" | sha256sum -c -; \
+    mkdir -p /opt/blood; \
+    tar -xzf /tmp/blood.tar.gz -C /opt/blood; \
+    rm /tmp/blood.tar.gz
 
-WORKDIR /app
+ENV PATH=/opt/blood:${PATH}
 
-# Les dépendances d'abord, pour que le cache de couche survive à un changement du code.
-COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
-COPY src ./src
-RUN uv sync --frozen --no-dev
+# Le contexte n'est que ce dossier : l'espace de travail du dépôt est refait ici pour ce seul paquet.
+WORKDIR /work
+RUN printf '%s\n' \
+    'Workspace {' \
+    '    members: ["dictee"]' \
+    '    toolchain: "0.0.25"' \
+    '    grants: [' \
+    '        Grant { via: ["http", "schedule"], caps: [.Clock] }' \
+    '        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }' \
+    '    ]' \
+    '}' > workspace.blood
+COPY package.lock ./
+COPY package.blood dictee/
+RUN blood pkg fetch
+COPY src dictee/src
+RUN blood build dictee.main --release -o /usr/local/bin/dictee
 
 
-FROM base AS test
-
-RUN uv sync --frozen
-COPY tests ./tests
-CMD ["uv", "run", "--frozen", "pytest", "-q"]
-
-
-FROM base AS runtime
+FROM debian:trixie-20261020-slim AS crispasr
 
 # Le binaire `crispasr` sert la dictée en direct : dictee le lance par son nom, une fois par session. La version vient
 # du compose (build.args) et n'est répétée nulle part ailleurs ; le schéma est celui de crispasr/Dockerfile.
@@ -55,8 +69,14 @@ RUN set -eu; \
     echo "${EXPECTED}  /tmp/${ASSET}" | sha256sum -c -; \
     mkdir -p /opt/crispasr; \
     tar -xzf "/tmp/${ASSET}" -C /opt/crispasr --strip-components=1; \
-    rm -f "/tmp/${ASSET}"; \
-    apt-get purge -y --auto-remove curl jq
+    rm -f "/tmp/${ASSET}"
+
+
+FROM debian:trixie-20261020-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
 
 # Le binaire charge ses bibliothèques partagées (openblas, gomp) depuis son propre dossier.
 ENV PATH=/opt/crispasr:${PATH} \
@@ -65,7 +85,9 @@ ENV PATH=/opt/crispasr:${PATH} \
 RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin dictee \
     && mkdir -p /data \
     && chown dictee:dictee /data
+COPY --from=crispasr /opt/crispasr /opt/crispasr
+COPY --from=build /usr/local/bin/dictee /usr/local/bin/dictee
 
 USER 10001
 EXPOSE 8000
-CMD ["python", "-m", "dictee"]
+CMD ["dictee"]

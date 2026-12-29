@@ -1,0 +1,11 @@
+> POST /v1/audio/transcriptions {stream=true, file=15000 ms}
+< 200
+< cache-control: no-cache
+< content-type: text/event-stream; charset=utf-8
+< transfer-encoding: chunked
+data: {"type": "transcript.text.delta", "delta": "Bonjour à tous. Salut."}
+
+data: {"type": "transcript.text.done", "text": "Bonjour à tous. Salut."}
+
+
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 480044 octets crc=1333634651]

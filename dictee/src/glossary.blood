@@ -1,0 +1,374 @@
+/// Correction du glossaire : après la transcription, chaque variante entendue est remplacée par son terme.
+///
+/// Une variante se reconnaît sans tenir compte de la casse quand elle n'est pas collée à un caractère de mot, et les
+/// plus longues passent d'abord. Les apostrophes `'` et `’` se valent. La même règle vaut pour le texte et pour les
+/// mots, que le moteur rend avec l'élision et la ponctuation collées (`d'tarvél,`). La comparaison suit les
+/// expressions régulières de Python (`\w`, `\s`, `IGNORECASE`, `casefold`).
+namespace dictee
+
+/// Une variante prête à chercher : sa clé (pliée, à espaces simples) et les caractères de chacun de ses mots.
+struct Variant {
+    key: str
+    tokens: Vec<Vec<u32>>
+    term: str
+    length: u64
+}
+
+struct Corrector {
+    variants: Vec<Variant>
+    by_key: Map<str, u64>
+    /// Pour le premier caractère d'une variante, les variantes du texte dans l'ordre où les essayer.
+    by_first: Map<u32, Vec<u64>>
+    letters: buf<regex.Chars>
+    numbers: buf<regex.Chars>
+}
+
+/// Un texte découpé en caractères : tels quels, et ramenés à la forme que compare `IGNORECASE`.
+struct Scanned {
+    raw: Vec<u32>
+    canon: Vec<u32>
+}
+
+/// Le texte dont chaque variante entendue est remplacée par son terme.
+pub fn correct_text(text: str, entries: [GlossaryEntry]) -> str {
+    let c = corrector(entries)
+    if c.variants.is_empty() { return text.clone() }
+    replace_in(c, text)
+}
+
+/// Les mots dont chaque suite égale à une variante devient un seul mot du terme. Il va du début du premier à la fin du
+/// dernier avec la personne du premier, et garde ce qui entoure la variante. Les variantes de plus de mots passent
+/// d'abord, puis les plus longues.
+pub fn correct_words(words: [Word], entries: [GlossaryEntry]) -> Vec<Word> {
+    let c = corrector(entries)
+    let result: Vec<Word> = []
+    if c.variants.is_empty() {
+        for word in words { result.push(word.clone()) }
+        return result
+    }
+    let order: Vec<u64> = []
+    for i in 0..c.variants.len() { order.push(i) }
+    order.sort_by { a, b => by_words_then_length(c.variants[a], c.variants[b]) }
+    let firsts = Map.new<u32, Vec<u64>>()
+    for i in order { add_to(mut firsts, c.variants[i].tokens[0][0], i) }
+    let index: u64 = 0
+    while index < words.len() {
+        if candidate(c, firsts, scan(words[index].text)) {
+            if merge_at(c, words, index, order, mut result) is .Some(taken) {
+                index += taken
+                continue
+            }
+        }
+        result.push(words[index].clone())
+        index += 1
+    }
+    result
+}
+
+/// Le texte final et ses mots, corrigés ; une suite de mots vide reste vide.
+pub fn correct_final(move final: Final, entries: [GlossaryEntry]) -> Final {
+    Final { text: correct_text(final.text, entries), words: correct_words(final.words.view_of(), entries) }
+}
+
+fn by_words_then_length(a: Variant, b: Variant) -> Ordering {
+    if a.tokens.len() != b.tokens.len() {
+        return if a.tokens.len() > b.tokens.len() { .Less } else { .Greater }
+    }
+    if a.length != b.length { return if a.length > b.length { .Less } else { .Greater } }
+    .Equal
+}
+
+fn add_to(mut index: Map<u32, Vec<u64>>, first: u32, variant: u64) {
+    let list: Vec<u64> = index.lookup(first) ?? []
+    list.push(variant)
+    index.insert(first, move list)
+}
+
+/// Les variantes de `entries` ; la première entrée d'une même clé l'emporte.
+fn corrector(entries: [GlossaryEntry]) -> Corrector {
+    let variants: Vec<Variant> = []
+    let by_key = Map.new<str, u64>()
+    for entry in entries {
+        for heard in entry.heard_as {
+            let key = variant_key(heard)
+            if key.is_empty() || by_key.contains(key) { continue }
+            let tokens: Vec<Vec<u32>> = []
+            for word in py_split(key) { tokens.push(scan(word).canon.clone()) }
+            by_key.insert(key.clone(), variants.len())
+            variants.push(Variant { key: key.clone(), tokens, term: entry.term.clone(), length: py_len(key) })
+        }
+    }
+    let order: Vec<u64> = []
+    for i in 0..variants.len() { order.push(i) }
+    order.sort_by { a, b =>
+        if variants[a].length == variants[b].length {
+            Ordering.Equal
+        } else if variants[a].length > variants[b].length {
+            Ordering.Less
+        } else {
+            Ordering.Greater
+        }
+    }
+    let by_first = Map.new<u32, Vec<u64>>()
+    for i in order { add_to(mut by_first, variants[i].tokens[0][0], i) }
+    Corrector {
+        variants,
+        by_key,
+        by_first,
+        letters: regex.ucd.general_ranges("L"),
+        numbers: regex.ucd.general_ranges("N"),
+    }
+}
+
+/// La clé d'une variante : pliée comme `casefold`, à espaces simples et à apostrophe droite.
+fn variant_key(variant: str) -> str {
+    let folded = ""
+    for c: u32 in variant.chars() {
+        for f in casefold_char(c) { folded.push_scalar(if f == 8217 { 39 } else { f }) }
+    }
+    std.text.join(py_split(folded), " ")
+}
+
+/// `str.casefold` d'un texte.
+pub fn casefold(text: str) -> str {
+    let out = ""
+    for c: u32 in text.chars() {
+        for f in casefold_char(c) { out.push_scalar(f) }
+    }
+    out
+}
+
+/// `str.casefold` d'un caractère.
+fn casefold_char(c: u32) -> Vec<u32> {
+    // Les minuscules cherokees se plient vers les majuscules.
+    if c >= 0x13A0 && c <= 0x13F5 { return [c] }
+    if c >= 0x13F8 && c <= 0x13FD { return [c - 8] }
+    if c >= 0xAB70 && c <= 0xABBF { return [c - 0xAB70 + 0x13A0] }
+    // Le grec à iota souscrit.
+    if c >= 0x1F80 && c <= 0x1FAF {
+        let base: u32 = if c < 0x1F90 { 0x1F00 } else if c < 0x1FA0 { 0x1F20 } else { 0x1F60 }
+        return [base + c % 8, 953]
+    }
+    match c {
+        181 => [956], 223 => [115, 115], 304 => [105, 775], 329 => [700, 110], 383 => [115], 496 => [106, 780],
+        837 => [953], 912 => [953, 776, 769], 944 => [965, 776, 769], 962 => [963], 976 => [946], 977 => [952],
+        981 => [966], 982 => [960], 1008 => [954], 1009 => [961], 1013 => [949], 1415 => [1381, 1410],
+        7296 => [1074], 7297 => [1076], 7298 => [1086], 7299 => [1089], 7300 => [1090], 7301 => [1090],
+        7302 => [1098], 7303 => [1123], 7304 => [42571], 7830 => [104, 817], 7831 => [116, 776],
+        7832 => [119, 778], 7833 => [121, 778], 7834 => [97, 702], 7835 => [7777], 7838 => [115, 115],
+        8016 => [965, 787], 8018 => [965, 787, 768], 8020 => [965, 787, 769], 8022 => [965, 787, 834],
+        8114 => [8048, 953], 8115 => [945, 953], 8116 => [940, 953], 8118 => [945, 834], 8119 => [945, 834, 953],
+        8124 => [945, 953], 8126 => [953], 8130 => [8052, 953], 8131 => [951, 953], 8132 => [942, 953],
+        8134 => [951, 834], 8135 => [951, 834, 953], 8140 => [951, 953], 8146 => [953, 776, 768],
+        8147 => [953, 776, 769], 8150 => [953, 834], 8151 => [953, 776, 834], 8162 => [965, 776, 768],
+        8163 => [965, 776, 769], 8164 => [961, 787], 8166 => [965, 834], 8167 => [965, 776, 834],
+        8178 => [8060, 953], 8179 => [969, 953], 8180 => [974, 953], 8182 => [969, 834], 8183 => [969, 834, 953],
+        8188 => [969, 953], 64256 => [102, 102], 64257 => [102, 105], 64258 => [102, 108],
+        64259 => [102, 102, 105], 64260 => [102, 102, 108], 64261 => [115, 116], 64262 => [115, 116],
+        64275 => [1396, 1398], 64276 => [1396, 1381], 64277 => [1396, 1387], 64278 => [1406, 1398],
+        64279 => [1396, 1389],
+        _ => [std.text.lower_char(std.text.Char(c))],
+    }
+}
+
+/// Le représentant d'un caractère pour `IGNORECASE` : sa minuscule, et une seule forme pour les caractères que Python
+/// tient pour égaux (`s` et `ſ`, `σ` et `ς`…). `’` rejoint `'`.
+fn canon_char(c: u32) -> u32 {
+    if c < 128 { return if c >= 65 && c <= 90 { c + 32 } else { c } }
+    let lower: u32 = std.text.lower_char(std.text.Char(c))
+    match lower {
+        8217 => 39,
+        305 => 105,
+        383 => 115,
+        956 => 181,
+        8126 | 953 => 837,
+        8147 => 912,
+        8163 => 944,
+        976 => 946,
+        1013 => 949,
+        977 => 952,
+        1008 => 954,
+        982 => 960,
+        1009 => 961,
+        963 => 962,
+        981 => 966,
+        7296 => 1074,
+        7297 => 1076,
+        7298 => 1086,
+        7299 => 1089,
+        7300 | 7301 => 1090,
+        7302 => 1098,
+        7303 => 1123,
+        7304 => 42571,
+        7835 => 7777,
+        64262 => 64261,
+        _ => lower,
+    }
+}
+
+fn scan(text: str) -> Scanned {
+    let raw: Vec<u32> = []
+    let canon: Vec<u32> = []
+    for c: u32 in text.chars() {
+        raw.push(c)
+        canon.push(canon_char(c))
+    }
+    Scanned { raw, canon }
+}
+
+/// `\w` : une lettre, un chiffre ou `_`.
+fn is_word_char(c: Corrector, x: u32) -> bool {
+    if x < 128 { return x >= 97 && x <= 122 || x >= 65 && x <= 90 || x >= 48 && x <= 57 || x == 95 }
+    in_ranges(c.letters, x.to_u64()) || in_ranges(c.numbers, x.to_u64())
+}
+
+fn in_ranges(ranges: buf<regex.Chars>, x: u64) -> bool {
+    let low: u64 = 0
+    let high = ranges.len()
+    while low < high {
+        let mid = (low + high) / 2
+        let range: regex.Chars = ranges.get(mid)
+        if x < range.lo {
+            high = mid
+        } else if x >= range.hi {
+            low = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Vrai si aucun caractère de mot ne précède la position `at`.
+fn starts_clear(c: Corrector, s: Scanned, at: u64) -> bool {
+    at == 0 || !is_word_char(c, s.raw[at - 1])
+}
+
+/// Vrai si aucun caractère de mot ne se trouve à la position `at`.
+fn ends_clear(c: Corrector, s: Scanned, at: u64) -> bool {
+    at >= s.raw.len() || !is_word_char(c, s.raw[at])
+}
+
+fn token_at(s: Scanned, at: u64, token: Vec<u32>) -> bool {
+    if at + token.len() > s.canon.len() { return false }
+    for i in 0..token.len() {
+        if s.canon[at + i] != token[i] { return false }
+    }
+    true
+}
+
+/// La fin de la variante si elle commence à `at` dans un texte et n'y est pas suivie d'un caractère de mot.
+fn variant_end(c: Corrector, s: Scanned, at: u64, v: Variant) -> Option<u64> {
+    let end = at
+    for t in 0..v.tokens.len() {
+        if t > 0 {
+            let spaced = end
+            while spaced < s.raw.len() && is_py_space(s.raw[spaced]) { spaced += 1 }
+            if spaced == end { return .None }
+            end = spaced
+        }
+        if !token_at(s, end, v.tokens[t]) { return .None }
+        end += v.tokens[t].len()
+    }
+    if ends_clear(c, s, end) { .Some(end) } else { .None }
+}
+
+fn text_of_range(chars: Vec<u32>, from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..to { out.push_scalar(chars[i]) }
+    out
+}
+
+fn replace_in(c: Corrector, text: str) -> str {
+    let s = scan(text)
+    let out = ""
+    let at: u64 = 0
+    while at < s.raw.len() {
+        if starts_clear(c, s, at) && first_match(c, s, at) is .Some(found) {
+            let (end, variant) = found
+            let key = variant_key(text_of_range(s.raw, at, end))
+            let chosen = c.by_key.lookup(key) ?? variant
+            out.push(c.variants[chosen].term)
+            at = end
+            continue
+        }
+        out.push_scalar(s.raw[at])
+        at += 1
+    }
+    out
+}
+
+/// La première variante, dans l'ordre d'essai, qui commence à `at` : sa fin et son rang.
+fn first_match(c: Corrector, s: Scanned, at: u64) -> Option<(u64, u64)> {
+    let .Some(list) = c.by_first.get_view(s.canon[at]) else { return .None }
+    for i in list {
+        if variant_end(c, s, at, c.variants[i]) is .Some(end) { return .Some((end, i)) }
+    }
+    .None
+}
+
+/// Vrai si le mot porte le premier mot d'au moins une variante, borné. Un mot qui n'en porte aucun est écarté sans
+/// essayer les motifs.
+fn candidate(c: Corrector, firsts: Map<u32, Vec<u64>>, s: Scanned) -> bool {
+    for at in 0..s.raw.len() {
+        if !starts_clear(c, s, at) { continue }
+        let .Some(list) = firsts.get_view(s.canon[at]) else { continue }
+        for i in list {
+            let v = c.variants[i]
+            if token_at(s, at, v.tokens[0]) && ends_clear(c, s, at + v.tokens[0].len()) { return true }
+        }
+    }
+    false
+}
+
+/// Ajoute le mot qui remplace la première variante trouvée à partir de `index`, et rend le nombre de mots remplacés.
+fn merge_at(c: Corrector, words: [Word], index: u64, order: Vec<u64>, mut result: Vec<Word>) -> Option<u64> {
+    let first = scan(words[index].text)
+    for i in order {
+        let v = c.variants[i]
+        let n = v.tokens.len()
+        if index + n > words.len() { continue }
+        let .Some(start) = first_word_start(c, first, v) else { continue }
+        let last = scan(words[index + n - 1].text)
+        let end: u64 = if n == 1 { start + v.tokens[0].len() } else { v.tokens[n - 1].len() }
+        if n > 1 {
+            if !token_at(last, 0, v.tokens[n - 1]) || !ends_clear(c, last, end) { continue }
+            let middle = true
+            for t in 1..n - 1 {
+                let s = scan(words[index + t].text)
+                if s.canon.len() != v.tokens[t].len() || !token_at(s, 0, v.tokens[t]) { middle = false }
+            }
+            if !middle { continue }
+        }
+        let text = replace_in(c, text_of_range(first.raw, 0, start))
+        text.push(v.term)
+        text.push(replace_in(c, text_of_range(last.raw, end, last.raw.len())))
+        result.push(
+            Word {
+                text,
+                start: words[index].start,
+                end: words[index + n - 1].end,
+                speaker: words[index].speaker.clone(),
+            },
+        )
+        return .Some(n)
+    }
+    .None
+}
+
+/// Où la variante commence dans son premier mot. Seule, elle prend la première position bornée des deux côtés ; suivie
+/// d'autres mots, elle doit finir ce premier mot.
+fn first_word_start(c: Corrector, s: Scanned, v: Variant) -> Option<u64> {
+    let length = v.tokens[0].len()
+    if length > s.raw.len() { return .None }
+    if v.tokens.len() > 1 {
+        let at = s.raw.len() - length
+        return if starts_clear(c, s, at) && token_at(s, at, v.tokens[0]) { .Some(at) } else { .None }
+    }
+    for at in 0..s.raw.len() - length + 1 {
+        if starts_clear(c, s, at) && token_at(s, at, v.tokens[0]) && ends_clear(c, s, at + length) {
+            return .Some(at)
+        }
+    }
+    .None
+}

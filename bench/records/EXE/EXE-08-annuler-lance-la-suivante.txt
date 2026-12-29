@@ -1,0 +1,21 @@
+> POST /v1/audio/transcriptions {background=true, file=14000 ms}
+< 200
+< content-length: 224
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"queued","model":"","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":14.0,"progress":0.0,"error":null,"output":null}
+> POST /v1/audio/transcriptions {background=true, file=15000 ms}
+< 200
+< content-length: 224
+< content-type: application/json
+{"id":"<trn 2>","object":"audio.transcription.task","status":"queued","model":"","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":15.0,"progress":0.0,"error":null,"output":null}
+dossier avant : présent
+> POST /v1/audio/transcriptions/<trn 1>/cancel
+< 200
+< content-length: 239
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"cancelled","model":"","created_at":<instant>,"completed_at":<instant>,"expires_at":<instant>,"duration":14.0,"progress":0.0,"error":null,"output":null}
+dossier après : absent
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 448044 octets crc=3920554158]
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 480044 octets crc=1333634651]
+journal <date et heure> INFO dictee task=<trn 1> user=2 mode=raw audio_s=14.0 chunks=1 starts=1 retries=0 engine_ms=<durée> llm_ms=- status=cancelled error=-
+journal <date et heure> INFO dictee task=<trn 2> user=2 mode=raw audio_s=15.0 chunks=1 starts=1 retries=0 engine_ms=<durée> llm_ms=- status=completed error=-

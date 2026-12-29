@@ -1,0 +1,20 @@
+> POST /v1/audio/transcriptions {model=dictee, response_format=srt, file=essai.wav 32044 octets}
+< 200
+< content-length: 148
+< content-type: text/plain; charset=utf-8
+1
+00:00:00,000 --> 00:00:07,000
+a b.
+
+2
+00:00:10,000 --> 00:00:11,000
+c
+
+3
+00:00:16,000 --> 00:00:19,000
+d e.
+
+4
+00:01:42,300 --> 00:01:49,300
+f g.
+

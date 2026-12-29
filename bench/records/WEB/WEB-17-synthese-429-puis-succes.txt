@@ -1,0 +1,14 @@
+> GET /voice/preview?voice=Lucien
+< 429
+< content-length: 128
+< content-type: application/json
+< vary: Cookie
+{"error":{"message":"The speech engine is busy, try again shortly.","type":"rate_limit_error","param":null,"code":"overloaded"}}
+le serveur de voix a été rappelé : true
+l'échec n'est pas gardé
+> GET /voice/preview?voice=Lucien
+< 200
+< accept-ranges: bytes
+< content-type: audio/mpeg
+< vary: Cookie
+(son codec_name=mp3 sample_rate=24000 channels=1 format_name=mp3 durée=3 dixièmes)

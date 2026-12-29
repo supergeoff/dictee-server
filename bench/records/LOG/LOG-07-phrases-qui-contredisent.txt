@@ -1,0 +1,28 @@
+> POST /v1/audio/transcriptions {stream=true, file=3600 ms}
+< 200
+< cache-control: no-cache
+< content-type: text/event-stream; charset=utf-8
+< transfer-encoding: chunked
+data: {"type": "transcript.text.delta", "delta": "Bonjour à tous. Salut."}
+
+data: {"type": "transcript.text.done", "text": "Bonjour à tous. Salut."}
+
+
+> POST /v1/audio/transcriptions {stream=true, model=dictee-clean, file=3700 ms}
+< 200
+< cache-control: no-cache
+< content-type: text/event-stream; charset=utf-8
+< transfer-encoding: chunked
+data: {"type": "transcript.text.delta", "delta": "Bonjour à tous ! Salut !"}
+
+data: {"type": "transcript.text.done", "text": "Bonjour à tous ! Salut !"}
+
+
+> POST /v1/audio/transcriptions {file=3800 ms}
+< 200
+< content-length: 34
+< content-type: application/json
+{"text":"Bonjour à tous. Salut."}
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=3.6 engine_ms=<durée> llm_ms=- decision=- mismatch=0 status=200 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=dictee-clean mode=clean audio_s=3.7 engine_ms=<durée> llm_ms=<durée> decision=cleaned mismatch=- status=200 task=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=3.8 engine_ms=- llm_ms=- decision=- mismatch=- status=200 task=<trn 1>

@@ -1,0 +1,142 @@
+/// Un faux serveur HTTP pour les tests des appels sortants : il répond selon un script et garde ce qu'il reçoit.
+namespace dictee
+
+/// Ce que les couches des moteurs demandent à la machine pendant un test.
+/// Les mêmes services, pour les fonctions d'aide qui les demandent.
+bundle TestMachine = {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup,
+    std.tasks.Tasks,
+}
+
+bundle TestHost = {
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    std.sys.SystemFs, std.sys.SystemEnv, std.sys.Dns.Live, http.DnsLookup, std.tasks.PoolTasks,
+}
+
+/// Une réponse du script, envoyée `delay_ms` après la requête.
+struct Scripted {
+    status: u16 = 200
+    body: str = ""
+    delay_ms: u64 = 0
+}
+
+/// Une requête reçue : sa tête, en texte, et son corps.
+struct Seen {
+    head: str
+    body: str
+}
+
+/// Le serveur : la dernière réponse du script se répète.
+struct Fake {
+    listener_port: u16
+    script: Vec<Scripted>
+    seen: std.sync.Channel<Seen>
+    served: std.sync.Atomic<u64>
+    active: std.sync.Atomic<u64>
+    peak: std.sync.Atomic<u64>
+    /// Les requêtes que l'appelant a abandonnées avant leur réponse.
+    abandoned: std.sync.Channel<bool>
+}
+
+/// Un serveur qui écoute sur un port libre : à fermer par l'appelant, et à servir par `fake_serve`.
+fn fake_start(move script: Vec<Scripted>) -> (std.os.Fd, Fake) needs { std.sys.Net } fails { std.sys.IoError } {
+    let any: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(2130706433), port: 0 }
+    let listener = std.sys.Net.listen(any, .{ backlog: 16 })?
+    let port: u16 = std.sys.Net.local_port(listener) ?? 0
+    (
+        move listener,
+        Fake {
+            listener_port: port,
+            script,
+            seen: std.sync.Channel.unbounded<Seen>(),
+            served: std.sync.Atomic.new(0u64),
+            active: std.sync.Atomic.new(0u64),
+            peak: std.sync.Atomic.new(0u64),
+            abandoned: std.sync.Channel.unbounded<bool>(),
+        },
+    )
+}
+
+fn fake_stop(move listener: std.os.Fd, move fake: Fake) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move listener)
+    let Fake { seen, abandoned, .. } = move fake
+    std.sync.Channel.release(move seen)
+    std.sync.Channel.release(move abandoned)
+}
+
+fn Fake.url(f: Fake) -> str {
+    "http://127.0.0.1:${f.listener_port}"
+}
+
+/// La requête suivante, dans l'ordre d'arrivée.
+fn Fake.next(f: Fake) -> Seen {
+    let got: Option<Seen> = try f.seen.recv()
+    move got ?? Seen { head: "", body: "" }
+}
+
+/// Vrai si un appelant raccroche dans les cinq secondes avant d'avoir sa réponse.
+fn Fake.saw_abandon(f: Fake) -> bool {
+    f.abandoned.recv_timeout(5_000_000_000).is_ok()
+}
+
+/// Sert jusqu'à l'annulation de la tâche, quatre requêtes à la fois au plus.
+fn fake_serve(listener: std.os.Fd, fake: Fake)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let _ = std.tasks.run_workers(4) { _i =>
+        loop {
+            match move try std.sys.Net.accept(listener) {
+                .Ok(fd) => {
+                    fake_answer(fd, fake)
+                    std.sys.Net.close_quiet(move fd)
+                },
+                .Err(_) => break,
+            }
+        }
+    }
+}
+
+fn fake_answer(fd: std.os.Fd, fake: Fake) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Ok(poll) = move try watch(fd) else { return }
+    defer unwatch(mut poll)
+    let rx = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    let head_len: u64 = 0
+    let want: u64 = 0
+    loop {
+        if head_len == 0 {
+            let end = std.bytes.find(rx, 0, rx.len(), b"\r\n\r\n")
+            if end < rx.len() {
+                head_len = end + 4
+                let head = std.text.from_utf8_lossy(rx.view_range(0, end))
+                let at = head.find("content-length: ") ?? head.len()
+                let tail: str = if at < head.len() { head[at + 16..].clone() } else { "0" }
+                let stop = tail.find("\r") ?? tail.len()
+                want = head_len + (std.num.parse_u64(tail[0..stop]) ?? 0)
+            }
+        }
+        if head_len > 0 && rx.len() >= want { break }
+        let got: Option<u64> = try read_fd(fd, mut poll, mut rx, 65536, deadline)
+        if (got ?? 0) == 0 { return }
+    }
+    let rank = fake.served.fetch_add(1, .AcqRel)
+    let at = if rank < fake.script.len() { rank } else { fake.script.len() - 1 }
+    let now_active = fake.active.fetch_add(1, .AcqRel) + 1
+    if now_active > fake.peak.load(.Acquire) { fake.peak.store(now_active, .Release) }
+    let _ = fake.seen.try_send(Seen {
+        head: std.text.from_utf8_lossy(rx.view_range(0, head_len)),
+        body: std.text.from_utf8_lossy(rx.view_range(head_len, rx.len())),
+    })
+    let status = fake.script[at].status
+    let body = fake.script[at].body.clone()
+    // Pendant l'attente, un appelant qui raccroche termine la lecture avant le délai.
+    let until = std.sys.Clock.now() + fake.script[at].delay_ms * 1_000_000
+    let early: Option<u64> = try read_fd(fd, mut poll, mut rx, 16, until)
+    let _ = fake.active.fetch_sub(1, .AcqRel)
+    if early is .Some(_) || std.sys.Clock.now() < until {
+        let _ = fake.abandoned.try_send(true)
+        return
+    }
+    let reply = std.bytes.Bytes.new()
+    reply.push_bytes(std.bytes.of_str("HTTP/1.1 $status X\r\ncontent-length: ${body.len()}\r\n\r\n$body"))
+    let _ = try write_fd(fd, mut poll, reply, deadline)
+}

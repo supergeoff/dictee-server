@@ -1,0 +1,106 @@
+namespace tools
+
+/// Un clone factice de stack-ui, sans dépôt git tant que `commit` n'est pas appelé.
+fn clone_of(root: str) -> str needs { std.sys.Fs } {
+    let source = "$root/stack-ui"
+    let made: Option<()> = try std.sys.Fs.make_dir_all("$source/components")
+    let fonts: Option<()> = try std.sys.Fs.make_dir_all("$source/fonts")
+    assert made is .Some(_) && fonts is .Some(_)
+    for (name, text) in [
+        ("tokens.css", "@font-face { src: url(\"fonts/Figtree-Variable.ttf\"); }\n"),
+        ("components/bundle.css", ".carte {}\n"),
+        ("fonts/Figtree-Variable.ttf", "police"),
+        ("fonts/OFL.txt", "licence"),
+    ] {
+        let written: Option<()> = try std.sys.write_text("$source/$name", text)
+        assert written is .Some(_)
+    }
+    source
+}
+
+fn commit(source: str) needs { std.sys.Process } {
+    let commands: Vec<Vec<str>> = [
+        ["init", "-q"],
+        ["add", "-A"],
+        ["-c", "commit.gpgsign=false", "-c", "user.name=Anna", "-c", "user.email=anna@exemple.test", "commit", "-qm", "copie"],
+    ]
+    for args in commands {
+        let cmd = std.sys.command("git")
+        cmd.args = ["-C", source.clone()]
+        for a in args { cmd.args.push(a.clone()) }
+        let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        assert done is .Some(_)
+    }
+}
+
+/// Le dépôt de dictee tel que la réécriture des fichiers embarqués le lit.
+fn repo_of(root: str) -> str needs { std.sys.Fs } {
+    let repo = "$root/repo"
+    for dir in ["dictee/assets/htmx", "dictee/assets/fonts", "dictee/assets/stack-ui", "dictee/src"] {
+        let made: Option<()> = try std.sys.Fs.make_dir_all("$repo/$dir")
+        assert made is .Some(_)
+    }
+    for name in ["icon.svg", "apple-touch-icon.png", "htmx/htmx.min.js"] {
+        let written: Option<()> = try std.sys.write_text("$repo/dictee/assets/$name", "abc")
+        assert written is .Some(_)
+    }
+    repo
+}
+
+fn text_of(path: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text ?? ""
+}
+
+test "la copie de Stack UI vient d'un commit, et le binaire l'embarque" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let dir = std.test.TempDir.new_in("/tmp", "stackui")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root: str = dir.path().clone()
+        let source = clone_of(root)
+        let repo = repo_of(root)
+
+        assert sync_stack_ui([], repo) == 2
+        assert sync_stack_ui(["$root/absent"], repo) == 2
+        assert sync_stack_ui([source.clone()], repo) == 128
+
+        commit(source)
+        assert sync_stack_ui([source.clone()], repo) == 0
+        let sheet = text_of("$repo/dictee/assets/stack-ui/stack-ui.css")
+        assert sheet.starts_with("/* Stack UI, commit ")
+        assert sheet.contains("url(\"/fonts/Figtree-Variable.ttf\")") && sheet.contains(".carte {}")
+        assert !text_of("$repo/dictee/assets/stack-ui/VERSION").trim().is_empty()
+        assert text_of("$repo/dictee/assets/fonts/Figtree-Variable.ttf") == "police"
+        assert text_of("$repo/dictee/assets/fonts/OFL.txt") == "licence"
+        let embedded = text_of("$repo/dictee/src/web_assets.blood")
+        assert embedded.contains("\n/// `icon.svg`, en base64.\npub const ICON_SVG: str = \"YWJj\"\n")
+        assert embedded.contains("pub const FIGTREE_TTF: str = \"cG9saWNl\"\n")
+
+        let written: Option<()> = try std.sys.write_text("$source/tokens.css", "modifié\n")
+        assert written is .Some(_)
+        assert sync_stack_ui([source.clone()], repo) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("modifications non validées")
+    }
+}
+
+test "une feuille sans l'URL de la police est refusée" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let dir = std.test.TempDir.new_in("/tmp", "stackui")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root: str = dir.path().clone()
+        let source = clone_of(root)
+        let written: Option<()> = try std.sys.write_text("$source/tokens.css", ":root {}\n")
+        assert written is .Some(_)
+        commit(source)
+        assert sync_stack_ui([source], repo_of(root)) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("le @font-face a changé")
+    }
+}
+
+test "s2s-check construit les deux images et valide la configuration" {
+    let commands = s2s_commands("abc", "/depot")
+    assert commands.len() == 4
+    assert commands[0] == ["build", "--build-arg", "S2S_REF=abc", "-t", "conversation-check", "s2s"]
+    assert commands[1].contains("/depot/s2s/conversation.yaml:/config/conversation.yaml:ro")
+    assert commands[3] == ["build", "-t", "conversation-gate-check", "s2s/gate"]
+}

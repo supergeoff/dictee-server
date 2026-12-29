@@ -1,11 +1,11 @@
-# Compose de test local, autonome : `make integration` construit les images depuis le dépôt et publie les ports sur
+# Compose de test local, autonome : `blood run tools.main -- integration` construit les images depuis le dépôt et publie les ports sur
 # 127.0.0.1. Le compose qui fait tourner dictee en production vit dans la plateforme, seule source des composes. Celui-ci en
 # reprend les services et les limites de mémoire. La version de CrispASR n'y est pas écrite : elle vient de la variable
-# CRISPASR_VERSION, que `make integration` exige (CRISPASR_VERSION=<version> make integration, avec la valeur du compose
-# de la plateforme). `make integration` demande donc CRISPASR_VERSION, PTTS_MODEL et HF_TOKEN : les deux dernières vont dans
-# le .env que fabrique integration/make-env.sh.
+# CRISPASR_VERSION, que cette commande exige (CRISPASR_VERSION=<version> blood run tools.main -- integration, avec la valeur du compose
+# de la plateforme). La commande demande donc CRISPASR_VERSION, PTTS_MODEL et HF_TOKEN : les deux dernières vont dans
+# le .env que fabrique la sous-commande `make-env` de tools.
 
-# La version de CrispASR vient de CRISPASR_VERSION (voir plus haut) : CRISPASR_VERSION=<version> make integration.
+# La version de CrispASR vient de CRISPASR_VERSION (voir plus haut) : CRISPASR_VERSION=<version> blood run tools.main -- integration.
 x-crispasr-build: &crispasr-build
   context: ./crispasr
   args:
@@ -65,7 +65,7 @@ services:
       args:
         CRISPASR_VERSION: "${CRISPASR_VERSION:-}"
     restart: unless-stopped
-    # Docker attend 30 s après SIGTERM avant SIGKILL : uvicorn en laisse 20 aux requêtes, puis arrête les tâches.
+    # Docker attend 30 s après SIGTERM avant SIGKILL : dictee en laisse 20 aux requêtes, puis arrête les tâches.
     stop_grace_period: 30s
     env_file: .env
     ports:
@@ -83,7 +83,7 @@ services:
       phonon:
         condition: service_started
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      test: ["CMD", "dictee", "healthcheck"]
       interval: 30s
       timeout: 10s
       retries: 3

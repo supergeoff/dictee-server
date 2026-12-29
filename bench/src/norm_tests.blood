@@ -1,0 +1,21 @@
+namespace bench
+
+test "les identifiants gardent leur rang" {
+    let n = Norm.new()
+    let a = "trn_01KDJ6V4Q5ZZZZZZZZZZZZZZZZ"
+    assert n.text("$a puis $a") == "<trn 1> puis <trn 1>"
+    assert n.text("{\"created_at\":1766900000,\"n\":3}") == "{\"created_at\":<instant>,\"n\":3}"
+    assert n.log("2026-12-28 12:00:00,123 INFO engine_ms=42 llm_ms=-") == "<date et heure> INFO engine_ms=<durée> llm_ms=-"
+}
+
+test "le HTML perd ses espaces entre balises" {
+    assert norm_html("<p>\n  <b>é à</b>\n</p><i>x</i>") == "<p>\n<b>é à</b>\n</p>\n<i>x</i>"
+}
+
+test "les ajouts de htmx disparaissent" {
+    assert norm_html("<a hx-boost=\"true\" id=\"x\">y</a><script src=\"/h.js\"></script>") == "<a id=\"x\">y</a>"
+}
+
+test "le contenu d'une zone de texte est gardé tel quel" {
+    assert norm_html("<p>\n <textarea name=\"g\">a\n\n  b </textarea>\n</p>") == "<p>\n<textarea name=\"g\">a\n\n  b </textarea>\n</p>"
+}

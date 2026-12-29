@@ -1,0 +1,6 @@
+> tools compat --points 1 --skip-gate
+code 1
+sortie ECHEC : audio d'entrée par l'alias speech :
+> tools compat --points 1 --skip-gate
+code 1
+sortie ECHEC : audio d'entrée par l'alias speech :

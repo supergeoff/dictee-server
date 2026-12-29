@@ -1,0 +1,19 @@
+> POST /v1/audio/speech {"input": "Échauffement.", "response_format": "pcm"}
+< 200
+< content-type: audio/pcm
+< transfer-encoding: chunked
+(pcm, 5 dixièmes de seconde)
+> POST /v1/audio/speech {"input": "Première.", "response_format": "pcm"}
+> POST /v1/audio/speech {"input": "Seconde.", "response_format": "pcm"}
+synthèses parties pendant que la première attend : 1
+< 200
+< content-type: audio/pcm
+< transfer-encoding: chunked
+(pcm, 5 dixièmes de seconde)
+< 200
+< content-type: audio/pcm
+< transfer-encoding: chunked
+(pcm, 3 dixièmes de seconde)
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"Échauffement.","voice":"Sofia","response_format":"pcm"}
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"Première.","voice":"Sofia","response_format":"pcm"}
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"Seconde.","voice":"Lucien","response_format":"pcm"}

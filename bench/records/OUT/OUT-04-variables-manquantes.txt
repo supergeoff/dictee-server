@@ -1,0 +1,9 @@
+> tools compat
+code 1
+sortie ECHEC : CONVERSATION_URL, CONVERSATION_GATE_KEY, LITELLM_URL et LITELLM_KEY doivent être définies.
+> tools compat
+code 1
+sortie ECHEC : CONVERSATION_URL, CONVERSATION_GATE_KEY, LITELLM_URL et LITELLM_KEY doivent être définies.
+> tools compat --skip-gate
+code 1
+sortie ECHEC : CONVERSATION_URL, LITELLM_URL et LITELLM_KEY doivent être définies.

@@ -1,0 +1,6 @@
+> HEAD /icon.svg
+< 200
+< cache-control: public, max-age=86400
+< content-length: 788
+< content-type: image/svg+xml
+cache : public, max-age=86400

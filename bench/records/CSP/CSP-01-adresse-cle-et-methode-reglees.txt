@@ -1,0 +1,12 @@
+> POST /v1/audio/transcriptions {file=3100 ms}
+< 200
+< content-length: 34
+< content-type: application/json
+{"text":"Bonjour à tous. Salut."}
+> POST /v1/audio/transcriptions {model=dictee-diarize, file=3200 ms}
+< 200
+< content-length: 45
+< content-type: application/json
+{"text":"A : Bonjour à tous.\n\nB : Salut."}
+reçu asr POST /v1/audio/transcriptions auth=[Bearer autre-cle] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 99244 octets crc=2089768468]
+reçu asr POST /v1/audio/transcriptions auth=[Bearer autre-cle] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="diarize" = true] [name="diarize_method" = pyannote] [name="file"; filename="audio.wav" audio/wav 102444 octets crc=2117722037]

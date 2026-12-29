@@ -1,0 +1,418 @@
+namespace dictee
+
+/// Lance une commande de préparation et vérifie qu'elle réussit.
+fn run_tool(program: str, args: Vec<str>) needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let ran = try std.sys.Process.run_status(cmd)
+    let ok = match ran {
+        .Ok(out) => out.status == (std.sys.Exit.Code { code: 0 }),
+        .Err(_) => false,
+    }
+    assert ok
+}
+
+/// Un sinus à 440 Hz écrit par ffmpeg au chemin `path`, avec les options de sortie `extra`.
+fn make_audio(path: str, seconds: str, extra: Vec<str>) needs { std.sys.Process } {
+    let args: Vec<str> = ["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=$seconds"]
+    args.append_move(extra.clone())
+    args.push(path.clone())
+    run_tool("ffmpeg", args)
+}
+
+/// Du PCM16 d'un signal carré d'amplitude 12000, muet dans les intervalles de `silences`.
+fn tone_pcm(seconds: f64, silences: [(f64, f64)]) -> std.bytes.Bytes {
+    let pcm = std.bytes.Bytes.new()
+    let count = py_round(seconds * 16000.0).to_u64()
+    for n in 0..count {
+        let at = n.to_f64() / 16000.0
+        let level: u64 = if (n / 18) % 2 == 0 { 12000 } else { 65536 - 12000 }
+        for s in silences {
+            if at >= s.0 && at < s.1 { level = 0 }
+        }
+        pcm.push_byte((level % 256).to_u8())
+        pcm.push_byte((level / 256).to_u8())
+    }
+    pcm
+}
+
+fn write_wav(path: str, pcm: std.bytes.Bytes) needs { std.sys.Fs } {
+    let wav = wav_header(pcm.len())
+    wav.append_move(std.bytes.Bytes.into_vec(pcm.clone()))
+    assert (try std.sys.Fs.write(path, wav)).is_ok()
+}
+
+fn contents(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    std.sys.Fs.read(path) ?? []
+}
+
+fn missing(path: str) -> bool needs { std.sys.Fs } {
+    !(std.sys.Fs.exists(path) ?? true)
+}
+
+/// Vrai si un processus lancé porte `needle` dans ses arguments.
+/// Attend qu'un processus porte `needle` dans sa ligne de commande.
+fn await_running(needle: str) needs { std.sys.Fs, std.tasks.Tasks } {
+    while !running(needle) {
+        let _ = try std.tasks.sleep(std.time.millis(10))
+    }
+}
+
+fn running(needle: str) -> bool needs { std.sys.Fs } {
+    let found = false
+    let processes: Vec<std.sys.DirEntry> = std.sys.Fs.list("/proc") ?? []
+    for entry in processes {
+        let line = std.bytes.Bytes.new()
+        if (try std.sys.Fs.read_into("/proc/${entry.name}/cmdline", mut line)).is_ok() {
+            if std.text.from_utf8_lossy(line).contains(needle) { found = true }
+        }
+    }
+    found
+}
+
+fn decode(src: str, dst: str, max_seconds: f64) -> Result<f64, MediaError>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    try { decode_wav16k(src, dst, max_seconds, .None, { => true })? }
+}
+
+fn decode_refusal(result: Result<f64, MediaError>) -> str {
+    match result {
+        .Err(.Unreadable(m)) => "unreadable: $m",
+        .Err(.TooLong(m)) => "too long: $m",
+        .Err(.Refused) => "refused",
+        .Err(.Cancelled) => "cancelled",
+        .Err(.Broken(m)) => "broken: $m",
+        .Ok(_) => "ok",
+    }
+}
+
+fn decoded_seconds(result: Result<f64, MediaError>) -> f64 {
+    match result {
+        .Ok(s) => s,
+        .Err(_) => -1.0,
+    }
+}
+
+fn close_to(got: f64, want: f64, tolerance: f64) -> bool {
+    (got - want).abs() <= tolerance
+}
+
+test "l'en-tête canonique" {
+    let want: Vec<u8> = [
+        'R', 'I', 'F', 'F', 40, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 1, 0, 128, 62, 0, 0,
+        0, 125, 0, 0, 2, 0, 16, 0, 'd', 'a', 't', 'a', 4, 0, 0, 0,
+    ]
+    assert wav_header(4) == want
+}
+
+test "tous les conteneurs acceptés deviennent un WAV mono à 16 kHz" {
+    provide {
+        std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks
+    } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-media")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let dst = dir.join("decoded.wav")?
+        let names: Vec<(str, str)> = [
+            ("tone.mp3", ""), ("tone.m4a", ""), ("tone.mp4", ""), ("tone.3gp", "aac"), ("tone.ogg", "libopus"),
+            ("tone.webm", "libopus"), ("tone.flac", ""), ("tone.aac", ""), ("tone.aiff", ""), ("tone.caf", ""),
+            ("tone.w64", ""), ("tone.wav", ""),
+        ]
+        for case in names {
+            let src = dir.join(case.0)?
+            let extra: Vec<str> = if case.1.is_empty() { ["-ac", "2", "-ar", "48000"] } else { ["-c:a", case.1.clone()] }
+            make_audio(src, "1", extra)
+            assert close_to(decoded_seconds(decode(src, dst, 7200.0)), 1.0, 0.15)
+        }
+        // AMR n'a pas d'encodeur : une seconde de trames à 4,75 kbit/s écrites à la main.
+        let amr: Vec<u8> = []
+        amr.append_copy(b"#!AMR\n")
+        for _ in 0..50 {
+            amr.push(4)
+            for _ in 0..12 { amr.push(0) }
+        }
+        let voice = dir.join("voice.amr")?
+        std.sys.Fs.write(voice, amr)?
+        assert close_to(decoded_seconds(decode(voice, dst, 7200.0)), 1.0, 0.15)
+        // L'index d'un m4a sans `faststart` est à la fin du fichier.
+        let m4a = contents(dir.join("tone.m4a")?)
+        let index = std.bytes.find(m4a.view_of(), 0, m4a.len(), b"moov")
+        assert index > std.bytes.find(m4a.view_of(), 0, m4a.len(), b"mdat") && index < m4a.len()
+
+        // Le fichier écrit porte l'en-tête canonique et exactement ses échantillons.
+        let seconds = decoded_seconds(decode(dir.join("tone.wav")?, dst, 7200.0))
+        let wav = contents(dst)
+        assert wav.len() == 44 + py_round(seconds * 32000.0).to_u64()
+        assert wav.view_of()[0..44] == wav_header(wav.len() - 44).view_of()
+    }
+}
+
+test "un fichier illisible, vide ou sans échantillon est refusé sans laisser de fichier" {
+    provide {
+        std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks
+    } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-media")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let dst = dir.join("decoded.wav")?
+        let bad = dir.join("bad")?
+        for content in ["", "not audio at all"] {
+            std.sys.Fs.write(bad, std.bytes.of_str(content))?
+            let said = decode_refusal(decode(bad, dst, 60.0))
+            assert said.starts_with("unreadable: ffmpeg could not decode the file (exit ")
+            assert !said.contains(dir.path())
+            assert content.is_empty() || !said.contains(content)
+            assert missing(dst)
+        }
+        let empty = dir.join("empty.wav")?
+        write_wav(empty, std.bytes.Bytes.new())
+        assert decode_refusal(decode(empty, dst, 60.0)) == "unreadable: the file contains no audio samples"
+        assert missing(dst)
+    }
+}
+
+test "les listes qui désignent des fichiers locaux sont refusées" {
+    provide {
+        std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks
+    } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-media")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        make_audio(dir.join("segment.aac")?, "1", [])
+        make_audio(dir.join("segment.wav")?, "1", [])
+        let lists: Vec<(str, str)> = [
+            (
+                "list.m3u8",
+                "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\nsegment.aac\n#EXT-X-ENDLIST\n",
+            ),
+            ("upload", "ffconcat version 1.0\nfile segment.wav\n"),
+        ]
+        for case in lists {
+            let src = dir.join(case.0)?
+            std.sys.Fs.write(src, std.bytes.of_str(case.1))?
+            // Sans liste blanche, ffmpeg lit la liste : elle est bien formée.
+            run_tool("ffmpeg", ["-nostdin", "-loglevel", "error", "-i", src.clone(), "-f", "null", "-"])
+            let said = decode_refusal(decode(src, dir.join("decoded.wav")?, 60.0))
+            assert said.contains("not on whitelist")
+        }
+    }
+}
+
+test "la durée maximale, le rappel de l'audio long et le délai" {
+    provide {
+        std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks
+    } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-media")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let dst = dir.join("decoded.wav")?
+        let src = dir.join("two.wav")?
+        make_audio(src, "2", [])
+        assert close_to(decoded_seconds(decode(src, dst, 2.0)), 2.0, 0.01)
+        assert decode_refusal(decode(src, dst, 1.9)) == "too long: the audio is longer than 1.9 seconds"
+        assert missing(dst)
+
+        let calls: u64 = 0
+        let accept = try {
+            decode_wav16k(src, dst, 60.0, .Some(1.0), { =>
+                calls += 1
+                true
+            })?
+        }
+        assert close_to(decoded_seconds(accept), 2.0, 0.01) && calls == 1
+        let under = try {
+            decode_wav16k(src, dst, 60.0, .Some(2.5), { =>
+                calls += 1
+                true
+            })?
+        }
+        assert close_to(decoded_seconds(under), 2.0, 0.01) && calls == 1
+        let refused = try {
+            decode_wav16k(src, dst, 60.0, .Some(1.0), { =>
+                calls += 1
+                false
+            })?
+        }
+        assert decode_refusal(refused) == "refused" && calls == 2
+        assert missing(dst)
+
+        // ffmpeg attend indéfiniment qu'un écrivain ouvre le tube nommé.
+        let stuck = dir.join("stuck")?
+        run_tool("mkfifo", [stuck.clone()])
+        let late = try { decode_wav16k(stuck, dst, 60.0, .None, { => true }, 0.5)? }
+        assert decode_refusal(late) == "unreadable: decoding took longer than 0.5 seconds"
+        assert missing(dst)
+        assert !running(stuck)
+    }
+}
+
+test "l'annulation d'un décodage tue ffmpeg et ne laisse pas de fichier" {
+    provide {
+        std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks
+    } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-media")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let dst = dir.join("decoded.wav")?
+        let stuck = dir.join("stuck")?
+        run_tool("mkfifo", [stuck.clone()])
+        let ended = std.sync.Channel.unbounded<str>()
+        scope {
+            let task = fork {
+                let said = decode_refusal(decode(stuck, dst, 60.0))
+                let _ = ended.try_send(move said)
+            }
+            await_running(stuck)
+            std.tasks.Task.cancel(move task)
+        }
+        assert ended.try_recv().ok() == .Some("cancelled")
+        std.sync.Channel.release(move ended)
+        assert !running(stuck)
+        assert missing(dst)
+    }
+}
+
+test "une tranche est le WAV des échantillons entre ses bornes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-media")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // L'échantillon `n` vaut `n % 20000`.
+        let pcm = std.bytes.Bytes.new()
+        for n in 0u64..48000 {
+            pcm.push_byte((n % 20000 % 256).to_u8())
+            pcm.push_byte((n % 20000 / 256).to_u8())
+        }
+        let path = dir.join("numbered.wav")?
+        write_wav(path, pcm)
+        let piece = read_wav_slice(path, 1.0, 2.5)?
+        assert piece.len() == 44 + 48000 && piece.view_of()[0..44] == wav_header(48000).view_of()
+        assert piece.view_of()[44..] == pcm.view_range(32000, 80000)
+        let tail = read_wav_slice(path, 2.0, 10.0)?
+        assert tail.len() == 44 + 32000
+    }
+}
+
+test "la chaîne atempo garde chaque étage dans les limites de ffmpeg" {
+    let cases: Vec<(f64, str)> = [
+        (1.0, ""), (2.0, "atempo=2.0"), (0.25, "atempo=0.5,atempo=0.5"), (4.0, "atempo=2.0,atempo=2.0"),
+        (0.5, "atempo=0.5"), (1.5, "atempo=1.5"), (3.0, "atempo=2.0,atempo=1.5"), (0.3, "atempo=0.5,atempo=0.6"),
+    ]
+    for case in cases { assert atempo_chain(case.0) == .Some(case.1.clone()) }
+    let outside: Vec<f64> = [0.24, 4.01, 0.0, -1.0, 5.0, 0.0 / 0.0]
+    for speed in outside { assert atempo_chain(speed) == .None }
+}
+
+test "les types de contenu" {
+    let types: Vec<str> = []
+    for fmt in ["mp3", "opus", "aac", "flac", "wav", "pcm"] { types.push(speech_content_type(fmt) ?? "") }
+    assert types == ["audio/mpeg", "audio/ogg", "audio/aac", "audio/flac", "audio/wav", "audio/pcm"]
+    assert speech_content_type("ogg") == .None && speech_content_type("MP3") == .None
+}
+
+/// Une entrée fermée qui porte `seconds` de son à 22050 Hz.
+fn speech_input(seconds: f64) -> std.sync.Channel<Vec<u8>> {
+    let input = std.sync.Channel.unbounded<Vec<u8>>()
+    let pcm = tone_pcm(seconds * 22050.0 / 16000.0, [])
+    let _ = input.try_send(std.bytes.Bytes.into_vec(move pcm))
+    input.close()
+    input
+}
+
+fn encoded(fmt: str, speed: f64) -> Vec<u8> needs { std.sys.Process, std.tasks.Tasks } {
+    let out: Vec<u8> = []
+    let source = speech_input(1.0)
+    let ran = try {
+        encode_stream(source, fmt, speed, 22050, { block =>
+            out.append_copy(block.to_vec())
+            true
+        })?
+    }
+    std.sync.Channel.release(move source)
+    assert ran.is_ok()
+    out
+}
+
+fn starts_with_bytes(data: Vec<u8>, magic: [u8]) -> bool {
+    data.len() >= magic.len && data.view_of()[0..magic.len] == magic
+}
+
+test "chaque format est encodé, à 24 kHz et à la vitesse demandée" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let mp3 = encoded("mp3", 1.0)
+        assert starts_with_bytes(mp3, b"ID3") || starts_with_bytes(mp3, b"\xff\xfb")
+            || starts_with_bytes(mp3, b"\xff\xf3")
+        assert starts_with_bytes(encoded("opus", 1.0), b"OggS")
+        assert starts_with_bytes(encoded("aac", 1.0), b"\xff\xf1")
+        assert starts_with_bytes(encoded("flac", 1.0), b"fLaC")
+        assert starts_with_bytes(encoded("wav", 1.0), b"RIFF")
+        let plain = encoded("pcm", 1.0).len()
+        assert plain > 47040 && plain < 48960
+        let fast = encoded("pcm", 2.0).len()
+        assert fast > 22800 && fast < 25200
+    }
+}
+
+test "le premier son sort avant la fin de l'entrée" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let input = std.sync.Channel.unbounded<Vec<u8>>()
+        let _ = input.try_send(std.bytes.Bytes.into_vec(tone_pcm(0.7, [])))
+        let fed = false
+        let out: Vec<u8> = []
+        let ran = try {
+            encode_stream(input, "mp3", 1.0, 22050, { block =>
+                out.append_copy(block.to_vec())
+                if !fed {
+                    fed = true
+                    let _ = input.try_send(std.bytes.Bytes.into_vec(tone_pcm(0.7, [])))
+                    input.close()
+                }
+                true
+            })?
+        }
+        assert ran.is_ok() && fed && out.len() > 0
+        std.sync.Channel.release(move input)
+    }
+}
+
+test "un lecteur qui s'arrête et un échec de ffmpeg ne laissent aucun processus" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let long = speech_input(20.0)
+        let blocks: u64 = 0
+        let early = try {
+            encode_stream(long, "pcm", 1.0, 22049, { _ =>
+                blocks += 1
+                false
+            })?
+        }
+        assert early.is_ok() && blocks == 1
+        assert !running("22049")
+        // ffmpeg refuse cette fréquence, et son échec arrive alors que l'entrée reste ouverte.
+        let open = std.sync.Channel.unbounded<Vec<u8>>()
+        let _ = open.try_send(std.bytes.Bytes.into_vec(tone_pcm(0.1, [])))
+        let said = match try { encode_stream(open, "mp3", 1.0, std.u64.MAX, { _ => true })? } {
+            .Err(.Broken(m)) => m.clone(),
+            _ => "",
+        }
+        assert said.starts_with("ffmpeg failed to encode (exit ")
+        std.sync.Channel.release(move long)
+        std.sync.Channel.release(move open)
+    }
+}
+
+test "l'annulation d'un encodage tue ffmpeg" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let input = std.sync.Channel.unbounded<Vec<u8>>()
+        let ended = std.sync.Channel.unbounded<bool>()
+        scope {
+            let task = fork {
+                let ran: Result<(), MediaError> = try { encode_stream(input, "pcm", 1.0, 22047, { _ => true })? }
+                let cancelled = match ran {
+                    .Err(.Cancelled) => true,
+                    _ => false,
+                }
+                let _ = ended.try_send(cancelled)
+            }
+            await_running("22047")
+            std.tasks.Task.cancel(move task)
+        }
+        assert ended.try_recv().ok() == .Some(true)
+        assert !running("22047")
+        std.sync.Channel.release(move input)
+        std.sync.Channel.release(move ended)
+    }
+}

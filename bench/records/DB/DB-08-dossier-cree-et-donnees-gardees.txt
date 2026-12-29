@@ -1,0 +1,18 @@
+base créée : true
+dossier des tâches créé : true
+> GET /v1/models
+< 401
+< content-length: 120
+< content-type: application/json
+{"error":{"message":"Incorrect API key provided.","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}
+> POST /v1/audio/transcriptions {background=true, file=2200 ms}
+< 200
+< content-length: 223
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"queued","model":"","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":2.2,"progress":0.0,"error":null,"output":null}
+programme relancé
+> GET /v1/audio/transcriptions/<trn 1>
+< 200
+< content-length: 268
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"completed","model":"","created_at":<instant>,"completed_at":<instant>,"expires_at":<instant>,"duration":2.2,"progress":1.0,"error":null,"output":{"text":"Bonjour à tous. Salut."}}

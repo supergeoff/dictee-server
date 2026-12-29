@@ -1,0 +1,426 @@
+/// La route `POST /v1/audio/speech`, compatible avec celle d'OpenAI.
+///
+/// La première phrase est synthétisée avant d'ouvrir la réponse, puis un seul ffmpeg encode le son de toutes les phrases,
+/// synthétisées l'une après l'autre, au fil de l'eau. Chaque requête écrit une ligne au journal, qui ne contient ni le
+/// texte à dire ni l'audio.
+namespace dictee
+
+/// Au-delà, la synthèse durerait plusieurs minutes : c'est la limite de l'API d'OpenAI.
+const MAX_INPUT_CHARS: u64 = 4096
+/// Le corps d'une requête est un petit objet JSON, lu en mémoire.
+const MAX_BODY_BYTES: u64 = 1024 * 1024
+/// La langue de la synthèse, quelle que soit la requête.
+const LANGUAGE: str = "fr"
+/// Le statut que le journal donne à une requête dont le client a raccroché.
+const CLIENT_CLOSED: u16 = 499
+
+/// Les champs du corps qui pilotent la synthèse, une fois validés.
+struct SpeechParams {
+    text: str
+    voice: Option<str>
+    format: str
+    content_type: str
+    speed: f64
+}
+
+/// Ce que la ligne de journal dit d'une requête ; un champ resté inconnu s'écrit `-`. `first_ms` va de l'arrivée de la
+/// requête au premier son du moteur, `engine_ms` cumule le temps des appels au moteur, même abandonnés.
+struct SpeechTrace {
+    started: u64
+    user: str = "-"
+    model: str = "-"
+    chars: Option<u64> = .None
+    sentences: Option<u64> = .None
+    voice: str = "-"
+    format: str = "-"
+    first_ms: Option<i64> = .None
+    engine_ms: Option<i64> = .None
+}
+
+fn count_text(value: Option<u64>) -> str {
+    match value {
+        .Some(n) => "$n",
+        .None => "-",
+    }
+}
+
+fn ms_text(value: Option<i64>) -> str {
+    match value {
+        .Some(n) => "$n",
+        .None => "-",
+    }
+}
+
+fn SpeechTrace.log(t: SpeechTrace, status: u16) needs { std.sys.Stdio, std.sys.Clock } {
+    info(
+        "user=${t.user} route=speech model=${t.model} chars=${count_text(t.chars)} sentences=${count_text(t.sentences)} voice=${t.voice} format=${t.format} first_ms=${ms_text(t.first_ms)} engine_ms=${ms_text(t.engine_ms)} status=$status",
+    )
+}
+
+/// Compte dans `engine_ms` un appel au moteur parti à `called`.
+fn SpeechTrace.engine_call(mut t: SpeechTrace, called: u64) needs { std.sys.Clock } {
+    t.engine_ms = .Some((t.engine_ms ?? 0) + elapsed_ms(called))
+}
+
+fn bad_param(message: str, param: str, code: Option<str>) -> ApiError {
+    ApiError { status: 400, message: message.clone(), param: .Some(param.clone()), code: code.clone() }
+}
+
+fn bad_body(message: str) -> ApiError {
+    ApiError { status: 400, message: message.clone() }
+}
+
+fn starts(body: [u8], first: u8, second: u8) -> bool {
+    body.len >= 2 && body[0] == first && body[1] == second
+}
+
+/// Le texte d'un corps comme `json.loads` le décode : UTF-8, avec ou sans marque d'ordre, UTF-16 ou UTF-32.
+fn body_text(body: [u8]) -> Option<str> {
+    let n = body.len
+    if n >= 4 && starts(body, 0, 0) && body[2] == 0xFE && body[3] == 0xFF { return wide_text(body, 4, 4, true) }
+    if n >= 4 && starts(body, 0xFF, 0xFE) && body[2] == 0 && body[3] == 0 { return wide_text(body, 4, 4, false) }
+    if starts(body, 0xFE, 0xFF) { return wide_text(body, 2, 2, true) }
+    if starts(body, 0xFF, 0xFE) { return wide_text(body, 2, 2, false) }
+    let from: u64 = if n >= 3 && starts(body, 0xEF, 0xBB) && body[2] == 0xBF { 3 } else { 0 }
+    if from == 0 && n >= 4 {
+        if body[0] == 0 { return wide_text(body, 0, if body[1] != 0 { 2 } else { 4 }, true) }
+        if body[1] == 0 { return wide_text(body, 0, if body[2] != 0 || body[3] != 0 { 2 } else { 4 }, false) }
+    }
+    if from == 0 && n == 2 && (body[0] == 0 || body[1] == 0) { return wide_text(body, 0, 2, body[0] == 0) }
+    try std.text.from_utf8_slice(body[from..n])
+}
+
+/// Un texte en unités de `width` octets. Un substitut isolé s'écrit comme son échappement JSON.
+fn wide_text(body: [u8], from: u64, width: u64, big: bool) -> Option<str> {
+    if (body.len - from) % width != 0 { return .None }
+    let out = ""
+    let high: u32 = 0
+    let at = from
+    while at < body.len {
+        let unit: u32 = 0
+        for i in 0..width { unit = unit * 256 + body[at + (if big { i } else { width - 1 - i })].to_u32() }
+        at += width
+        if high != 0 && unit >= 0xDC00 && unit <= 0xDFFF {
+            out.push_scalar(0x10000 + (high - 0xD800) * 0x400 + (unit - 0xDC00))
+            high = 0
+            continue
+        }
+        if high != 0 { push_surrogate(mut out, high) }
+        high = 0
+        if width == 2 && unit >= 0xD800 && unit <= 0xDBFF {
+            high = unit
+        } else if unit >= 0xD800 && unit <= 0xDFFF {
+            push_surrogate(mut out, unit)
+        } else if unit <= 0x10FFFF {
+            out.push_scalar(unit)
+        } else {
+            return .None
+        }
+    }
+    if high != 0 { push_surrogate(mut out, high) }
+    .Some(out)
+}
+
+fn push_surrogate(mut out: str, unit: u32) {
+    out.push("\\u")
+    std.text.push_hex_u64(mut out, unit.to_u64(), 4)
+}
+
+/// Valide les champs dans l'ordre `input`, `response_format`, `speed` ; la première erreur est rendue. Une voix qui
+/// n'est pas un texte est ignorée, comme tout autre champ, et `model` ne sert qu'au journal.
+fn speech_params(body: [u8], mut trace: SpeechTrace) -> SpeechParams fails { ApiError } {
+    let .Some(text) = body_text(body) else { fail bad_body("The request body must be valid JSON.") }
+    let .Ok(data) = move try py_json(text) else { fail bad_body("The request body must be valid JSON.") }
+    let .Object(_) = data else { fail bad_body("The request body must be a JSON object.") }
+    if data.get("model") is .Some(.Str(model)) { trace.model = loggable(model.text) }
+    let input: PyStr = match data.get("input") {
+        .None => fail missing_input(),
+        .Some(.Null) => fail missing_input(),
+        .Some(.Str(s)) => PyStr { text: s.text.clone(), lone_surrogate: s.lone_surrogate },
+        .Some(_) => fail bad_param("'input' must be a string.", "input", .Some("invalid_type")),
+    }
+    let chars = py_len(input.text)
+    trace.chars = .Some(chars)
+    if py_strip(input.text).is_empty() {
+        fail bad_param("'input' must not be empty.", "input", .Some("empty_string"))
+    }
+    if chars > MAX_INPUT_CHARS {
+        let message = "'input' is longer than $MAX_INPUT_CHARS characters."
+        fail bad_param(message, "input", .Some("string_above_max_length"))
+    }
+    if !has_speech(input.text) {
+        fail bad_param("'input' must contain a letter or a digit.", "input", .Some("invalid_value"))
+    }
+    if input.lone_surrogate { fail bad_param("'input' must be valid Unicode text.", "input", .Some("invalid_value")) }
+
+    let format: str = match data.get("response_format") {
+        .None => "mp3",
+        .Some(.Null) => "mp3",
+        .Some(.Str(s)) => s.text.clone(),
+        .Some(_) => "",
+    }
+    let .Some(content_type) = speech_content_type(format) else {
+        let message = "Unsupported response_format. Use one of: mp3, opus, aac, flac, wav, pcm."
+        fail bad_param(message, "response_format", .None)
+    }
+    trace.format = format.clone()
+
+    let speed: Option<f64> = match data.get("speed") {
+        .None => .Some(1.0),
+        .Some(.Null) => .Some(1.0),
+        .Some(.Int(n)) => .Some(n.to_f64()),
+        .Some(.Float(x)) => .Some(x),
+        .Some(_) => .None,
+    }
+    let number = speed ?? 0.0
+    if !(number >= MIN_SPEED && number <= MAX_SPEED) {
+        fail bad_param("speed must be a number between 0.25 and 4.", "speed", .None)
+    }
+    let voice: Option<str> = match data.get("voice") {
+        .Some(.Str(s)) => .Some(s.text.clone()),
+        _ => .None,
+    }
+    SpeechParams { text: input.text.clone(), voice, format, content_type, speed: number }
+}
+
+fn missing_input() -> ApiError {
+    bad_param("Missing required parameter: 'input'.", "input", .Some("missing_required_parameter"))
+}
+
+/// Comment une attente du moteur se termine.
+enum Awaited<T> {
+    Done(T),
+    Refused(EngineError),
+    /// Le client a raccroché.
+    Left,
+}
+
+fn voices_listed() -> Awaited<Vec<str>> needs { Synthesizer, WebCache } {
+    match move try list_voices() {
+        .Ok(names) => .Done(move names),
+        .Err(error) => .Refused(error),
+    }
+}
+
+fn say_sentence(sentence: str, voice: str) -> Awaited<Vec<u8>> needs { Synthesizer } {
+    match move try Synthesizer.speak(sentence, voice, LANGUAGE) {
+        .Ok(pcm) => .Done(move pcm),
+        .Err(error) => .Refused(error),
+    }
+}
+
+fn hung_up<T>(fd: std.os.BorrowedFd) -> Awaited<T> needs { std.sys.Poll, std.tasks.Tasks } {
+    wait_hangup(fd)
+    .Left
+}
+
+/// Ce que la route a à faire une fois la requête traitée : envoyer une réponse, ou rien.
+enum SpeechOutcome {
+    Whole(Reply),
+    /// Le client est parti : reste à le journaliser.
+    Left,
+    /// Le son est écrit : reste à journaliser le statut puis à terminer la réponse.
+    Streamed(u16),
+}
+
+/// Répond à la requête. La réponse rendue reste à envoyer ; `None` dit que la route n'a plus rien à écrire.
+pub fn speech_route(mut c: Conn, r: Request, app: App) -> Option<Reply> needs { World } fails { Gone } {
+    let trace = SpeechTrace { started: std.sys.Clock.now() }
+    let outcome: SpeechOutcome = try { answer_speech(mut c, r, app, mut trace)? } catch {
+        ApiError { status, message, kind, code, param } =>
+            .Whole(json_reply(status, envelope(message, kind, param, code))),
+        StoreError { .. } => .Whole(unexpected_error("OperationalError").reply()),
+        Gone { .. } => {
+            trace.log(CLIENT_CLOSED)
+            fail Gone {}
+        },
+    }
+    match move outcome {
+        .Whole(reply) => {
+            trace.log(reply.status)
+            .Some(move reply)
+        },
+        .Left => {
+            c.closing = true
+            trace.log(CLIENT_CLOSED)
+            .None
+        },
+        // La ligne du journal précède la fin de la réponse : elle est écrite quand le client la voit finie.
+        .Streamed(status) => {
+            trace.log(status)
+            if (try c.end_stream()).is_err() { c.closing = true }
+            .None
+        },
+    }
+}
+
+fn answer_speech(mut c: Conn, r: Request, app: App, mut trace: SpeechTrace) -> SpeechOutcome
+    needs { World } fails { ApiError, StoreError, Gone } {
+    let caller = require_caller(r, app.settings)?
+    trace.user = caller.logged()
+    let .Some(body) = c.whole_body(MAX_BODY_BYTES)? else {
+        let message = "The request body is larger than the limit of 1 MiB."
+        fail ApiError { status: 413, message, code: .Some("payload_too_large") }
+    }
+    let params = speech_params(body, mut trace)?
+    let sentences = split_sentences(params.text, MAX_SENTENCE_CHARS)
+    trace.sentences = .Some(sentences.len())
+    let stored = match caller.user_id {
+        .Some(id) => Accounts.settings_of(id)?,
+        .None => StoredSettings {},
+    }
+    let profile = effective_profile(stored, app.settings.default_voice)
+
+    if !app.lanes.streams.wait(SPEECH_THREADS, c.fd) { fail Gone {} }
+    defer app.lanes.streams.give(SPEECH_THREADS)
+    // La première phrase précède le statut : une panne du moteur est alors une réponse d'erreur ordinaire.
+    let fd = c.fd.borrow()
+    let called = std.sys.Clock.now()
+    let listed: Awaited<Vec<str>> = race { voices_listed(), hung_up(fd) }
+    trace.engine_call(called)
+    let available: Vec<str> = match move listed {
+        .Done(names) => move names,
+        .Refused(error) => fail engine_failure(error),
+        .Left => return .Left,
+    }
+    let voice = resolve_voice(params.voice ?? "", profile.voice, available, app.settings.default_voice)
+    trace.voice = loggable(voice)
+
+    let called = std.sys.Clock.now()
+    let said: Awaited<Vec<u8>> = race { say_sentence(sentences[0], voice), hung_up(fd) }
+    trace.engine_call(called)
+    let first: Vec<u8> = match move said {
+        .Done(pcm) => move pcm,
+        .Refused(error) => fail engine_failure(error),
+        .Left => return .Left,
+    }
+    trace.first_ms = .Some(elapsed_ms(trace.started))
+    stream_speech(mut c, params, sentences, voice, move first, mut trace)
+}
+
+/// Ce que la synthèse des phrases suivantes a donné : la panne qui l'a arrêtée.
+struct Fed {
+    failure: Option<EngineError> = .None
+}
+
+/// Pose dans `input`, qui a déjà le PCM de la première phrase, celui des suivantes à mesure de leur synthèse, puis le
+/// ferme. Le temps passé dans le moteur s'ajoute à `spent_ms`, même si l'appel est abandonné.
+fn feed_sentences(
+    input: std.sync.Channel<Vec<u8>>, sentences: Vec<str>, voice: str, spent_ms: std.sync.Atomic<i64>,
+) -> Fed
+    needs { Synthesizer, std.sys.Clock } {
+    let fed = Fed {}
+    for i in 1..sentences.len() {
+        if std.tasks.scope_cancelled() { break }
+        let called = std.sys.Clock.now()
+        let said = say_sentence(sentences[i], voice)
+        let _ = spent_ms.fetch_add(elapsed_ms(called), .AcqRel)
+        match move said {
+            .Done(pcm) => { let _ = input.try_send(move pcm) },
+            .Refused(error) => {
+                fed.failure = .Some(error)
+                break
+            },
+            .Left => break,
+        }
+    }
+    std.sync.Channel.close(input)
+    fed
+}
+
+/// Encode le PCM de `input` dans `output`, puis ferme `output`. Rend faux si ffmpeg a échoué.
+fn encode_speech(
+    input: std.sync.Channel<Vec<u8>>, output: std.sync.Channel<Vec<u8>>, format: str, speed: f64, rate: u64,
+) -> bool needs { std.sys.Process, std.tasks.Tasks } {
+    let done = (try encode_stream(input, format, speed, rate) { block =>
+        let copy = std.bytes.Bytes.new()
+        copy.push_bytes(block)
+        output.try_send(std.bytes.Bytes.into_vec(move copy)).is_ok()
+    }).is_ok()
+    std.sync.Channel.close(output)
+    done
+}
+
+/// Ce que la réponse en cours attend : un bloc encodé, la fin de l'encodage ou le départ du client.
+enum Step {
+    Block(Vec<u8>),
+    End,
+    Left,
+}
+
+fn next_block(output: std.sync.Channel<Vec<u8>>) -> Step {
+    match move try output.recv() {
+        .Ok(block) => .Block(move block),
+        .Err(_) => .End,
+    }
+}
+
+fn client_left(fd: std.os.BorrowedFd) -> Step needs { std.sys.Poll, std.tasks.Tasks } {
+    wait_hangup(fd)
+    .Left
+}
+
+/// Le bloc qui attend déjà, ou le prochain événement. Le départ du client n'est guetté que lorsqu'aucun bloc n'attend.
+fn waiting_block(output: std.sync.Channel<Vec<u8>>, fd: std.os.BorrowedFd) -> Step
+    needs { std.sys.Poll, std.tasks.Tasks } {
+    let got: Result<Vec<u8>, std.sync.TryRecvError> = output.try_recv()
+    match move got {
+        .Ok(block) => .Block(move block),
+        .Err(e) => if e is .Closed { .End } else { race { next_block(output), client_left(fd) } },
+    }
+}
+
+/// Envoie les blocs encodés au fur et à mesure. Rend faux si le client part.
+fn send_blocks(mut c: Conn, output: std.sync.Channel<Vec<u8>>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let step = waiting_block(output, c.fd.borrow())
+        match move step {
+            .Block(block) => if (try c.stream(block)).is_err() { return false },
+            .End => return true,
+            .Left => return false,
+        }
+    }
+}
+
+/// Ouvre la réponse et y écrit le son de toutes les phrases. Le statut 200 étant parti, une panne ne peut plus
+/// qu'arrêter le son : le journal en donne la classe et le statut. Un client qui part annule la synthèse et l'encodage.
+fn stream_speech(
+    mut c: Conn, params: SpeechParams, sentences: Vec<str>, voice: str, move first: Vec<u8>, mut trace: SpeechTrace,
+) -> SpeechOutcome needs { World } {
+    let headers: Vec<(str, str)> = [("content-type", params.content_type.clone())]
+    if (try c.begin_stream(200, headers)).is_err() { return .Left }
+    let input = std.sync.Channel.unbounded<Vec<u8>>()
+    let output = std.sync.Channel.unbounded<Vec<u8>>()
+    let _ = input.try_send(move first)
+    let rate = Synthesizer.sample_rate()
+    let spent_ms = std.sync.Atomic.new(0i64)
+    let outcome: SpeechOutcome = scope {
+        let feeding = fork { feed_sentences(input, sentences, voice, spent_ms) }
+        let encoding = fork { encode_speech(input, output, params.format, params.speed, rate) }
+        if !send_blocks(mut c, output) {
+            std.tasks.Task.cancel(move feeding)
+            std.tasks.Task.cancel(move encoding)
+            .Left
+        } else if !std.tasks.Task.join_ok(move encoding) {
+            std.tasks.Task.cancel(move feeding)
+            .Streamed(cut("RuntimeError", 500))
+        } else {
+            let fed = std.tasks.Task.join_ok(move feeding)
+            match fed.failure {
+                .Some(error) => .Streamed(cut(error.class_name(), engine_failure(error).status)),
+                .None => .Streamed(200),
+            }
+        }
+    }
+    trace.engine_ms = .Some((trace.engine_ms ?? 0) + spent_ms.load(.Acquire))
+    std.sync.Channel.release(move input)
+    std.sync.Channel.release(move output)
+    outcome
+}
+
+/// Note au journal une réponse dont le son s'arrête avant la fin du texte.
+fn cut(class_name: str, status: u16) -> u16 needs { std.sys.Stdio, std.sys.Clock } {
+    warning("speech stream cut class=$class_name")
+    status
+}

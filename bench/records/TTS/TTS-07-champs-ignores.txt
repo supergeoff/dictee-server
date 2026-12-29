@@ -1,0 +1,7 @@
+> POST /v1/audio/speech {"model": 7, "input": "Hello there.", "language": "en", "instructions": "Shout.", "stream_format": "sse", "autre": [1], "response_format": "pcm"}
+< 200
+< content-type: audio/pcm
+< transfer-encoding: chunked
+(pcm, 5 dixièmes de seconde)
+reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"Hello there.","voice":"Sofia","response_format":"pcm"}
+journal <date et heure> INFO dictee user=1 route=speech model=- chars=12 sentences=1 voice=Sofia format=pcm first_ms=<durée> engine_ms=<durée> status=200

@@ -1,0 +1,17 @@
+> POST /v1/audio/transcriptions {file=5000 ms}
+> POST /v1/audio/transcriptions {background=true, file=5000 ms}
+< 200
+< content-length: 228
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"in_progress","model":"","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":5.0,"progress":0.0,"error":null,"output":null}
+> POST /v1/audio/transcriptions/<trn 1>/cancel
+< 200
+< content-length: 238
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"cancelled","model":"","created_at":<instant>,"completed_at":<instant>,"expires_at":<instant>,"duration":5.0,"progress":0.0,"error":null,"output":null}
+< 409
+< content-length: 129
+< content-type: application/json
+{"error":{"message":"The transcription task was cancelled.","type":"invalid_request_error","param":null,"code":"task_cancelled"}}
+journal <date et heure> INFO dictee task=<trn 1> user=2 mode=raw audio_s=5.0 chunks=1 starts=1 retries=0 engine_ms=<durée> llm_ms=- status=cancelled error=-
+journal <date et heure> INFO dictee user=2 route=transcriptions model=- mode=raw audio_s=5.0 engine_ms=- llm_ms=- decision=- mismatch=- status=409 task=<trn 1>

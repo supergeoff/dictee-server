@@ -1,0 +1,14 @@
+> GET /v1/realtime/calls [avec la clé]
+< 404
+< content-length: 0
+> HEAD /v1/realtime/calls [avec la clé]
+< 404
+> PUT /v1/realtime/calls [avec la clé]
+< 404
+< content-length: 0
+> OPTIONS /v1/realtime/calls [avec la clé]
+< 404
+< content-length: 0
+> POST /v1/realtime/calls/ [barre finale]
+< 404
+< content-length: 0

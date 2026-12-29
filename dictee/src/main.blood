@@ -1,0 +1,179 @@
+/// Lance dictee, réglé par les variables d'environnement.
+namespace dictee
+
+/// Le port d'écoute, sur toutes les adresses de la machine.
+const PORT: u16 = 8000
+/// Le délai laissé aux requêtes en cours à l'arrêt, plus court que celui de Docker.
+const GRACE_NS: u64 = 20_000_000_000
+
+pub fn main() -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Process, std.sys.Dns
+} {
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "healthcheck" {
+        return provide { http.DnsLookup } { if healthy("http://127.0.0.1:$PORT/health") { 0u8 } else { 1u8 } }
+    }
+    let env = Map.new<str, str>()
+    for name in SETTING_NAMES { env.insert(name.clone(), std.os.env(name) ?? "") }
+    let settings = try { read_settings(env)? } catch {
+        BadSettings { message } => {
+            std.sys.Stdio.eprintln("configuration error: $message")
+            return 1
+        },
+    }
+    if (try prepare_store(settings.db_path)) is .Err(e) {
+        std.sys.Stdio.eprintln("startup error: the database cannot be opened (${e.cause})")
+        return 1
+    }
+    if (try std.sys.Fs.make_dir_all(settings.tasks_dir())).is_err() {
+        std.sys.Stdio.eprintln("startup error: the database folder is not writable")
+        return 1
+    }
+    // Une fréquence nulle ou négative fait échouer ffmpeg à chaque synthèse.
+    let rate: u64 = if settings.tts_sample_rate > 0 { settings.tts_sample_rate.to_u64() } else { 0 }
+    provide {
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        Store.File(settings.db_path),
+        Crispasr(settings.crispasr_url, settings.crispasr_api_key, settings.diar_method),
+        CrispasrStream(
+            settings.live_command.clone(), settings.live_model_path.clone(), settings.live_vad_model_path.clone(),
+            settings.live_max_sessions, settings.live_threads, settings.live_stream_args.clone(), "ffmpeg",
+        ),
+        WebCache.Memory,
+        OpenaiSpeech(settings.tts_url.clone(), rate, settings.tts_max_concurrent, SpeechRetry {}),
+    } {
+        let app = App.new(settings, std.sys.temp_dir(), Tuning { short_workers: short_task_workers() })
+        // La reprise passe avant la première requête.
+        let code: u8 = if (try app.runner.resume()) is .Err(e) {
+            std.sys.Stdio.eprintln("startup error: the database cannot be read (${e.cause})")
+            1
+        } else {
+            serve(app)
+        }
+        app.close()
+        code
+    }
+}
+
+/// Vrai si le serveur local répond 200.
+pub fn healthy(url: str) -> bool
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup
+    } {
+    let answer: Option<Answer> = try exchange(Call { method: "GET", url: url.clone(), idle_s: .Some(5.0) })
+    match answer {
+        .Some(a) => a.status == 200,
+        .None => false,
+    }
+}
+
+/// Écoute jusqu'à SIGTERM ou SIGINT, puis laisse finir les requêtes en cours. Rend le code de sortie d'un processus
+/// arrêté par ce signal.
+fn serve(app: App) -> u8 needs { World, std.sys.Signals } {
+    let address: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(0), port: PORT }
+    let opened: Option<std.os.Fd> = try std.sys.Net.listen(address, .{ backlog: 2048 })
+    let .Some(listener) = move opened else {
+        std.sys.Stdio.eprintln("startup error: port $PORT is not available")
+        return 1
+    }
+    let watched: Option<std.sys.SignalWatcher> = try std.sys.Signals.open([.Term, .Int])
+    let .Some(signals) = move watched else {
+        std.sys.Net.close_quiet(move listener)
+        return 1
+    }
+    let ready = std.sync.Channel.unbounded<Guest>()
+    let back = std.sync.Channel.unbounded<Guest>()
+    let busy = std.sync.Atomic.new(0u64)
+    let owed = std.sync.Atomic.new(0u64)
+    // `Task.cancel` annule toute la portée de sa tâche : les connexions, le lanceur et l'écoute ont chacun la leur.
+    let code: u8 = scope {
+        // `run_workers` ne fait tourner que 64 travailleurs à la fois : deux groupes en font davantage.
+        let serving = fork {
+            std.tasks.run_workers(2) { _i =>
+                std.tasks.run_workers(request_workers() / 2) { _j => work(ready, back, app, busy, owed) }
+            }
+        }
+        let code: u8 = scope {
+            let running = fork { app.runner.serve() }
+            let caught: Option<Option<std.sys.Signal>> = scope {
+                let accepting = fork { receive_guests(listener, ready, back, owed) }
+                let caught: Option<Option<std.sys.Signal>> = try std.sys.Signals.wait(signals, .None)
+                app.stopping.store(true, .Release)
+                std.tasks.Task.cancel(move accepting)
+                caught
+            }
+            // Une connexion qui arrive pendant l'arrêt est refusée tout de suite.
+            std.sys.Net.close_quiet(move listener)
+            let until = std.sys.Clock.now() + GRACE_NS
+            scope {
+                let leaving = fork { see_off(back, owed) }
+                while (busy.load(.Acquire) > 0 || owed.load(.Acquire) > 0) && std.sys.Clock.now() < until {
+                    let _ = try std.tasks.sleep(std.time.millis(20))
+                }
+                std.tasks.Task.cancel(move leaving)
+            }
+            // Le travail en cours s'arrête sans finir ses tâches, que le prochain démarrage reprend.
+            app.runner.stop()
+            std.tasks.Task.cancel(move running)
+            if caught is .Some(.Some(.Int)) { 130 } else { 143 }
+        }
+        std.sync.Channel.close(ready)
+        std.tasks.Task.cancel(move serving)
+        code
+    }
+    let _ = try std.sys.Signals.close(move signals)
+    std.sync.Channel.close_drain(move ready) { move guest => guest.dismiss() }
+    std.sync.Channel.close_drain(move back) { move guest => guest.dismiss() }
+    let _ = std.sync.Atomic.into_inner(move busy)
+    let _ = std.sync.Atomic.into_inner(move owed)
+    // Comme uvicorn, le programme se renvoie le signal une fois arrêté. Un PID 1, qui l'ignore, sort avec `code`.
+    let number: i32 = if code == 130 { 2 } else { 15 }
+    let _ = try std.sys.Process.kill(std.os.current_pid().to_u64(), number)
+    code
+}
+
+/// Sert une connexion après l'autre. Une connexion qui attend son client retourne dans la salle d'attente.
+fn work(
+    ready: std.sync.Channel<Guest>, back: std.sync.Channel<Guest>, app: App, busy: std.sync.Atomic<u64>,
+    owed: std.sync.Atomic<u64>,
+) needs { World } {
+    loop {
+        match move try ready.recv() {
+            .Ok(guest) => {
+                let Guest { raw, rx, .. } = move guest
+                match move Conn.open(std.os.from_raw(raw), move rx) {
+                    .Some(c) => {
+                        converse(mut c, app, busy, owed)
+                        if move c.release() is .Some(rest) {
+                            match move back.send(move rest) {
+                                .Ok(_) => {},
+                                .Err(.Closed { item }) => item.dismiss(),
+                                .Err(.Full { item }) => item.dismiss(),
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .Err(_) => return,
+        }
+    }
+}
+
+/// Répond aux requêtes d'une connexion, l'une après l'autre. Une réponse que le client n'a pas finie s'ajoute à `owed`.
+fn converse(mut c: Conn, app: App, busy: std.sync.Atomic<u64>, owed: std.sync.Atomic<u64>) needs { World } {
+    loop {
+        let .Some(request) = c.next_request() else {
+            if !c.sent_all() { let _ = owed.fetch_add(1, .AcqRel) }
+            return
+        }
+        let _ = busy.fetch_add(1, .AcqRel)
+        if app.stopping.load(.Acquire) { c.closing = true }
+        let sent = (try answer(mut c, request, app)).is_ok()
+        if !c.sent_all() { let _ = owed.fetch_add(1, .AcqRel) }
+        let _ = busy.fetch_sub(1, .AcqRel)
+        if !sent || c.closing || !c.sent_all() || app.stopping.load(.Acquire) { return }
+    }
+}

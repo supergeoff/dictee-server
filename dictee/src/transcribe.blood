@@ -1,0 +1,549 @@
+/// `POST /v1/audio/transcriptions`, compatible avec la route d'OpenAI.
+///
+/// La route lit l'envoi, dont l'empreinte se calcule pendant la réception. Sans `stream`, la transcription passe par une
+/// tâche enregistrée : un envoi identique rejoint la tâche existante, sinon l'audio est décodé dans le dossier d'une
+/// tâche neuve que le lanceur traite. La requête attend la fin de la tâche et répond au format demandé, ou, avec
+/// `background=true`, rend tout de suite l'objet de la tâche. Avec `stream=true`, rien n'est enregistré : l'audio est
+/// décodé dans un dossier temporaire et le texte part en événements SSE.
+///
+/// Rien n'est journalisé ici qui vienne du contenu. La ligne de chaque requête dit qui, quoi, combien de temps, comment
+/// elle s'est terminée et quelle tâche elle a servie.
+namespace dictee
+
+/// La durée la plus longue d'un envoi, tous modes confondus, en secondes.
+const MAX_AUDIO_SECONDS: f64 = 7200.0
+/// Un `MAX_UPLOAD_MB` plus grand vaut celui-ci : sa taille en octets doit tenir dans un entier.
+const MAX_UPLOAD_LIMIT_MB: i64 = 1_000_000_000
+
+/// La ligne de journal d'une requête ; un champ resté inconnu s'écrit `-`.
+struct Trace {
+    status: u16 = 500
+    user: str = "-"
+    model: str = "-"
+    mode: str = "-"
+    audio_s: Option<f64> = .None
+    engine_ms: Option<i64> = .None
+    llm_ms: Option<i64> = .None
+    decision: str = "-"
+    /// Les phrases finales d'un flux qui ne prolongent pas les morceaux déjà envoyés.
+    mismatch: Option<u64> = .None
+    task: str = "-"
+}
+
+fn trace_line(t: Trace) -> str {
+    let audio: str = match t.audio_s {
+        .Some(s) => py_fixed(s, 1),
+        .None => "-",
+    }
+    "user=${t.user} route=transcriptions model=${t.model} mode=${t.mode} audio_s=$audio engine_ms=${ms_text(t.engine_ms)} llm_ms=${ms_text(t.llm_ms)} decision=${t.decision} mismatch=${count_text(t.mismatch)} status=${t.status} task=${t.task}"
+}
+
+/// Les champs du formulaire qui pilotent la transcription, une fois validés. `model` est le nom envoyé, vide sans lui.
+struct Params {
+    model: str
+    engine_language: str
+    language: str
+    response_format: str
+    mode: Mode
+    stream: bool
+    background: bool
+    granularities: Vec<str>
+    prompt: str
+}
+
+/// Un drapeau du formulaire : `true` ou `false` en toutes casses, `false` sans valeur.
+fn flag(form: Upload, name: str) -> bool fails { ApiError } {
+    let value: str = form.field(name) ?? ""
+    match std.text.lower(value) {
+        "true" => true,
+        "false" | "" => false,
+        _ => {
+            fail ApiError { status: 400, message: "$name must be 'true' or 'false'.", param: .Some(name.clone()) }
+        },
+    }
+}
+
+/// Lit et valide les champs reçus ; un champ absent ou vide prend sa valeur par défaut, donc la fonction vaut aussi pour
+/// les champs reçus avant le fichier. `chunking_strategy`, `temperature`, `known_speaker_names[]`,
+/// `known_speaker_references[]` et `include[]` sont acceptés et ignorés.
+fn parse_params(form: Upload, mut trace: Trace) -> Params fails { ApiError } {
+    let model: str = form.field("model") ?? ""
+    trace.model = loggable(model)
+    let language = form.field("language")
+    let engine_language = to_engine_language(language.clone())?
+    let response_format: str = form.field("response_format") ?? ""
+    if response_format.is_empty() { response_format = "json" }
+    let mode = resolve_mode(model, response_format)?
+    trace.mode = mode.name()
+    let stream = flag(form, "stream")?
+    let background = flag(form, "background")?
+    if stream && background {
+        fail ApiError {
+            status: 400,
+            message: "stream and background cannot be used together.",
+            param: .Some("background"),
+            code: .Some("unsupported_combination"),
+        }
+    }
+    let prompt: str = form.field("prompt") ?? ""
+    if glossary_too_large(prompt) {
+        fail ApiError {
+            status: 400,
+            message: "prompt is limited to 20000 characters and 500 lines.",
+            param: .Some("prompt"),
+            code: .Some("invalid_value"),
+        }
+    }
+    let segment = false
+    let word = false
+    for f in form.fields {
+        if f.0 == "timestamp_granularities[]" || f.0 == "timestamp_granularities" {
+            if f.1 == "segment" { segment = true }
+            if f.1 == "word" { word = true }
+        }
+    }
+    // Comme chez OpenAI, `verbose_json` rend les segments quand aucune granularité n'est demandée.
+    let granularities: Vec<str> = []
+    if segment || !word { granularities.push("segment") }
+    if word { granularities.push("word") }
+    Params {
+        model,
+        engine_language,
+        language: to_iso_language(language.clone())?,
+        response_format,
+        mode,
+        stream,
+        background,
+        granularities,
+        prompt,
+    }
+}
+
+fn unreadable_audio() -> ApiError {
+    ApiError {
+        status: 422,
+        message: "The audio file could not be read.",
+        param: .Some("file"),
+        code: .Some("invalid_audio"),
+    }
+}
+
+/// Décode l'envoi `src` en WAV 16 kHz à `dst` et rend sa durée ; `src` disparaît dans tous les cas. `on_long` est appelé
+/// quand l'audio devient long et, s'il rend faux, le décodage s'arrête sur l'erreur 429.
+fn decode_upload(src: str, dst: str, long_seconds: f64, on_long: || -> bool) -> f64
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ApiError } {
+    let decoded: Result<f64, MediaError> = try {
+        decode_wav16k(src, dst, MAX_AUDIO_SECONDS, .Some(long_seconds), on_long)?
+    }
+    let _ = try std.sys.Fs.remove(src)
+    match decoded {
+        .Ok(duration) => duration,
+        .Err(e) => match e {
+            .TooLong(_) => {
+                fail ApiError {
+                    status: 400,
+                    message: "The audio is longer than ${(MAX_AUDIO_SECONDS / 60.0).to_i64()} minutes.",
+                    param: .Some("file"),
+                    code: .Some("audio_too_long"),
+                }
+            },
+            .Unreadable(_) => { fail unreadable_audio() },
+            .Refused => { fail long_audio_busy() },
+            .Cancelled | .Broken(_) => { fail unexpected_error("OSError") },
+        },
+    }
+}
+
+/// Transcrit l'audio envoyé. Rend la réponse à envoyer, ou `None` quand elle est déjà partie en flux ou que le client a
+/// raccroché. Chaque requête écrit une ligne dans le journal, sur tous les chemins.
+pub fn transcriptions(mut c: Conn, r: Request, app: App) -> Option<Reply> needs { World } fails { Gone } {
+    let trace = Trace {}
+    let answered: Option<Reply> = try { handle_upload(mut c, r, app, mut trace)? } catch {
+        ApiError { status, message, kind, code, param } => {
+            .Some(json_reply(status, envelope(message, kind, param, code)))
+        },
+        StoreError { .. } => .Some(unexpected_error("OperationalError").reply()),
+        std.sys.IoError { .. } => .Some(unexpected_error("OSError").reply()),
+        Gone { .. } => {
+            trace.status = CLIENT_CLOSED
+            info(trace_line(trace))
+            fail Gone {}
+        },
+    }
+    if answered is .Some(reply) { trace.status = reply.status }
+    info(trace_line(trace))
+    answered
+}
+
+/// Identifie l'appelant, puis lit l'envoi dans un dossier temporaire, effacé à la sortie.
+fn handle_upload(mut c: Conn, r: Request, app: App, mut trace: Trace) -> Option<Reply>
+    needs { World } fails { ApiError, StoreError, std.sys.IoError, Gone } {
+    let caller = require_caller(r, app.settings)?
+    trace.user = caller.logged()
+    let stored: StoredSettings = match caller.user_id {
+        .Some(id) => Accounts.settings_of(id)?,
+        .None => StoredSettings {},
+    }
+    let profile = effective_profile(stored, app.settings.default_voice)
+
+    let .Ok(seed) = try std.sys.Random.bytes(12) else { fail unexpected_error("OSError") }
+    let scratch = std.path.join(app.temp, "dictee-${std.enc.base64_str(seed, .UrlNoPad)}")
+    std.sys.Fs.create_dir_mode(scratch, 0o700)?
+    defer remove_folder(scratch)
+    let source = std.path.join(scratch, "upload")
+
+    let form = Upload.begin(r, std.num.clamp(app.settings.max_upload_mb, 0, MAX_UPLOAD_LIMIT_MB).to_u64())?
+    // Une langue, un format ou des drapeaux refusés le sont dès le début du fichier, avant d'en lire un octet.
+    if form.read_fields(mut c)? {
+        let _ = parse_params(form, mut trace)?
+        form.read_file(mut c, source)?
+    }
+    let params = parse_params(form, mut trace)?
+    let profile = with_extra_glossary(move profile, params.prompt)
+    if !form.has_file {
+        fail ApiError {
+            status: 400,
+            message: "Missing required parameter: 'file'.",
+            param: .Some("file"),
+            code: .Some("missing_required_parameter"),
+        }
+    }
+    if params.stream { return stream_transcription(mut c, app, params, profile, scratch, mut trace)? }
+
+    let task = task_for(app, caller.user_id, params, profile, form.sha256(), source)?
+    // Les temps du moteur et du LLM d'une tâche sont sur la ligne que le lanceur écrit à sa fin.
+    trace.task = task.id.clone()
+    trace.audio_s = .Some(task.duration)
+    if params.background {
+        let body = task_object(task, .Some(params.response_format.clone()), .Some(params.granularities.clone()))?
+        return .Some(json_reply(200, body))
+    }
+    // Un client parti laisse la tâche aller à son terme.
+    match task_end(app.runner, task.id, c.fd) {
+        .Ended(finished) => {
+            if finished.status == .Completed {
+                if finished.result is .Some(result) {
+                    return .Some(render(result.transcript(), params.response_format, params.granularities.view_of())?)
+                }
+            }
+            let error = task_error(finished)
+            // La requête qui attend rend une panne imprévue sans code, comme un flux.
+            if error.code == .Some("server_error") {
+                fail ApiError { status: error.status, message: error.message.clone(), kind: error.kind.clone() }
+            }
+            fail move error
+        },
+        .Left => {
+            trace.status = CLIENT_CLOSED
+            c.closing = true
+            .None
+        },
+        .Broken => { fail StoreError {} },
+    }
+}
+
+/// Comment finit l'attente d'une tâche.
+enum Waited {
+    Ended(Task),
+    /// Le client est parti, ou l'arrêt du service a interrompu l'attente.
+    Left,
+    /// La base ne répond pas.
+    Broken,
+}
+
+/// Attend la fin de la tâche, tant que le client `fd` reste là.
+fn task_end(runner: Runner, id: str, fd: std.os.Fd) -> Waited needs { Tasks, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let .Ok(poll) = move try watch(fd) else { return .Left }
+    defer unwatch(mut poll)
+    match move try (runner.wait(id) { => has_left(mut poll) }) {
+        .Ok(found) => match move found {
+            .Some(task) => .Ended(task),
+            .None => .Left,
+        },
+        .Err(_) => .Broken,
+    }
+}
+
+/// La tâche de cet envoi : une tâche identique qu'il rejoint sans rien décoder, ou une tâche neuve, déjà confiée au
+/// lanceur. Une tâche neuve a son dossier, où l'envoi est décodé ; un audio long y réserve sa place dans la file dès
+/// qu'il passe le seuil. Sur un refus, le dossier est effacé et la place rendue.
+fn task_for(app: App, owner: Option<i64>, params: Params, profile: Profile, digest: str, source: str) -> Task
+    needs { World } fails { ApiError, StoreError, std.sys.IoError } {
+    let instructions: Option<str> = if params.mode == .Clean { .Some(profile.instructions.clone()) } else { .None }
+    let task_params = TaskParams {
+        language: params.engine_language.clone(),
+        mode: params.mode,
+        glossary: profile.glossary.clone(),
+        instructions,
+    }
+    let found = app.runner.identical(owner, digest, task_params)?
+    if found is .Some(task) { return task.clone() }
+
+    let id = new_task_id()?
+    let folder = task_dir(app.settings, id)
+    let ticket: Option<u64> = .None
+    errdefer {
+        remove_folder(folder)
+        if ticket is .Some(place) { app.runner.release(place) }
+    }
+    std.sys.Fs.make_dir_all(folder)?
+    let duration = decode_upload(source, task_audio(app.settings, id), app.settings.long_audio_seconds) { =>
+        ticket = app.runner.reserve()
+        ticket.is_some()
+    }?
+    // Un audio de 0 s n'a rien à transcrire, et son traitement diviserait par sa durée.
+    if duration <= 0.0 { fail unreadable_audio() }
+    let task = Tasks.create(
+        NewTask {
+            id: id.clone(),
+            owner,
+            model: params.model.clone(),
+            params: task_params,
+            response_format: params.response_format.clone(),
+            granularities: params.granularities.clone(),
+            upload_sha256: digest.clone(),
+            duration,
+        },
+        now_unix(),
+    )?
+    app.runner.submit(task.clone(), ticket)
+    task
+}
+
+/// Découpe en deltas le texte que le moteur rend : un par texte partiel, puis le reste de la phrase finale.
+///
+/// Le texte de `done` joint les phrases finales par une espace : le premier delta de chaque phrase, sauf de la première,
+/// la porte. Quand des deltas sont déjà partis pour une phrase, ils portent le texte du moteur : sa fin se calcule sur la
+/// forme du moteur, et seul `done` porte la correction du glossaire. Une phrase finale qui ne commence pas par ce qui est
+/// parti n'ajoute rien.
+struct DeltaFeed {
+    sent_any: bool = false
+    /// Ce qui est parti pour la phrase en cours.
+    item: str = ""
+    mismatches: u64 = 0
+}
+
+/// Le delta d'un texte partiel. Le premier morceau d'une phrase perd ses espaces de tête. CrispASR n'en rend pas pour un
+/// fichier : seul un autre moteur passerait par ici, et les règles des comportements SSE-03 à SSE-05 sont prêtes pour lui.
+priv fn feed_partial(mut feed: DeltaFeed, text: str) -> Option<str> {
+    if !feed.item.is_empty() { return next_delta(mut feed, text.clone()) }
+    let kept = py_strip(text)
+    if kept.is_empty() { return .None }
+    next_delta(mut feed, text[text.find(kept) ?? 0..].clone())
+}
+
+/// Termine la phrase avec ce que le moteur a rendu (`raw`) et sa forme corrigée, toutes deux sans espaces autour.
+fn feed_final(mut feed: DeltaFeed, raw: str, corrected: str) -> Option<str> {
+    let text: str = if feed.item.is_empty() { corrected.clone() } else { raw.clone() }
+    let delta: Option<str> = .None
+    if text.starts_with(feed.item) {
+        delta = next_delta(mut feed, text[feed.item.len()..].clone())
+    } else {
+        feed.mismatches += 1
+    }
+    feed.item = ""
+    delta
+}
+
+fn next_delta(mut feed: DeltaFeed, text: str) -> Option<str> {
+    if text.is_empty() { return .None }
+    let spaced = feed.item.is_empty() && feed.sent_any
+    feed.item.push(text)
+    feed.sent_any = true
+    .Some(if spaced { " $text" } else { text.clone() })
+}
+
+/// Ce que la reconnaissance d'un flux envoie à sa réponse, dans l'ordre.
+enum StreamItem {
+    Delta(str),
+    /// La reconnaissance est finie et la reformulation commence : la réponse s'ouvre.
+    Recognized,
+    Done(StreamEnd),
+}
+
+struct StreamEnd {
+    outcome: std.Result<Transcript, ApiError>
+    engine_ms: i64
+    llm_ms: Option<i64> = .None
+    decision: str = "-"
+    mismatch: Option<u64> = .None
+}
+
+/// Un flux en cours : l'audio décodé et ce que ses étapes partagent.
+struct StreamJob {
+    wav: str
+    duration: f64
+    params: Params
+    glossary: Vec<GlossaryEntry>
+    instructions: str
+    /// La place d'un audio long dans la file, réservée pendant le décodage.
+    ticket: Option<u64>
+}
+
+/// Décode l'envoi à côté de lui, puis répond en événements. Aucune tâche n'est créée : un audio long prend sa place
+/// dans la file des tâches longues pendant son décodage et attend son tour.
+fn stream_transcription(
+    mut c: Conn, app: App, params: Params, profile: Profile, scratch: str, mut trace: Trace,
+) -> Option<Reply> needs { World } fails { ApiError, Gone } {
+    let wav = std.path.join(scratch, "audio.wav")
+    let ticket: Option<u64> = .None
+    defer {
+        if ticket is .Some(place) { app.runner.release(place) }
+    }
+    let source = std.path.join(scratch, "upload")
+    let duration = decode_upload(source, wav, app.settings.long_audio_seconds) { =>
+        ticket = app.runner.reserve()
+        ticket.is_some()
+    }?
+    trace.audio_s = .Some(duration)
+    let job = StreamJob {
+        wav: wav.clone(),
+        duration,
+        params: params.clone(),
+        glossary: profile.glossary.clone(),
+        instructions: profile.instructions.clone(),
+        ticket,
+    }
+    if !app.lanes.streams.wait(STREAM_THREADS, c.fd) { fail Gone {} }
+    defer app.lanes.streams.give(STREAM_THREADS)
+    let items = std.sync.Channel.unbounded<StreamItem>()
+    let answered: Result<Option<Reply>, Gone> = scope {
+        let running = fork { recognize(app, job, items) }
+        let sent: Result<Option<Reply>, Gone> = try { relay_stream(mut c, items, mut trace)? }
+        // Sur tous les chemins : le client parti arrête le moteur.
+        std.tasks.Task.cancel(move running)
+        sent
+    }
+    std.sync.Channel.release(move items)
+    match answered {
+        .Ok(reply) => reply.clone(),
+        .Err(_) => { fail Gone {} },
+    }
+}
+
+/// La reconnaissance d'un flux, à son tour parmi les audios longs, puis la mise en forme de son texte.
+fn recognize(app: App, job: StreamJob, out: std.sync.Channel<StreamItem>) needs { World } {
+    if job.ticket is .Some(place) {
+        if !app.runner.wait_turn(place) { return }
+    }
+    let clean_up = job.params.mode == .Clean
+    let started = std.sys.Clock.now()
+    let feed = DeltaFeed {}
+    let texts: Vec<str> = []
+    let words: Vec<Word> = []
+    let failure: Option<ApiError> = try {
+        transcribe_stream<Gone>(
+            job.wav, job.duration, job.params.engine_language, job.glossary.view_of(), job.params.mode == .Diarize,
+        ) { raw, final =>
+            let text = py_strip(final.text)
+            for w in final.words { words.push(w.clone()) }
+            if !text.is_empty() { texts.push(text.clone()) }
+            // Avec la reformulation, le texte part en un seul delta, une fois reformulé.
+            if !clean_up {
+                if feed_final(mut feed, raw, text) is .Some(delta) { let _ = out.send(.Delta(delta.clone())) }
+            }
+        }?
+        .None
+    } catch {
+        EngineError.Unavailable => .Some(engine_failure(.Unavailable)),
+        EngineError.Overloaded => .Some(engine_failure(.Overloaded)),
+        EngineError.Failed => .Some(engine_failure(.Failed)),
+        MediaError.Unreadable(_) => .Some(unexpected_error("AudioDecodeError")),
+        MediaError.TooLong(_) | MediaError.Broken(_) | MediaError.Refused | MediaError.Cancelled => {
+            .Some(unexpected_error("OSError"))
+        },
+    }
+    if job.ticket is .Some(place) { app.runner.release(place) }
+    let engine_ms = elapsed_ms(started)
+    let mismatch: Option<u64> = if clean_up { .None } else { .Some(feed.mismatches) }
+    if failure is .Some(error) {
+        let _ = out.send(.Done(StreamEnd { outcome: .Err(error.clone()), engine_ms, mismatch }))
+        return
+    }
+    let text = std.text.join(texts, " ")
+    let segments: Option<Vec<Segment>> = .None
+    let llm_ms: Option<i64> = .None
+    let decision = "-"
+    if job.params.mode == .Diarize {
+        words = label_speakers(words.view_of())
+        // `label_speakers` donne une personne à chaque mot.
+        segments = .Some(build_segments(words.view_of()) ?? [])
+    } else if clean_up {
+        let _ = out.send(.Recognized)
+        let asked = std.sys.Clock.now()
+        let result = clean(text, job.instructions, glossary_prompt(job.glossary.view_of()), app.settings)
+        llm_ms = .Some(elapsed_ms(asked))
+        decision = result.decision.clone()
+        text = result.text.clone()
+    }
+    let transcript = Transcript {
+        text, words, duration: job.duration, language: job.params.language.clone(), segments,
+    }
+    let _ = out.send(.Done(StreamEnd { outcome: .Ok(transcript), engine_ms, llm_ms, decision, mismatch }))
+}
+
+/// L'élément suivant du flux, ou `None` si le client part avant.
+fn next_item(fd: std.os.Fd, items: std.sync.Channel<StreamItem>) -> Option<StreamItem>
+    needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    race {
+        {
+            let got: Option<StreamItem> = try items.recv()
+            move got
+        },
+        {
+            wait_gone(fd)
+            .None
+        },
+    }
+}
+
+/// Envoie la réponse en continu. Elle s'ouvre au premier delta ou à la fin de la reconnaissance : un échec survenu avant
+/// est celui d'une réponse ordinaire, et un échec ultérieur part en événement `error`.
+fn relay_stream(mut c: Conn, items: std.sync.Channel<StreamItem>, mut trace: Trace) -> Option<Reply>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Gone } {
+    let open = false
+    loop {
+        let .Some(item) = next_item(c.fd, items) else {
+            trace.status = CLIENT_CLOSED
+            c.closing = true
+            return .None
+        }
+        if item is .Done(end) {
+            trace.engine_ms = .Some(end.engine_ms)
+            trace.llm_ms = end.llm_ms
+            trace.decision = end.decision.clone()
+            trace.mismatch = end.mismatch
+            if !open && end.outcome is .Err(error) { return .Some(error.reply()) }
+        }
+        if !open {
+            open = true
+            c.begin_stream(200, [
+                ("content-type", "text/event-stream; charset=utf-8"), ("cache-control", "no-cache"),
+            ])?
+        }
+        match move item {
+            .Delta(text) => c.stream(std.bytes.of_str(delta_event(text)))?,
+            .Recognized => {},
+            .Done(end) => {
+                match end.outcome {
+                    .Ok(transcript) => {
+                        if trace.mode == "clean" && !transcript.text.is_empty() {
+                            c.stream(std.bytes.of_str(delta_event(transcript.text)))?
+                        }
+                        if transcript.segments is .Some(segments) {
+                            for s in segments { c.stream(std.bytes.of_str(segment_event(s)))? }
+                        }
+                        c.stream(std.bytes.of_str(done_event(transcript.text)))?
+                        trace.status = 200
+                    },
+                    .Err(error) => {
+                        trace.status = error.status
+                        c.stream(std.bytes.of_str(error_event(error)))?
+                    },
+                }
+                c.end_stream()?
+                return .None
+            },
+        }
+    }
+}

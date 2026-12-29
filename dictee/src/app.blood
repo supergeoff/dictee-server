@@ -1,0 +1,157 @@
+/// Les routes de dictee et ce qu'elles partagent.
+namespace dictee
+
+/// Tout ce qu'une route peut appeler. Chaque service se partage entre les tâches.
+pub bundle World = {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio,
+    http.HostLookup, std.tasks.Tasks, Accounts, Tasks, FileTranscriber, LiveTranscriber, Synthesizer, WebCache,
+}
+
+/// Ce que les requêtes se partagent le temps du service.
+pub struct App {
+    pub settings: Settings
+    pub runner: Runner
+    /// Vrai dès que le programme doit s'arrêter : les connexions longues se ferment alors.
+    pub stopping: std.sync.Atomic<bool>
+    /// Le dossier temporaire du système, où un envoi attend son décodage.
+    pub temp: str
+    /// Les fils que les usages lourds se partagent.
+    pub lanes: Lanes
+}
+
+pub fn App.new(settings: Settings, temp: str, tuning: Tuning = Tuning {}) -> App needs { std.tasks.Tasks } {
+    App {
+        settings: settings.clone(), runner: Runner.new(settings, tuning), stopping: std.sync.Atomic.new(false),
+        temp: temp.clone(), lanes: Lanes.new(),
+    }
+}
+
+pub fn App.close(move app: App) {
+    let App { runner, stopping, lanes, .. } = move app
+    lanes.close()
+    runner.close()
+    let _ = std.sync.Atomic.into_inner(move stopping)
+}
+
+/// Une adresse connue, avec ce qu'elle porte.
+enum Route {
+    Health,
+    Models,
+    Speech,
+    Web(Page),
+    Transcriptions,
+    Task(str),
+    CancelTask(str),
+}
+
+/// La route d'un chemin et la méthode qu'elle accepte ; `GET` accepte aussi `HEAD`.
+fn route_of(path: str) -> Option<(Route, str)> {
+    match path {
+        "/health" => .Some((.Health, "GET")),
+        "/v1/models" => .Some((.Models, "GET")),
+        "/v1/audio/transcriptions" => .Some((.Transcriptions, "POST")),
+        "/v1/audio/speech" => .Some((.Speech, "POST")),
+        _ => match page_of(path) {
+            .Some((page, method)) => .Some((.Web(page), method)),
+            .None => task_route(path),
+        },
+    }
+}
+
+/// `/v1/audio/transcriptions/{id}` et son `/cancel`.
+fn task_route(path: str) -> Option<(Route, str)> {
+    let prefix = "/v1/audio/transcriptions/"
+    if !path.starts_with(prefix) { return .None }
+    let rest: str = path[prefix.len()..].clone()
+    let at = rest.find("/") ?? rest.len()
+    if at == 0 { return .None }
+    let id: str = rest[0..at].clone()
+    if at == rest.len() { return .Some((.Task(id), "GET")) }
+    let tail: str = rest[at..].clone()
+    if tail == "/cancel" { .Some((.CancelTask(id), "POST")) } else { .None }
+}
+
+/// Répond à une requête. La connexion se ferme ensuite si `c.closing` le dit.
+pub fn answer(mut c: Conn, r: Request, app: App) needs { World } fails { Gone } {
+    if r.upgrade && std.text.eq_ignore_ascii_case(r.header("upgrade") ?? "", "websocket") {
+        c.closing = true
+        if r.method == "GET" {
+            if ws_refusal(r) is .Some(refusal) {
+                c.send(refusal)?
+                return
+            }
+            if r.path == "/v1/realtime" {
+                realtime(mut c, r, app, LiveLimits {})?
+                return
+            }
+        }
+        c.send(text_reply(403, "text/plain; charset=utf-8", ""))?
+        return
+    }
+    let reply = try { dispatch(mut c, r, app)? } catch {
+        ApiError { status, message, kind, code, param } => .Some(json_reply(status, envelope(message, kind, param, code))),
+        StoreError { .. } => .Some(unexpected_error("OperationalError").reply()),
+        Gone { .. } => fail Gone {},
+    }
+    match reply {
+        .Some(whole) => c.send(whole)?,
+        .None => {},
+    }
+}
+
+/// La réponse d'une requête, ou `None` si la route l'a déjà écrite elle-même.
+fn dispatch(mut c: Conn, r: Request, app: App) -> Option<Reply> needs { World } fails { ApiError, StoreError, Gone } {
+    let .Some(found) = route_of(r.path) else {
+        if r.path.len() > 1 {
+            let other: str = if r.path.ends_with("/") { trim_slashes(r.path) } else { "${r.path}/" }
+            if route_of(other) is .Some(_) { return .Some(slash_redirect(r, other)) }
+        }
+        fail http_error(404, "Not Found")
+    }
+    let (route, method) = found
+    if r.method != method && !(method == "GET" && r.method == "HEAD") {
+        let allowed = if method == "GET" { "GET, HEAD" } else { method.clone() }
+        return .Some(http_error(405, "Method Not Allowed").reply().with("allow", allowed))
+    }
+    match route {
+        .Health => .Some(json_reply(200, .Obj([("status", .Str("ok"))]))),
+        .Models => .Some(list_models(r, app)?),
+        .Speech => speech_route(mut c, r, app)?,
+        .Web(page) => .Some(web_reply(mut c, r, page, app.settings)?),
+        .Transcriptions => transcriptions(mut c, r, app)?,
+        .Task(id) => .Some(get_task(r, id, app)?),
+        .CancelTask(id) => .Some(cancel_task(r, id, app)?),
+    }
+}
+
+/// Le renvoi vers la même adresse, avec ou sans barre finale.
+fn slash_redirect(r: Request, path: str) -> Reply {
+    let query = if r.query.is_empty() { "" } else { "?${r.query}" }
+    Reply { status: 307, headers: [("location", quote_url("http://${r.header("host") ?? ""}$path$query"))] }
+}
+
+/// Une adresse dont tout caractère qu'une adresse ne porte pas tel quel est écrit `%XX`.
+fn quote_url(text: str) -> str {
+    let kept = std.bytes.of_str(":/%#?=@[]!$&'()*+,;_.-~")
+    let out = ""
+    for b in std.bytes.of_str(text) {
+        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || kept.contains(b) {
+            out.push_scalar(b.to_u32())
+        } else {
+            out.push("%")
+            out.push(std.text.upper(std.enc.hex_str([b])))
+        }
+    }
+    out
+}
+
+fn list_models(r: Request, app: App) -> Reply needs { Accounts } fails { ApiError, StoreError } {
+    let _ = require_caller(r, app.settings)?
+    let data: Vec<J> = []
+    for id in MODELS {
+        data.push(.Obj([
+            ("id", .Str(id.clone())), ("object", .Str("model")), ("created", .Int(0)), ("owned_by", .Str("dictee")),
+        ]))
+    }
+    json_reply(200, .Obj([("object", .Str("list")), ("data", .List(data))]))
+}

@@ -1,0 +1,318 @@
+/// Deux WebSockets reliées trame à trame : celle du client et celle du service.
+///
+/// Une seule tâche lit et écrit les deux côtés sans bloquer. Rien n'est plus lu ni traité tant qu'un des côtés a trop
+/// d'octets en attente, donc la mémoire reste bornée.
+namespace gate
+
+pub const MAX_MESSAGE: u64 = 16_777_216
+/// Au-delà de ces octets en attente d'un côté, plus rien n'est lu ni traité.
+const HIGH_WATER: u64 = 4_194_304
+/// Le temps laissé au service pour répondre à l'ouverture. L'original n'en fixe pas : ce délai borne la place que
+/// garde un service qui ne répond jamais.
+const OPEN_NS: u64 = 15_000_000_000
+/// Le temps laissé aux deux côtés pour répondre à la fermeture.
+const CLOSING_NS: u64 = 10_000_000_000
+const CLIENT: u64 = 0
+const SERVICE: u64 = 1
+
+/// Un côté du relais. Le descripteur est tenu par l'appelant.
+pub struct Side {
+    pub rx: std.bytes.Bytes
+    /// Les octets de `rx` déjà lus. Les retirer à chaque trame déplacerait à chaque fois tout le reste.
+    read: u64
+    pub tx: std.bytes.Bytes
+    /// Le message en cours de réception, quand il vient en plusieurs trames.
+    whole: std.bytes.Bytes
+    opcode: u8
+    /// Ce côté a fermé, ou sa connexion est coupée : il n'est plus lu.
+    ended: bool
+    /// Le relais écrit des trames masquées vers le service, et jamais vers le client.
+    masks: bool
+}
+
+pub fn Side.new(masks: bool) -> Side {
+    Side {
+        rx: std.bytes.Bytes.new(),
+        read: 0,
+        tx: std.bytes.Bytes.new(),
+        whole: std.bytes.Bytes.new(),
+        opcode: 0,
+        ended: false,
+        masks,
+    }
+}
+
+/// Ce qu'un côté vient d'envoyer.
+enum Got {
+    Nothing,
+    Message { opcode: u8, payload: std.bytes.Bytes },
+    Ping(std.bytes.Bytes),
+    Closed(u16),
+    /// Le côté enfreint le protocole : il reçoit ce code.
+    Refused(u16),
+}
+
+/// Le bilan d'un appel, pour le journal.
+pub struct Outcome {
+    pub code: u16
+    pub replaced: u64
+}
+
+fn Side.write(mut s: Side, opcode: u8, payload: [u8]) needs { std.sys.Random } {
+    let mask: Option<[u8; 4]> = .None
+    if s.masks {
+        let bytes = std.sys.Random.bytes(4) ?? [0, 0, 0, 0]
+        mask = .Some([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+    http.ws_encode_frame_into(mut s.tx, true, opcode, payload, mask)
+}
+
+fn Side.write_close(mut s: Side, code: u16) needs { std.sys.Random } {
+    s.write(8, [(code / 256).to_u8(), (code % 256).to_u8()])
+}
+
+fn Side.next(mut s: Side) -> Got {
+    // Une boucle : un pong ou un fragment ne donne rien à rendre, et ils peuvent se suivre par milliers.
+    loop {
+        let (frame, consumed) = match http.ws_decode_frame(s.rx.view_of()[s.read..], MAX_MESSAGE) {
+            .Frame { frame, consumed } => (frame, consumed),
+            .Incomplete => return .Nothing,
+            .TooLarge { .. } => return .Refused(1009),
+            // Une trame de texte entière (0x81) n'est mal formée que par un texte qui n'est pas de l'UTF-8.
+            .Malformed => return .Refused(if s.rx.view_of()[s.read] == 0x81 { 1007 } else { 1002 }),
+        }
+        s.read += consumed
+        if s.read >= s.rx.len() / 2 {
+            s.rx.consume(s.read)
+            s.read = 0
+        }
+        // Seul un client masque ses trames.
+        if frame.masked == s.masks { return .Refused(1002) }
+        match frame.opcode {
+            8 => {
+                let v = frame.payload.view_of()
+                return .Closed(if v.len >= 2 { v[0].to_u16() * 256 + v[1].to_u16() } else { 0 })
+            },
+            9 => return .Ping(std.bytes.Bytes.from_vec(frame.payload.clone())),
+            10 => {},
+            _ => {
+                if (frame.opcode == 0) == (s.opcode == 0) { return .Refused(1002) }
+                if frame.opcode != 0 { s.opcode = frame.opcode }
+                s.whole.push_bytes(frame.payload)
+                if s.whole.len() > MAX_MESSAGE { return .Refused(1009) }
+                if frame.fin {
+                    let opcode = s.opcode
+                    let payload = s.whole.clone()
+                    s.opcode = 0
+                    s.whole.clear()
+                    if opcode == 1 && (try std.text.from_utf8(payload.view_of().to_vec())).is_err() {
+                        return .Refused(1007)
+                    }
+                    return .Message { opcode, payload }
+                }
+            },
+        }
+    }
+}
+
+/// Le code à transmettre à l'autre côté : un code interdit dans une trame vaut 1011. Une fermeture sans code arrive ici
+/// avec 0. Le client la reçoit en 1000, et le service telle quelle, comme avec le relais d'origine.
+pub fn close_code(code: u16) -> u16 {
+    match code {
+        1005 | 1006 | 1015 => 1011,
+        _ => code,
+    }
+}
+
+/// Traite ce que le côté `from` a envoyé, tant qu'aucun côté n'a trop d'octets en attente ; le reste attend dans son
+/// tampon. Rend le code de fin quand il ferme ou enfreint le protocole.
+fn transfer(mut from: Side, mut to: Side, silence: str, mut replaced: u64) -> Option<u16>
+    needs { std.sys.Random } {
+    while from.tx.len() < HIGH_WATER && to.tx.len() < HIGH_WATER {
+        match from.next() {
+            .Nothing => return .None,
+            .Ping(payload) => from.write(10, payload),
+            .Closed(code) => {
+                from.ended = true
+                from.write_close(1000)
+                to.write_close(if code == 0 && !to.masks { 1000 } else { close_code(code) })
+                return .Some(close_code(code))
+            },
+            .Refused(code) => {
+                from.ended = true
+                from.write_close(code)
+                to.write_close(1011)
+                return .Some(1011)
+            },
+            .Message { opcode, payload } => {
+                // Seul le client voit son `clear` remplacé.
+                if !from.masks && opcode == 1 && is_clear(std.text.from_utf8_lossy(payload)) {
+                    replaced += 1
+                    for _ in 0..MUTE_SILENCE_S { to.write(1, std.bytes.of_str(silence)) }
+                    continue
+                }
+                to.write(opcode, payload)
+            },
+        }
+    }
+    .None
+}
+
+/// Attend la réponse du service à l'ouverture. Rend `None` tant qu'elle n'est pas entière.
+fn accepted(mut service: Side, key: str) -> Option<bool> {
+    let end = std.bytes.find(service.rx, 0, service.rx.len(), std.bytes.of_str("\r\n\r\n"))
+    if end >= service.rx.len() { return if service.rx.len() > 65536 { .Some(false) } else { .None } }
+    let head = std.text.from_utf8_lossy(service.rx.view_range(0, end))
+    service.rx.consume(end + 4)
+    let lines = head.split("\r\n")
+    let wanted = "sec-websocket-accept:${http.websocket_accept_key(key)}"
+    let matches = lines.any { l =>
+        let at = l.find(":") ?? 0
+        let name: str = l[0..at].lower()
+        name == "sec-websocket-accept" && "$name:${std.text.trim(l[at + 1..])}" == wanted
+    }
+    .Some(head.starts_with("HTTP/1.1 101") && matches)
+}
+
+/// Relie le client au service jusqu'à la fin de l'appel. `key` est celle de l'ouverture envoyée au service, déjà rangée
+/// dans `service.tx`.
+pub fn pump(client_fd: std.os.Fd, service_fd: std.os.Fd, mut client: Side, mut service: Side, key: str) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let .Ok(poll) = move try std.sys.Poll.open() else { return Outcome { code: 1011, replaced: 0 } }
+    let fds = [client_fd.borrow(), service_fd.borrow()]
+    let watched = [std.sys.Interest.empty(), std.sys.Interest.empty()]
+    let events: Vec<std.sys.PollEvent> = []
+    let silence = silence_frame()
+    let replaced: u64 = 0
+    let open = false
+    let code: Option<u16> = .None
+    let deadline: Option<u64> = .None
+    let opening = std.sys.Clock.now() + OPEN_NS
+    loop {
+        if code is .Some(_) && client.ended && service.ended && client.tx.len() == 0 && service.tx.len() == 0 { break }
+        let room = client.tx.len() < HIGH_WATER && service.tx.len() < HIGH_WATER
+        // Une fois la fin décidée, ce qui arrive est jeté : les deux côtés se lisent sans condition.
+        let reads = [
+            !client.ended && (code is .Some(_) || (open && room)),
+            !service.ended && (code is .Some(_) || room),
+        ]
+        let writes = [client.tx.len() > 0, service.tx.len() > 0]
+        for i in [CLIENT, SERVICE] {
+            let want = std.sys.Interest.empty()
+            if reads[i] { want = want.with(.Readable) }
+            if writes[i] { want = want.with(.Writable) }
+            // Un client que personne ne lit reste surveillé : en mode `Edge`, son départ réveille la boucle sans que
+            // les octets qui attendent la réveillent sans fin.
+            if i == CLIENT && !client.ended && !reads[i] { want = want.with(.Readable).with(.Edge) }
+            // Une surveillance inchangée n'est pas réarmée, ce qui réveillerait de nouveau le mode `Edge`.
+            if want == watched[i] { continue }
+            let token = std.sys.Token { raw: i }
+            if want.is_empty() {
+                let _ = try std.sys.Poll.deregister_fd(mut poll, fds[i])
+            } else if watched[i].is_empty() {
+                if (try std.sys.Poll.register_fd(mut poll, fds[i], token, want)).is_err() { continue }
+            } else {
+                let _ = try std.sys.Poll.modify_fd(mut poll, fds[i], token, want)
+            }
+            watched[i] = want
+        }
+        let left: Option<u64> = .None
+        let until: Option<u64> = if deadline is .Some(at) { .Some(at) } else if !open { .Some(opening) } else { .None }
+        if until is .Some(at) {
+            let now = std.sys.Clock.now()
+            if now >= at {
+                if deadline is .Some(_) { break }
+                // Le service n'a pas répondu à l'ouverture.
+                service.drop()
+                client.write_close(1011)
+                code = .Some(1011)
+                deadline = .Some(now + CLOSING_NS)
+                continue
+            }
+            left = .Some(at - now)
+        }
+        events.clear()
+        if (try std.sys.Poll.wait(mut poll, mut events, left)).is_err() || std.tasks.scope_cancelled() { break }
+        for e in events {
+            let mine = e.token.raw == CLIENT
+            let alive = if mine {
+                // Le départ d'un client qu'on ne lit pas met fin à l'appel.
+                let gone = !reads[CLIENT] && !client.ended && (e.hangup || e.error)
+                !gone && client.serve(client_fd, e, reads[CLIENT], writes[CLIENT])
+            } else {
+                service.serve(service_fd, e, reads[SERVICE], writes[SERVICE])
+            }
+            if !alive {
+                if mine { client.drop() } else { service.drop() }
+                if code is .None {
+                    code = .Some(1011)
+                    // Un client parti avant l'ouverture : le service la reçoit quand même, puis la fermeture.
+                    if mine { service.write_close(1011) } else { client.write_close(1011) }
+                }
+            }
+        }
+        if !open && code is .None {
+            match accepted(mut service, key) {
+                .None => {},
+                .Some(true) => { open = true },
+                .Some(false) => {
+                    service.drop()
+                    client.write_close(1011)
+                    code = .Some(1011)
+                },
+            }
+        }
+        if open && code is .None {
+            code = transfer(mut client, mut service, silence, mut replaced)
+            if code is .None { code = transfer(mut service, mut client, silence, mut replaced) }
+        }
+        if code is .Some(_) {
+            if deadline is .None { deadline = .Some(std.sys.Clock.now() + CLOSING_NS) }
+            // Il ne reste qu'à attendre la fermeture de l'autre côté : ce qu'il envoie encore est perdu.
+            client.drain()
+            service.drain()
+        }
+    }
+    let _ = try std.sys.Poll.close(mut poll)
+    Outcome { code: code ?? 1011, replaced }
+}
+
+fn Side.drain(mut s: Side) {
+    while !s.ended {
+        match s.next() {
+            .Nothing => return,
+            .Closed(_) | .Refused(_) => { s.ended = true },
+            _ => {},
+        }
+    }
+}
+
+/// La connexion est coupée : plus rien à lire ni à écrire.
+fn Side.drop(mut s: Side) {
+    s.ended = true
+    s.tx.clear()
+}
+
+/// Écrit et lit ce que le descripteur permet. Rend faux si la connexion est coupée.
+fn Side.serve(mut s: Side, fd: std.os.Fd, e: std.sys.PollEvent, reads: bool, writes: bool) -> bool
+    needs { std.sys.Net } {
+    if e.writable && writes && !flush(fd, mut s) { return false }
+    if !reads { return !e.error }
+    if !e.readable && !e.hangup && !e.error { return true }
+    match try std.sys.Net.recv_upto(fd, mut s.rx, 65536) {
+        .Ok(got) => got > 0,
+        .Err(err) => err.kind is .WouldBlock,
+    }
+}
+
+/// Envoie ce qui peut partir sans attendre, jusqu'à ce que la connexion n'accepte plus rien. Rend faux si elle est
+/// coupée.
+fn flush(fd: std.os.Fd, mut s: Side) -> bool needs { std.sys.Net } {
+    while s.tx.len() > 0 {
+        match try std.sys.Net.send_from(fd, s.tx, 0) {
+            .Ok(sent) => s.tx.consume(sent),
+            .Err(e) => return e.kind is .WouldBlock,
+        }
+    }
+    true
+}

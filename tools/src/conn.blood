@@ -1,0 +1,158 @@
+/// Une session Realtime avec le journal des événements reçus. Les messages se lisent pendant chaque attente, entre
+/// deux envois comme en attendant un événement.
+namespace tools
+
+/// Ce qui arrête un point.
+pub enum Stop {
+    /// Le point a échoué, avec la raison.
+    Fail(str),
+    /// Un événement attendu n'est pas arrivé à temps.
+    Waited,
+    /// Le délai du point est dépassé.
+    Expired,
+    /// La connexion est coupée ou refusée.
+    Broken(str),
+    /// Une autre erreur.
+    Script(str),
+}
+
+pub struct Event {
+    pub at: u64
+    pub value: std.json.Value
+}
+
+pub struct Conn {
+    pub ws: http.WsConn
+    pub events: Vec<Event> = []
+    pub closed: Option<str> = .None
+    /// L'échéance du point en cours, en nanosecondes de `std.sys.Clock`.
+    pub limit: u64
+}
+
+const SEND_NS: u64 = 30_000_000_000
+
+pub fn after_s(seconds: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + seconds * 1_000_000_000
+}
+
+pub fn Conn.send(mut conn: Conn, event: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Stop } {
+    let deadline = std.sys.Clock.now() + SEND_NS
+    if (try conn.ws.send_text(event, deadline)) is .Err(_) {
+        fail .Broken("ConnectionClosedError ${conn.closed ?? "connexion fermée"}")
+    }
+}
+
+/// Lit un message avant `deadline` ; rend faux quand rien n'est arrivé.
+fn Conn.pump(mut conn: Conn, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match read_message(mut conn.ws, deadline) {
+        .Text(text) => {
+            match parse_json(text) {
+                .Some(value) => conn.events.push(Event { at: std.sys.Clock.now(), value }),
+                .None => conn.closed = .Some("lecture interrompue : JSONDecodeError message illisible"),
+            }
+            true
+        },
+        .Closed(why) => {
+            conn.closed = .Some(why.clone())
+            true
+        },
+        .Quiet => false,
+    }
+}
+
+/// Attend jusqu'à `until` en lisant ce qui arrive.
+pub fn Conn.idle(mut conn: Conn, until: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Stop } {
+    let end = if until < conn.limit { until } else { conn.limit }
+    while std.sys.Clock.now() < end {
+        if conn.closed is .None {
+            let _ = conn.pump(end)
+        } else {
+            let _ = try std.tasks.sleep(std.time.nanos(end - std.sys.Clock.now()))
+        }
+    }
+    if until >= conn.limit { fail .Expired }
+}
+
+pub fn Conn.mark(conn: Conn) -> u64 {
+    conn.events.len()
+}
+
+pub fn Conn.assert_healthy(conn: Conn, start: u64) fails { Stop } {
+    for i in start..conn.events.len() {
+        if kind_of(conn.events[i].value) == "error" {
+            fail .Fail("événement error reçu : ${short(conn.events[i].value)}")
+        }
+    }
+    if conn.closed is .Some(why) { fail .Fail(why.clone()) }
+}
+
+/// L'indice du premier événement, à partir de `start`, qui vérifie `wanted`. Un événement `error` ou une fermeture
+/// font échouer.
+pub fn Conn.wait_for(mut conn: Conn, wanted: |std.json.Value| -> bool, seconds: u64, start: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Stop } {
+    let own = after_s(seconds)
+    let deadline = if own < conn.limit { own } else { conn.limit }
+    let i = start
+    loop {
+        while i < conn.events.len() {
+            if wanted(conn.events[i].value) { return i }
+            if kind_of(conn.events[i].value) == "error" {
+                fail .Fail("événement error reçu : ${short(conn.events[i].value)}")
+            }
+            i += 1
+        }
+        if conn.closed is .Some(why) { fail .Fail(why.clone()) }
+        if std.sys.Clock.now() >= deadline {
+            if own < conn.limit { fail .Waited }
+            fail .Expired
+        }
+        let _ = conn.pump(deadline)
+    }
+}
+
+/// Le premier événement d'un des types `kind`.
+pub fn Conn.wait_kind(mut conn: Conn, kind: str, seconds: u64, start: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Stop } {
+    conn.wait_for({ e => kind_of(e) == kind }, seconds, start)?
+}
+
+/// Les types des événements reçus depuis `start`, écrits comme une liste de Python.
+pub fn Conn.seen(conn: Conn, start: u64) -> str {
+    let kinds: Vec<str> = []
+    for i in start..conn.events.len() {
+        kinds.push(match text_field(conn.events[i].value, "type") {
+            .Some(kind) => py_repr(kind),
+            .None => "None",
+        })
+    }
+    "[${std.text.join(kinds, ", ")}]"
+}
+
+pub fn Conn.close(move conn: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let Conn { ws, .. } = move conn
+    ws.close(http.WsClose.normal(), 1000)
+}
+
+/// Envoie le PCM à peu près en temps réel, en morceaux de 50 ms, et rend l'instant du dernier.
+pub fn Conn.stream_pcm(mut conn: Conn, pcm: [u8]) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Stop } {
+    let .Ok(size) = try chunk_size(CHUNK_MS) else { fail .Script("ValueError morceaux de 20 à 100 ms") }
+    let start = std.sys.Clock.now()
+    let sent: u64 = 0
+    while sent < pcm.len {
+        let end = if pcm.len - sent > size { sent + size } else { pcm.len }
+        let event = match move try audio_append(pcm[sent..end]) {
+            .Ok(e) => move e,
+            .Err(e) => fail .Script("ValueError ${e.message}"),
+        }
+        conn.send(event)?
+        sent = end
+        conn.idle(start + sent * 1_000_000_000 / (2 * PCM_RATE))?
+    }
+    std.sys.Clock.now()
+}
+
+pub const CHUNK_MS: u64 = 50

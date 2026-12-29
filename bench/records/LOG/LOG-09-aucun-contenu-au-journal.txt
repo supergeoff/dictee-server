@@ -1,0 +1,38 @@
+> POST /v1/audio/transcriptions [X-OpenWebUI-User-Email: anna@exemple.test] {model=dictee-clean, stream=true, prompt=Magpieterme, file=3900 ms}
+< 200
+< cache-control: no-cache
+< content-type: text/event-stream; charset=utf-8
+< transfer-encoding: chunked
+data: {"type": "transcript.text.delta", "delta": "le mot Magpie est dit ici"}
+
+data: {"type": "transcript.text.done", "text": "le mot Magpie est dit ici"}
+
+
+> POST /v1/audio/transcriptions {prompt=Magpieprompt, file=4000 ms}
+< 502
+< content-length: 126
+< content-type: application/json
+{"error":{"message":"The speech engine did not answer correctly.","type":"server_error","param":null,"code":"upstream_error"}}
+> POST /v1/audio/speech {"input": "Magpie à dire.", "response_format": "pcm"}
+< 200
+< content-type: audio/pcm
+< transfer-encoding: chunked
+(pcm, 6 dixièmes de seconde)
+> POST /v1/audio/speech {"input": "Magpie un. Magpie deux.", "response_format": "pcm"}
+< 200
+< content-type: audio/pcm
+< transfer-encoding: chunked
+(pcm, 0 dixièmes de seconde)
+journal <date et heure> INFO dictee user=1 route=transcriptions model=dictee-clean mode=clean audio_s=3.9 engine_ms=<durée> llm_ms=<durée> decision=llm_failed mismatch=- status=200 task=-
+journal <date et heure> INFO dictee task=<trn 1> user=1 mode=raw audio_s=4.0 chunks=1 starts=1 retries=0 engine_ms=<durée> llm_ms=- status=failed error=upstream_error
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=4.0 engine_ms=- llm_ms=- decision=- mismatch=- status=502 task=<trn 1>
+journal <date et heure> INFO dictee user=1 route=speech model=- chars=14 sentences=1 voice=Sofia format=pcm first_ms=<durée> engine_ms=<durée> status=200
+journal <date et heure> WARNING dictee speech stream cut class=EngineError
+journal <date et heure> INFO dictee user=1 route=speech model=- chars=23 sentences=2 voice=Sofia format=pcm first_ms=<durée> engine_ms=<durée> status=502
+« Magpie » au journal : false
+« Nemotron » au journal : false
+« anna@ » au journal : false
+« clé » au journal : false
+« clé » au journal : false
+« Sofia ( » au journal : false
+« à ne jamais citer » au journal : false

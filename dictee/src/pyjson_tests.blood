@@ -1,0 +1,68 @@
+/// Tests du lecteur JSON, avec les réponses de `json.loads`.
+namespace dictee
+
+fn read_outcome(text: str) -> str {
+    let value = PyValue.Null
+    try { value = py_json(text)? } catch {
+        PyJsonError.TooDeep => return "deep",
+        PyJsonError.Invalid => return "invalid",
+    }
+    outline(value)
+}
+
+fn outline(value: PyValue) -> str {
+    match value {
+        .Null => "null",
+        .Bool(b) => "$b",
+        .Int(n) => "int:$n",
+        .Float(x) => "float:${py_float(x)}",
+        .Str(s) => if s.lone_surrogate { "lone:${s.text}" } else { "str:${s.text}" },
+        .List(items) => {
+            let parts: Vec<str> = []
+            for item in items { parts.push(outline(item)) }
+            "[${std.text.join(parts, ",")}]"
+        },
+        .Object(fields) => {
+            let parts: Vec<str> = []
+            for (name, item) in fields { parts.push("$name=${outline(item)}") }
+            "{${std.text.join(parts, ",")}}"
+        },
+    }
+}
+
+test "les valeurs que Python lit" {
+    assert read_outcome(" [1, -0, 2.5, 1e2, NaN, Infinity, -Infinity, true, false, null] ") ==
+        "[int:1,int:0,float:2.5,float:100.0,float:NaN,float:Infinity,float:-Infinity,true,false,null]"
+    assert read_outcome("{\"a\": {\"b\": []}, \"c\": {}}") == "{a={b=[]},c={}}"
+    assert read_outcome("\"a\\u00e9\\n\\/\\ud83d\\ude00é\"") == "str:aé\n/😀é"
+    assert read_outcome("\"\\ud800x\"") == "lone:\u{FFFD}x"
+    assert read_outcome("100000000000000000000") == "int:9223372036854775807"
+}
+
+test "le dernier exemplaire d'un champ l'emporte" {
+    let .Ok(value) = move try py_json("{\"type\":1,\"type\":2}") else {
+        assert false
+        return
+    }
+    let found = match value.get("type") {
+        .Some(.Int(n)) => n,
+        _ => 0,
+    }
+    assert found == 2
+    assert value.get("autre") is .None
+}
+
+test "les textes refusés" {
+    for text in [
+        "", "{", "[1,]", "{\"a\"}", "{\"a\":1,}", "{} {}", "01", "1.", "-", "'a'", "\"a", "\"\t\"", "\"\\x\"",
+        "\"\\u12_3\"", "\u{FEFF}{}", "\u{0C}1", "nul",
+    ] { assert read_outcome(text) == "invalid" }
+    assert read_outcome("1".repeat(4300)).starts_with("int:")
+    assert read_outcome("1".repeat(4301)) == "invalid"
+}
+
+test "l'imbrication trop profonde" {
+    assert (try py_json("${"[".repeat(9998)}${"]".repeat(9998)}")).is_ok()
+    assert read_outcome("[".repeat(9999)) == "deep"
+    assert read_outcome("{\"a\":".repeat(100_000)) == "deep"
+}

@@ -1,0 +1,136 @@
+namespace dictee
+
+const PCM: str = "0123456789abcdef"
+
+/// Le son, ou la classe de l'échec entre crochets.
+fn voice_said(voice: str) -> str needs { Synthesizer } {
+    try { std.text.from_utf8_lossy(Synthesizer.speak("Bonjour.", voice, "fr-FR")?) } catch {
+        EngineError.Unavailable => "[unavailable]",
+        EngineError.Overloaded => "[overloaded]",
+        EngineError.Failed => "[failed]",
+    }
+}
+
+test "TTS-14 la requête, sans clé, et la liste des voix" {
+    provide { TestHost } {
+        let (listener, fake) = fake_start([
+            Scripted { body: PCM }, Scripted { body: "{\"voices\": [\"Lucien\", \"Arnaud\"], \"aliases\": {}}" },
+            Scripted { body: "{\"nope\": 1}" }, Scripted { body: "{\"voices\": [1]}" }, Scripted {},
+            Scripted { status: 503 },
+        ])?
+        defer fake_stop(move listener, move fake)
+        scope {
+            let server = fork { fake_serve(listener, fake) }
+            provide { OpenaiSpeech("${fake.url()}/", 24000, 1, SpeechRetry {}) } {
+                assert Synthesizer.sample_rate() == 24000
+                assert voice_said("Lucien") == PCM
+                assert (try Synthesizer.voices()).is_ok() && (try Synthesizer.voices()).is_err()
+                assert (try Synthesizer.voices()).is_err()
+                assert Synthesizer.ready()
+                assert !Synthesizer.ready()
+            }
+            let got = fake.next()
+            assert got.head.starts_with("POST /v1/audio/speech HTTP/1.1\r\n") && !got.head.contains("authorization")
+            assert got.head.contains("\r\ncontent-type: application/json\r\n")
+            assert got.body == "{\"model\":\"tts-1\",\"input\":\"Bonjour.\",\"voice\":\"Lucien\",\"response_format\":\"pcm\"}"
+            assert fake.next().head.starts_with("GET /v1/audio/voices HTTP/1.1\r\n")
+            std.tasks.Task.cancel(move server)
+        }
+    }
+}
+
+test "TTS-14 la liste des voix garde son ordre" {
+    provide { TestHost } {
+        let (listener, fake) = fake_start([Scripted { body: "{\"voices\": [\"Lucien\", \"Arnaud\"]}" }])?
+        defer fake_stop(move listener, move fake)
+        scope {
+            let server = fork { fake_serve(listener, fake) }
+            provide { OpenaiSpeech(fake.url(), 24000, 1, SpeechRetry {}) } {
+                match move try Synthesizer.voices() {
+                    .Ok(names) => assert names == ["Lucien", "Arnaud"],
+                    .Err(_) => assert false,
+                }
+            }
+            std.tasks.Task.cancel(move server)
+        }
+    }
+}
+
+test "TTS-15 un 429 est réessayé, les autres refus ont leur classe" {
+    provide { TestHost } {
+        let (listener, fake) = fake_start([
+            Scripted { status: 429 }, Scripted { status: 429 }, Scripted { body: PCM },
+            Scripted { status: 500, body: "secret" }, Scripted { status: 400 }, Scripted { status: 503 },
+            Scripted { status: 429 },
+        ])?
+        defer fake_stop(move listener, move fake)
+        scope {
+            let server = fork { fake_serve(listener, fake) }
+            provide { OpenaiSpeech(fake.url(), 24000, 1, SpeechRetry { interval_ms: 10, max_ms: 100 }) } {
+                assert voice_said("Lucien") == PCM
+                assert fake.served.load(.Acquire) == 3
+                assert voice_said("Lucien") == "[failed]"
+                assert voice_said("Inconnue") == "[failed]"
+                assert voice_said("Lucien") == "[unavailable]"
+                assert voice_said("Lucien") == "[overloaded]"
+                assert fake.served.load(.Acquire) > 7
+            }
+            std.tasks.Task.cancel(move server)
+        }
+        provide { OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}) } {
+            assert voice_said("Lucien") == "[unavailable]"
+            assert !Synthesizer.ready()
+        }
+    }
+}
+
+test "TTS-15 au plus max_concurrent synthèses partent ensemble" {
+    provide { TestHost } {
+        for places in [1u64, 2] {
+            let (listener, fake) = fake_start([Scripted { body: PCM, delay_ms: 100 }])?
+            defer fake_stop(move listener, move fake)
+            scope {
+                let server = fork { fake_serve(listener, fake) }
+                provide { OpenaiSpeech(fake.url(), 24000, places, SpeechRetry {}) } {
+                    scope {
+                        let first = fork { voice_said("Lucien") }
+                        let second = fork { voice_said("Lucien") }
+                        let third = fork { voice_said("Lucien") }
+                        assert std.tasks.Task.join_ok(move first) == PCM
+                        assert std.tasks.Task.join_ok(move second) == PCM
+                        assert std.tasks.Task.join_ok(move third) == PCM
+                    }
+                }
+                std.tasks.Task.cancel(move server)
+            }
+            assert fake.served.load(.Acquire) == 3 && fake.peak.load(.Acquire) == places
+        }
+    }
+}
+
+test "TTS-15 un appel annulé ferme sa connexion et rend sa place" {
+    provide { TestHost } {
+        let (listener, fake) = fake_start([Scripted { body: PCM, delay_ms: 20000 }, Scripted { body: PCM }])?
+        defer fake_stop(move listener, move fake)
+        scope {
+            let server = fork { fake_serve(listener, fake) }
+            provide { OpenaiSpeech(fake.url(), 24000, 1, SpeechRetry {}) } {
+                // Un appel en cours tient la seule place, un second l'attend : les deux s'arrêtent à l'annulation.
+                let started = scope {
+                    let running = fork { voice_said("Lucien") }
+                    let _ = fake.next()
+                    let waiting = fork { voice_said("Lucien") }
+                    let now = std.sys.Clock.now()
+                    std.tasks.Task.cancel(move running)
+                    std.tasks.Task.cancel(move waiting)
+                    now
+                }
+                assert std.sys.Clock.now() - started < 1_000_000_000
+                assert fake.saw_abandon()
+                assert fake.served.load(.Acquire) == 1
+                assert voice_said("Lucien") == PCM
+            }
+            std.tasks.Task.cancel(move server)
+        }
+    }
+}

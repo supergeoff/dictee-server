@@ -1,0 +1,10 @@
+> POST /v1/audio/transcriptions {stream=true, model=dictee-diarize, file=essai.wav 54444 octets}
+< 200
+< cache-control: no-cache
+< content-type: text/event-stream; charset=utf-8
+< transfer-encoding: chunked
+data: {"type": "transcript.text.done", "text": ""}
+
+
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="diarize" = true] [name="diarize_method" = sortformer] [name="file"; filename="audio.wav" audio/wav 54444 octets crc=592410774]
+journal <date et heure> INFO dictee user=1 route=transcriptions model=dictee-diarize mode=diarize audio_s=1.7 engine_ms=<durée> llm_ms=- decision=- mismatch=0 status=200 task=-

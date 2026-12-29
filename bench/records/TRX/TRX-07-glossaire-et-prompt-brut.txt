@@ -1,0 +1,8 @@
+> POST /v1/audio/transcriptions {prompt=Kubernetes (souvent entendu : kubernetaise)\nNemotron (often heard as: paul)\nPaul Duval, file=essai.wav 35564 octets}
+< 200
+< content-length: 71
+< content-type: application/json
+{"text":"Le Nemotron parle à la passerelle de Kubernetes et de paul duval."}
+reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 35564 octets crc=1527525580]
+journal <date et heure> INFO dictee task=<trn 1> user=1 mode=raw audio_s=1.1 chunks=1 starts=1 retries=0 engine_ms=<durée> llm_ms=- status=completed error=-
+journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=1.1 engine_ms=- llm_ms=- decision=- mismatch=- status=200 task=<trn 1>

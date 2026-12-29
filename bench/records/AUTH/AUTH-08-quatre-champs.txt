@@ -1,0 +1,10 @@
+> POST /v1/audio/speech {}
+< 400
+< content-length: 143
+< content-type: application/json
+{"error":{"message":"Missing required parameter: 'input'.","type":"invalid_request_error","param":"input","code":"missing_required_parameter"}}
+> GET /v1/audio/transcriptions/<trn 1>
+< 404
+< content-length: 138
+< content-type: application/json
+{"error":{"message":"No transcription task found with id '<trn 1>'.","type":"invalid_request_error","param":null,"code":"not_found"}}

@@ -1,0 +1,578 @@
+/// La connexion avec le fournisseur d'identité : OpenID Connect par code d'autorisation, avec PKCE (S256), `state` et `nonce`.
+///
+/// Un refus porte le nom de classe que l'original journalise (Authlib, joserfc, httpx) et rien d'autre : aucun message
+/// ne peut citer le code ou le jeton.
+namespace dictee
+
+/// Le refus d'une étape de la connexion.
+pub struct Refused {
+    pub class: str
+}
+
+/// Les champs d'un `POST` de formulaire sont écrits avec ce type.
+const FORM_TYPE: str = "application/x-www-form-urlencoded;charset=UTF-8"
+const STATE_PREFIX: str = "_state_oidc_"
+/// Le temps laissé au retour du fournisseur d'identité, en secondes.
+const STATE_SECONDS: f64 = 3600.0
+/// L'écart d'horloge toléré pour les dates du jeton, en secondes.
+const LEEWAY: f64 = 120.0
+/// Les tailles maximales des trois parties du jeton, comme joserfc.
+const MAX_HEADER: u64 = 512
+const MAX_PAYLOAD: u64 = 128_000
+const MAX_SIGNATURE: u64 = 1024
+
+/// Les effets d'un appel au fournisseur d'identité.
+pub bundle OidcCalls = {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup, WebCache,
+}
+
+/// Prépare une connexion : range dans la session le `state`, le `nonce` et le secret PKCE, et rend l'adresse de
+/// le fournisseur d'identité où envoyer le navigateur.
+pub fn begin_login(mut session: Session, settings: Settings, redirect_uri: str) -> str
+    needs { OidcCalls } fails { Refused } {
+    let metadata = load_metadata(settings)?
+    let .Some(endpoint) = claim_text(metadata, "authorization_endpoint") else { fail refused("RuntimeError") }
+    let verifier = random_token(48)?
+    let nonce = random_token(20)?
+    let state = random_token(30)?
+    let challenge = std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad)
+    let query = form_encode([
+        ("response_type", "code"), ("client_id", settings.oidc_client_id.clone()),
+        ("redirect_uri", redirect_uri.clone()), ("scope", "openid email profile"), ("state", state.clone()),
+        ("nonce", nonce.clone()), ("code_challenge", challenge), ("code_challenge_method", "S256"),
+    ])
+    let url = "$endpoint${if endpoint.contains("?") { "&" } else { "?" }}$query"
+    let stale: Vec<str> = []
+    for i in 0..session.fields.len() {
+        if session.fields[i].0.starts_with(STATE_PREFIX) { stale.push(session.fields[i].0.clone()) }
+    }
+    for name in stale { session.remove(name) }
+    let data = J.Obj([
+        ("redirect_uri", .Str(redirect_uri.clone())), ("code_verifier", .Str(verifier)), ("nonce", .Str(nonce)),
+        ("url", .Str(url.clone())),
+    ])
+    session.set(
+        "$STATE_PREFIX$state",
+        .Obj([("data", data), ("exp", .Float(now_seconds() + STATE_SECONDS))]),
+    )
+    url
+}
+
+/// Ce que l'échange du code a donné.
+pub struct Exchange {
+    /// La réponse du point `token`.
+    pub token: Vec<(str, J)>
+    /// Les champs du jeton d'identité vérifié, ou à défaut ceux que la réponse nomme `userinfo`.
+    pub claims: Option<J>
+}
+
+/// Traite le retour du fournisseur d'identité : retrouve la demande d'après `state`, échange le code et vérifie le jeton d'identité.
+pub fn finish_login(mut session: Session, settings: Settings, query: Vec<(str, str)>) -> Exchange
+    needs { OidcCalls } fails { Refused } {
+    if !(last_value(query, "error") ?? "").is_empty() { fail refused("OAuthError") }
+    let key = "$STATE_PREFIX${last_value(query, "state") ?? "None"}"
+    let data: Option<J> = match session.get(key) {
+        .Some(entry) => member(entry, "data"),
+        .None => .None,
+    }
+    session.remove(key)
+    drop_expired_states(mut session)
+    let .Some(kept) = data else { fail refused("MismatchingStateError") }
+    let metadata = load_metadata(settings)?
+    let form: Vec<(str, str)> = [("grant_type", "authorization_code")]
+    if claim_text(kept, "redirect_uri") is .Some(uri) { form.push(("redirect_uri", uri)) }
+    let .Some(code) = last_value(query, "code") else { fail refused("MissingCodeException") }
+    if !code.is_empty() { form.push(("code", code)) }
+    if claim_text(kept, "code_verifier") is .Some(verifier) { form.push(("code_verifier", verifier)) }
+    let token = request_token(settings, metadata, form)?
+    let claims: Option<J> = if member(token, "id_token") is .Some(id_token) && claim_text(kept, "nonce") is .Some(nonce) {
+        let access = claim_text(token, "access_token")
+        .Some(verify_id_token(settings, metadata, id_token, nonce, access)?)
+    } else {
+        member(token, "userinfo")
+    }
+    let fields: Vec<(str, J)> = match token {
+        .Obj(all) => all.clone(),
+        _ => [],
+    }
+    Exchange { token: fields, claims }
+}
+
+/// Les champs que le point `userinfo` du fournisseur d'identité donne pour ce jeton d'accès.
+pub fn fetch_userinfo(settings: Settings, token: Vec<(str, J)>) -> J needs { OidcCalls } fails { Refused } {
+    let metadata = load_metadata(settings)?
+    let all = J.Obj(token.clone())
+    if token.is_empty() { fail refused("MissingTokenError") }
+    let .Some(access) = claim_text(all, "access_token") else { fail refused("MissingTokenError") }
+    check_presentable(all, now_seconds())?
+    let .Some(endpoint) = claim_text(metadata, "userinfo_endpoint") else { fail refused("KeyError") }
+    let answer = call("GET", endpoint, [("accept", "*/*"), ("authorization", "Bearer $access")], .None)?
+    require_success(answer.status)?
+    let body = parse_json(answer.body)?
+    match body {
+        .Obj(_) => body,
+        _ => fail refused("TypeError"),
+    }
+}
+
+/// Refuse de présenter un jeton d'un autre type que `bearer`, qui est le type par défaut, ou expiré à 60 secondes près
+/// à l'instant `now`.
+pub fn check_presentable(token: J, now: f64) fails { Refused } {
+    let kind: str = match member(token, "token_type") {
+        .None => "bearer",
+        .Some(_) => claim_text(token, "token_type") ?? "",
+    }
+    if !std.text.eq_ignore_ascii_case(kind, "bearer") { fail refused("UnsupportedTokenTypeError") }
+    if token_expiry(token, now.floor().to_i64())? is .Some(at) {
+        if (at - 60).to_f64() < now { fail refused("InvalidTokenError") }
+    }
+}
+
+/// L'instant d'expiration d'un jeton reçu à `now`, comme `OAuth2Token` d'Authlib le calcule : `expires_at`, sinon
+/// `expires_in` s'il n'est ni nul ni vide. Une valeur qui n'est pas un entier refuse la connexion.
+pub fn token_expiry(token: J, now: i64) -> Option<i64> fails { Refused } {
+    let delay = member(token, "expires_in")
+    let given = member(token, "expires_at") ?? .Null
+    if !(given is .Null) {
+        let at: Option<i64> = try python_int(given)
+        if at is .Some(found) { return .Some(found) }
+        // Seul un texte illisible laisse sa place à `expires_in`.
+        if !(given is .Str(_)) { fail refused("TypeError") }
+    }
+    if !truthy(delay) { return .None }
+    .Some(now.saturating_add(python_int(delay ?? .Null)?))
+}
+
+/// `int()` de Python.
+fn python_int(value: J) -> i64 fails { Refused } {
+    match value {
+        .Int(n) => n,
+        .Float(x) => x.to_i64(),
+        .Bool(flag) => if flag { 1 } else { 0 },
+        .Str(text) => py_int(text) ?? fail refused("ValueError"),
+        _ => fail refused("TypeError"),
+    }
+}
+
+/// La valeur du champ `name` d'un objet.
+pub fn member(value: J, name: str) -> Option<J> {
+    match value {
+        .Obj(fields) => {
+            for i in 0..fields.len() {
+                if fields[i].0 == name { return .Some(fields[i].1.clone()) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Le champ `name` d'un objet, s'il est un texte.
+pub fn claim_text(value: J, name: str) -> Option<str> {
+    match member(value, name) {
+        .Some(.Str(text)) => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+fn claim_number(value: J, name: str) -> Option<f64> {
+    number(member(value, name)?)
+}
+
+/// La valeur d'un nombre ; en Python, un booléen en est un.
+fn number(value: J) -> Option<f64> {
+    match value {
+        .Int(n) => .Some(n.to_f64()),
+        .Float(x) => .Some(x),
+        .Bool(flag) => .Some(if flag { 1.0 } else { 0.0 }),
+        _ => .None,
+    }
+}
+
+/// Vrai pour ce que Python tient pour vrai.
+fn truthy(value: Option<J>) -> bool {
+    let .Some(found) = value else { return false }
+    match found {
+        .Null => false,
+        .Bool(flag) => flag,
+        .Int(n) => n != 0,
+        .Float(x) => x != 0.0,
+        .Str(text) => !text.is_empty(),
+        .List(items) => !items.is_empty(),
+        .Obj(fields) => !fields.is_empty(),
+    }
+}
+
+fn refused(class: str) -> Refused {
+    Refused { class: class.clone() }
+}
+
+/// La dernière valeur d'un paramètre.
+pub fn last_value(pairs: Vec<(str, str)>, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0..pairs.len() {
+        if pairs[i].0 == name { found = .Some(pairs[i].1.clone()) }
+    }
+    found
+}
+
+fn drop_expired_states(mut session: Session) needs { std.sys.Clock } {
+    let now = now_seconds()
+    let stale: Vec<str> = []
+    for i in 0..session.fields.len() {
+        if !session.fields[i].0.starts_with("_state_oidc") { continue }
+        let expires = claim_number(session.fields[i].1, "exp") ?? 0.0
+        if expires == 0.0 || expires < now { stale.push(session.fields[i].0.clone()) }
+    }
+    for name in stale { session.remove(name) }
+}
+
+/// `n` caractères au hasard parmi les lettres et les chiffres ASCII.
+fn random_token(n: u64) -> str needs { std.sys.Random } fails { Refused } {
+    let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let out = ""
+    let count: u64 = 0
+    while count < n {
+        let .Ok(bytes) = try std.sys.Random.bytes(64) else { fail refused("OSError") }
+        for i in 0..bytes.len() {
+            // 248 est le plus grand multiple de 62 sous 256 : au-delà, un caractère serait favorisé.
+            if count < n && bytes[i] < 248 {
+                out.push_scalar(alphabet.byte((bytes[i] % 62).to_u64()).to_u32())
+                count += 1
+            }
+        }
+    }
+    out
+}
+
+/// `urllib.parse.urlencode` : l'espace devient `+`, et seuls les lettres, les chiffres et `_.-~` restent.
+pub fn form_encode(fields: Vec<(str, str)>) -> str {
+    let out = ""
+    for i in 0..fields.len() {
+        if i > 0 { out.push("&") }
+        out.push(form_quote(fields[i].0))
+        out.push("=")
+        out.push(form_quote(fields[i].1))
+    }
+    out
+}
+
+fn form_quote(text: str) -> str {
+    url_quote(text).replace("/", "%2F").replace("%20", "+")
+}
+
+fn call(method: str, url: str, headers: Vec<(str, str)>, body: Option<str>) -> Answer
+    needs { OidcCalls } fails { Refused } {
+    let parts: Vec<Part> = []
+    if body is .Some(text) { parts.push(.Bytes(std.bytes.of_str(text))) }
+    let request = Call {
+        method: method.clone(), url: url.clone(), headers: headers.clone(), body: parts, idle_s: .Some(5.0),
+        max_reply: 4_194_304,
+    }
+    match move try exchange(request) {
+        .Ok(answer) => answer,
+        .Err(e) => {
+            let class = if e.timed_out {
+                if e.connecting { "ConnectTimeout" } else { "ReadTimeout" }
+            } else if e.connecting {
+                "ConnectError"
+            } else {
+                "RemoteProtocolError"
+            }
+            fail refused(class)
+        },
+    }
+}
+
+fn require_success(status: u16) fails { Refused } {
+    if status < 200 || status >= 300 { fail refused("HTTPStatusError") }
+}
+
+fn parse_json(body: Vec<u8>) -> J fails { Refused } {
+    let parsed: Option<std.json.Value> = try std.json.decode_value_bytes(body, 64)
+    let .Some(value) = parsed else { fail refused("JSONDecodeError") }
+    to_j(value)
+}
+
+/// Le texte sans ses barres finales.
+pub fn trim_slashes(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '/' { end -= 1 }
+    text[0..end].clone()
+}
+
+/// Les métadonnées du fournisseur d'identité, lues à la première connexion puis gardées.
+fn load_metadata(settings: Settings) -> J needs { OidcCalls } fails { Refused } {
+    if WebCache.metadata() is .Some(kept) { return parse_json(std.bytes.of_str(kept))? }
+    let url = "${trim_slashes(settings.oidc_issuer)}/.well-known/openid-configuration"
+    let answer = call("GET", url, [("accept", "*/*")], .None)?
+    require_success(answer.status)?
+    let metadata = parse_json(answer.body)?
+    let .Obj(_) = metadata else { fail refused("TypeError") }
+    WebCache.keep_metadata(dump(metadata, .Reply))
+    metadata
+}
+
+/// Les clés de signature du fournisseur d'identité ; `refresh` les relit.
+fn load_keys(metadata: J, refresh: bool) -> J needs { OidcCalls } fails { Refused } {
+    if !refresh {
+        if WebCache.keys() is .Some(kept) { return parse_json(std.bytes.of_str(kept))? }
+    }
+    let .Some(url) = claim_text(metadata, "jwks_uri") else { fail refused("RuntimeError") }
+    let answer = call("GET", url, [("accept", "*/*")], .None)?
+    require_success(answer.status)?
+    let keys = parse_json(answer.body)?
+    WebCache.keep_keys(dump(keys, .Reply))
+    keys
+}
+
+fn request_token(settings: Settings, metadata: J, form: Vec<(str, str)>) -> J
+    needs { OidcCalls } fails { Refused } {
+    let .Some(endpoint) = claim_text(metadata, "token_endpoint") else { fail refused("RuntimeError") }
+    let credentials = std.enc.base64_str("${settings.oidc_client_id}:${settings.oidc_client_secret}", .Standard)
+    let headers: Vec<(str, str)> = [
+        ("accept", "application/json"), ("content-type", FORM_TYPE.clone()), ("authorization", "Basic $credentials"),
+    ]
+    let answer = call("POST", endpoint, headers, .Some(form_encode(form)))?
+    if answer.status >= 500 { fail refused("HTTPStatusError") }
+    let parsed: Option<J> = try parse_json(answer.body)
+    let token = parsed ?? .Null
+    let .Obj(_) = token else {
+        require_success(answer.status)?
+        fail refused("ValueError")
+    }
+    if member(token, "error") is .Some(_) { fail refused("OAuthError") }
+    // Authlib lit l'expiration dès la réponse, même si le jeton n'est jamais présenté.
+    let _ = token_expiry(token, now_unix())?
+    token
+}
+
+/// Vérifie la signature puis les champs du jeton d'identité, et rend ces champs.
+fn verify_id_token(settings: Settings, metadata: J, id_token: J, nonce: str, access_token: Option<str>) -> J
+    needs { OidcCalls } fails { Refused } {
+    let .Str(token) = id_token else { fail refused("DecodeError") }
+    let parts = std.text.split(token, ".")
+    if parts.len() != 3 { fail refused("DecodeError") }
+    if parts[0].len() > MAX_HEADER || parts[1].len() > MAX_PAYLOAD || parts[2].len() > MAX_SIGNATURE {
+        fail refused("ExceededSizeError")
+    }
+    let header = header_of(parts[0])?
+    let allowed: Vec<str> = match member(metadata, "id_token_signing_alg_values_supported") {
+        .Some(.List(items)) => {
+            let names: Vec<str> = []
+            for i in 0..items.len() {
+                if items[i] is .Str(name) { names.push(name.clone()) }
+            }
+            names
+        },
+        _ => [],
+    }
+    if allowed.is_empty() { allowed.push("RS256") }
+    let keys = load_keys(metadata, false)?
+    let .Some(alg) = claim_text(header, "alg") else { fail refused("MissingAlgorithmError") }
+    let supported: Vec<str> = ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "EdDSA", "Ed25519"]
+    if !allowed.contains(alg) || !supported.contains(alg) { fail refused("UnsupportedAlgorithmError") }
+    let kid = claim_text(header, "kid")
+    if kid is .None && member(header, "kid") is .Some(_) { fail refused("InvalidHeaderValueError") }
+    let key = match find_key(keys, kid) {
+        .Some(found) => found,
+        .None => find_key(load_keys(metadata, true)?, kid) ?? fail refused("InvalidKeyIdError"),
+    }
+    check_key(key, alg)?
+    let claims = verify_signature(token, alg, key)?
+    check_claims(claims, settings, metadata, alg, nonce, access_token)?
+    claims
+}
+
+fn header_of(segment: str) -> J fails { Refused } {
+    let decoded: Option<Vec<u8>> = try std.enc.base64_decode_vec(segment, .UrlNoPad)
+    let .Some(bytes) = decoded else { fail refused("DecodeError") }
+    let parsed: Option<J> = try parse_json(bytes)
+    match parsed {
+        .Some(.Obj(fields)) => .Obj(fields.clone()),
+        _ => fail refused("DecodeError"),
+    }
+}
+
+/// La clé que `kid` désigne ; sans `kid`, la seule clé du jeu.
+fn find_key(jwks: J, kid: Option<str>) -> Option<J> {
+    let .Some(.List(keys)) = member(jwks, "keys") else { return .None }
+    match kid {
+        .Some(wanted) => {
+            for i in 0..keys.len() {
+                if claim_text(keys[i], "kid") is .Some(found) && found == wanted { return .Some(keys[i].clone()) }
+            }
+            .None
+        },
+        .None => if keys.len() == 1 { .Some(keys[0].clone()) } else { .None },
+    }
+}
+
+/// La clé doit servir à signer, être du type de l'algorithme et ne pas en réserver un autre.
+fn check_key(key: J, alg: str) fails { Refused } {
+    if claim_text(key, "use") is .Some(usage) && usage != "sig" { fail refused("UnsupportedKeyUseError") }
+    let wanted = if alg.starts_with("ES") { "EC" } else if alg.starts_with("Ed") { "OKP" } else { "RSA" }
+    if (claim_text(key, "kty") ?? "") != wanted { fail refused("InvalidKeyTypeError") }
+    if claim_text(key, "alg") is .Some(own) && own != alg { fail refused("UnsupportedKeyAlgorithmError") }
+}
+
+fn verify_signature(token: str, alg: str, key: J) -> J fails { Refused } {
+    let validation = jwt.Validation {
+        allowed_algorithms: jwt.AlgorithmSet.empty(),
+        // Les dates sont jugées par `check_claims`, dans l'ordre de l'original : le paquet ne doit en refuser aucune.
+        now: 0,
+        leeway: std.u64.MAX,
+        require_exp: false,
+        limits: jwt.Limits {
+            max_token_bytes: MAX_HEADER + MAX_PAYLOAD + MAX_SIGNATURE + 2,
+            max_payload_bytes: MAX_PAYLOAD,
+        },
+    }
+    let got = try jwt.verify_with(token, [alg.clone()], validation, MAX_SIGNATURE, |_header, input, signature| {
+        signature_holds(alg, key, input, signature)
+    })
+    match got {
+        .Ok(raw) => parse_json(std.bytes.of_str(raw.payload_json))?,
+        .Err(e) => fail refused(jwt_class(e)),
+    }
+}
+
+/// Le nom que joserfc donne à un refus du paquet `jwt`.
+fn jwt_class(e: jwt.Error) -> str {
+    match e {
+        .InvalidSignature => "BadSignatureError",
+        .UnsupportedAlgorithm => "UnsupportedAlgorithmError",
+        .InvalidJson { segment, .. } => if segment == .Payload { "InvalidPayloadError" } else { "DecodeError" },
+        .TokenTooLarge { .. } => "ExceededSizeError",
+        .InvalidClaimType { .. } => "InvalidClaimError",
+        _ => "DecodeError",
+    }
+}
+
+fn key_bytes(key: J, name: str) -> Vec<u8> {
+    let text = claim_text(key, name) ?? ""
+    let decoded: Option<Vec<u8>> = try std.enc.base64_decode_vec(text, .UrlNoPad)
+    decoded ?? []
+}
+
+fn signature_holds(alg: str, key: J, input: [u8], signature: [u8]) -> bool {
+    if alg.starts_with("Ed") {
+        let public = key_bytes(key, "x")
+        if public.len() != 32 || signature.len() != 64 { return false }
+        let point: [u8; 32] = tls.array32(public)
+        return std.crypto.ed25519_verify_bytes(point, input, signature) == .Valid
+    }
+    let hash: tls.HashAlg = if alg.ends_with("256") { .Sha256 } else if alg.ends_with("384") { .Sha384 } else { .Sha512 }
+    let digest = digest_of(hash, input)
+    if alg.starts_with("ES") {
+        let curve: tls.Curve = if alg == "ES256" { .P256 } else { .P384 }
+        let width: u64 = if alg == "ES256" { 32 } else { 48 }
+        let x = key_bytes(key, "x")
+        let y = key_bytes(key, "y")
+        if signature.len() != 2 * width || x.len() != width || y.len() != width { return false }
+        let point: Vec<u8> = [4u8]
+        point.append_move(x)
+        point.append_move(y)
+        let der = der_signature(signature[0..width], signature[width..2 * width])
+        return (try tls.ecdsa_verify(curve, point, digest, der)).is_ok()
+    }
+    let n = key_bytes(key, "n")
+    let e = key_bytes(key, "e")
+    if alg.starts_with("PS") { return (try tls.rsa_pss_verify(n, e, hash, digest, signature)).is_ok() }
+    (try tls.rsa_pkcs1_verify(n, e, hash, digest, signature)).is_ok()
+}
+
+fn digest_of(hash: tls.HashAlg, data: [u8]) -> Vec<u8> {
+    let out = Vec.filled(hash.len(), 0u8)
+    tls.hash_into(hash, data, mut out)
+    out
+}
+
+/// Les deux entiers d'une signature ECDSA, sous la forme DER que `tls` vérifie.
+fn der_signature(r: [u8], s: [u8]) -> Vec<u8> {
+    let body = der_integer(r)
+    body.append_move(der_integer(s))
+    let out: Vec<u8> = [0x30u8, body.len().to_u8()]
+    out.append_move(body)
+    out
+}
+
+fn der_integer(value: [u8]) -> Vec<u8> {
+    let start: u64 = 0
+    while start + 1 < value.len() && value[start] == 0 { start += 1 }
+    let pad: u64 = if value[start] >= 128 { 1 } else { 0 }
+    let out: Vec<u8> = [2u8, (value.len() - start + pad).to_u8()]
+    if pad == 1 { out.push(0u8) }
+    for i in start..value.len() { out.push(value[i]) }
+    out
+}
+
+/// Les contrôles d'Authlib sur un jeton d'identité, dans leur ordre.
+fn check_claims(claims: J, settings: Settings, metadata: J, alg: str, nonce: str, access_token: Option<str>)
+    needs { std.sys.Clock } fails { Refused } {
+    for name in ["iss", "sub", "aud", "exp", "iat"] {
+        if member(claims, name) is .None { fail refused("MissingClaimError") }
+    }
+    let now = now_seconds().floor()
+    let .Obj(fields) = claims else { fail refused("InvalidPayloadError") }
+    for i in 0..fields.len() {
+        let value = fields[i].1.clone()
+        match fields[i].0 {
+            "iss" => {
+                let .Str(issuer) = value else { fail refused("InvalidClaimError") }
+                if claim_text(metadata, "issuer") is .Some(wanted) {
+                    if issuer.is_empty() || issuer != wanted { fail refused("InvalidClaimError") }
+                }
+            },
+            "sub" | "jti" => {
+                let .Str(_) = value else { fail refused("InvalidClaimError") }
+            },
+            "aud" => match value {
+                .Str(_) => {},
+                .List(items) => {
+                    for k in 0..items.len() {
+                        if !(items[k] is .Str(_)) { fail refused("InvalidClaimError") }
+                    }
+                },
+                _ => fail refused("InvalidClaimError"),
+            },
+            "exp" => {
+                let at = number(value) ?? fail refused("InvalidClaimError")
+                if at < now - LEEWAY { fail refused("ExpiredTokenError") }
+            },
+            "nbf" | "iat" => {
+                let at = number(value) ?? fail refused("InvalidClaimError")
+                if at > now + LEEWAY { fail refused("InvalidClaimError") }
+            },
+            _ => {},
+        }
+    }
+    let auth_time = member(claims, "auth_time")
+    if truthy(auth_time) && number(auth_time ?? .Null) is .None { fail refused("InvalidClaimError") }
+    let .Some(given) = member(claims, "nonce") else { fail refused("MissingClaimError") }
+    if !(given is .Str(found) && found == nonce) { fail refused("InvalidClaimError") }
+    let amr = member(claims, "amr")
+    if truthy(amr) && !((amr ?? .Null) is .List(_)) { fail refused("InvalidClaimError") }
+    let client = settings.oidc_client_id.clone()
+    let audience: J = match member(claims, "aud") {
+        .Some(.List(items)) => if items.len() == 1 { items[0].clone() } else { .List(items.clone()) },
+        other => other ?? .Null,
+    }
+    let ours = match audience {
+        .Str(name) => name == client,
+        _ => false,
+    }
+    let azp = member(claims, "azp")
+    if !truthy(azp) {
+        if truthy(member(claims, "aud")) && !ours { fail refused("MissingClaimError") }
+    } else if (claim_text(claims, "azp") ?? "") != client {
+        fail refused("InvalidClaimError")
+    }
+    let at_hash = member(claims, "at_hash")
+    if truthy(at_hash) && access_token is .Some(access) && !access.is_empty() {
+        let hash: tls.HashAlg = if alg.ends_with("256") { .Sha256 } else if alg.ends_with("384") { .Sha384 } else { .Sha512 }
+        let digest = digest_of(hash, std.bytes.of_str(access))
+        let half = std.enc.base64_str(digest[0..digest.len() / 2], .UrlNoPad)
+        if (claim_text(claims, "at_hash") ?? "") != half { fail refused("InvalidClaimError") }
+    }
+}

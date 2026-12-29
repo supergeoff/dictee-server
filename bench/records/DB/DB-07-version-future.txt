@@ -1,0 +1,9 @@
+> GET /v1/models
+< 200
+< content-length: 235
+< content-type: application/json
+{"object":"list","data":[{"id":"dictee","object":"model","created":0,"owned_by":"dictee"},{"id":"dictee-clean","object":"model","created":0,"owned_by":"dictee"},{"id":"dictee-diarize","object":"model","created":0,"owned_by":"dictee"}]}
+base user_version : 7
+base compte : 1 sub-anna Anna
+base compte : 2 sub-bob Bob
+base nombre de clés : 2

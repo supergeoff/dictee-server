@@ -1,0 +1,327 @@
+/// Une connexion d'un client : lecture des requêtes et de leur corps, écriture des réponses, entières ou au fil de l'eau.
+namespace dictee
+
+/// La plus longue tête de requête lue et son nombre d'en-têtes.
+pub const HEAD_LIMITS: http.ConnLimits = http.ConnLimits { max_head: 65_536, max_headers: 1000 }
+/// Un client qui envoie encore après une réponse définitive a ce temps pour finir et la lire.
+pub const DRAIN_NS: u64 = 10_000_000_000
+/// Un travailleur attend ce temps la requête suivante, avant de rendre la connexion à la salle d'attente.
+const LINGER_NS: u64 = 50_000_000
+/// Un client a ce temps pour lire une réponse entière.
+pub const IO_NS: u64 = 120_000_000_000
+/// Un client qui marque une pause pendant un envoi ou une réponse au fil de l'eau a ce temps pour reprendre. Son départ se
+/// voit bien avant.
+const PAUSE_NS: u64 = 3_600_000_000_000
+const READ_BYTES: u64 = 65536
+
+pub linear struct Conn {
+    /// Le descripteur, que d'autres tâches peuvent emprunter pour guetter le client.
+    pub fd: std.os.Fd
+    poll: std.sys.Poller
+    /// Reçu et pas encore lu.
+    pub rx: std.bytes.Bytes
+    /// Ce qui reste à lire du corps de la requête en cours, quand sa taille est annoncée.
+    left: u64
+    chunks: Option<http.ChunkedDecoder>
+    expects_continue: bool
+    /// Vrai une fois la tête d'une réponse partie.
+    pub answered: bool
+    /// Vrai pour une réponse à HEAD, dont le corps ne part pas.
+    silent: bool
+    /// Vrai si la connexion doit se fermer après la réponse.
+    pub closing: bool
+    /// Vrai si le client n'a pas encore envoyé toute la tête de sa prochaine requête.
+    pub waiting: bool
+    /// La fin d'une réponse que le client n'a pas encore lue.
+    tx: std.bytes.Bytes
+    /// Vrai si la fermeture d'une WebSocket est partie et que celle du client manque.
+    farewell: bool
+}
+
+/// Ce qui attend une connexion une fois sa réponse écrite.
+@derive(Copy)
+pub enum After {
+    /// Une autre requête.
+    Next,
+    /// La fermeture, dès que le client a fini d'envoyer le corps que la route n'a pas lu : une fermeture immédiate lui
+    /// ferait perdre la réponse.
+    Drain,
+    /// La fermeture, dès que le client a répondu à celle de la WebSocket.
+    Goodbye,
+    Close,
+}
+
+/// Ouvre la connexion `fd`, dont `rx` porte ce qui est déjà lu.
+pub fn Conn.open(move fd: std.os.Fd, move rx: std.bytes.Bytes) -> Option<Conn> needs { std.sys.Net, std.sys.Poll } {
+    match move try watch(fd) {
+        .Ok(poll) => .Some(Conn {
+            fd: move fd,
+            poll: move poll,
+            rx: move rx,
+            left: 0,
+            chunks: .None,
+            expects_continue: false,
+            answered: false,
+            silent: false,
+            closing: false,
+            waiting: false,
+            tx: std.bytes.Bytes.new(),
+            farewell: false,
+        }),
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            .None
+        },
+    }
+}
+
+/// Ce qui attend la connexion après sa réponse.
+fn Conn.after(c: Conn) -> After {
+    if c.farewell {
+        .Goodbye
+    } else if c.waiting || !c.closing && !c.tx.is_empty() {
+        .Next
+    } else if c.answered && (c.left > 0 || c.chunks is .Some(_)) {
+        .Drain
+    } else {
+        .Close
+    }
+}
+
+/// Vrai si le client a pris toute la réponse.
+pub fn Conn.sent_all(c: Conn) -> bool {
+    c.tx.is_empty()
+}
+
+/// Ferme la connexion sans attendre le client.
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    let Conn { fd, poll, .. } = move c
+    unwatch(mut poll)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Rend la connexion sans la fermer, avec ce qu'elle a déjà envoyé et ce qu'elle attend, ou la ferme si elle n'attend
+/// plus rien.
+pub fn Conn.release(move c: Conn) -> Option<Guest> needs { std.sys.Net, std.sys.Poll } {
+    let after = c.after()
+    if after is .Close && c.tx.is_empty() {
+        c.close()
+        return .None
+    }
+    let Conn { fd, poll, rx, tx, .. } = move c
+    unwatch(mut poll)
+    .Some(Guest { raw: std.os.into_raw(move fd), rx: move rx, tx: move tx, after })
+}
+
+fn span_text(rx: std.bytes.Bytes, s: std.bytes.Span) -> str {
+    std.text.from_utf8_lossy(rx.view_range(s.off.to_u64(), s.off.to_u64() + s.len.to_u64()))
+}
+
+fn header_lines(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line in text.split("\r\n") {
+        let at = line.find(":") ?? 0
+        if at == 0 { continue }
+        let name: str = line[0..at].clone()
+        let value: str = std.text.trim(line[at + 1..]).clone()
+        out.push((name.lower(), value))
+    }
+    out
+}
+
+/// La requête d'une tête entière dont seule la méthode est inconnue de `http` : la route répond alors comme à toute
+/// méthode qu'elle n'accepte pas.
+fn unknown_method(rx: std.bytes.Bytes) -> Option<Request> {
+    let text = std.text.from_utf8_lossy(rx.view_range(0, rx.len()))
+    let end = text.find("\r\n\r\n") ?? return .None
+    let line = text.find("\r\n") ?? return .None
+    let first: str = text[0..line].clone()
+    let words = first.split(" ")
+    let known: Vec<str> = ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "CONNECT", "TRACE"]
+    if words.len() != 3 || known.contains(words[0]) || !words[1].starts_with("/") { return .None }
+    if words[0].is_empty() || !words[2].starts_with("HTTP/1.") { return .None }
+    for b in std.bytes.of_str(words[0]) {
+        if !(b >= 'A' && b <= 'Z') && b != '-' && b != '_' { return .None }
+    }
+    let at = words[1].find("?") ?? words[1].len()
+    .Some(Request {
+        method: words[0].clone(), target: words[1].clone(), path: decode_percent(words[1][0..at], false), query: "",
+        headers: if line < end { header_lines(text[line + 2..end]) } else { [] }, content_length: 0, chunked: false, keep_alive: false,
+        upgrade: false,
+    })
+}
+
+/// Lit la tête de la prochaine requête. Rend `None` si elle n'est pas encore entière, avec `waiting`, ou si la connexion
+/// doit se fermer : client parti ou requête mal formée, qui a alors déjà reçu sa réponse.
+pub fn Conn.next_request(mut c: Conn) -> Option<Request>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let scan: u64 = 0
+    let deadline = std.sys.Clock.now() + LINGER_NS
+    loop {
+        match http.next_head(c.rx, mut scan, HEAD_LIMITS) {
+            .Whole { head, end } => {
+                let target = span_text(c.rx, head.target)
+                let at = target.find("?") ?? target.len()
+                let query: str = if at < target.len() { target[at + 1..].clone() } else { "" }
+                let request = Request {
+                    method: head.method.name(),
+                    path: decode_percent(target[0..at], false),
+                    query,
+                    target: target.clone(),
+                    headers: header_lines(span_text(c.rx, head.headers)),
+                    content_length: head.content_length,
+                    chunked: head.chunked,
+                    keep_alive: head.keep_alive,
+                    upgrade: head.upgrade,
+                }
+                c.rx.consume(end)
+                c.left = head.content_length
+                c.chunks = if head.chunked { .Some(http.ChunkedDecoder.new()) } else { .None }
+                c.expects_continue = head.expect_continue
+                c.answered = false
+                c.silent = request.method == "HEAD"
+                c.closing = !head.keep_alive
+                return .Some(request)
+            },
+            .Refused { status, .. } => {
+                if unknown_method(c.rx) is .Some(request) {
+                    c.answered = false
+                    c.closing = true
+                    return .Some(request)
+                }
+                // La suite de l'envoi n'est pas lisible et sa fin est inconnue : elle sera lue et jetée.
+                c.rx.clear()
+                c.left = std.u64.MAX
+                c.silent = false
+                let _ = try c.send(text_reply(status, "text/plain; charset=utf-8", "Invalid HTTP request received."))
+                return .None
+            },
+            .More => {},
+        }
+        if !wait_fd(c.fd, mut c.poll, false, deadline) {
+            c.waiting = true
+            return .None
+        }
+        if (c.fill(deadline) ?? 0) == 0 { return .None }
+    }
+}
+
+/// Lit encore des octets ; rend 0 quand le client a fini d'envoyer.
+fn Conn.fill(mut c: Conn, deadline: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
+    read_fd(c.fd, mut c.poll, mut c.rx, READ_BYTES, deadline)?
+}
+
+/// Ajoute à `into` la suite du corps de la requête. Rend faux quand le corps est entièrement lu.
+pub fn Conn.read_body(mut c: Conn, mut into: std.bytes.Bytes) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
+    if c.expects_continue {
+        c.expects_continue = false
+        c.write(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))?
+    }
+    let held = into.len()
+    loop {
+        let used: u64 = 0
+        if c.chunks is .Some(dec) {
+            let state = dec
+            let .Ok(fed) = try state.feed(c.rx, mut into) else { fail Gone {} }
+            used = fed
+            c.rx.consume(used)
+            let done = state.is_done()
+            c.chunks = if done { .None } else { .Some(state) }
+            // La fin du corps peut arriver avec ses derniers octets : l'appel suivant la dira.
+            if into.len() > held { return true }
+            if done { return false }
+        } else {
+            if c.left == 0 { return false }
+            let take = std.num.min(c.left, c.rx.len())
+            if take > 0 {
+                into.push_bytes(c.rx.view_range(0, take))
+                c.rx.consume(take)
+                c.left -= take
+                return true
+            }
+        }
+        if used == 0 && c.fill(std.sys.Clock.now() + PAUSE_NS)? == 0 { fail Gone {} }
+    }
+}
+
+/// Le corps entier de la requête, ou `None` s'il dépasse `limit` octets.
+pub fn Conn.whole_body(mut c: Conn, limit: u64) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
+    if c.left > limit { return .None }
+    let out = std.bytes.Bytes.new()
+    while c.read_body(mut out)? {
+        if out.len() > limit { return .None }
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+fn Conn.write(mut c: Conn, bytes: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_bytes(bytes)
+    write_fd(c.fd, mut c.poll, tx, std.sys.Clock.now() + IO_NS)?
+}
+
+/// La valeur d'un en-tête, sans les caractères qui en commenceraient un autre.
+fn one_line(value: str) -> str {
+    value.replace("\r", "").replace("\n", "").replace("\0", "")
+}
+
+/// La ligne de statut et les en-têtes, sans la ligne vide de la fin.
+fn Conn.head(mut c: Conn, status: u16, headers: Vec<(str, str)>) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("HTTP/1.1 $status ${http.reason(status)}\r\n")
+    tx.push_bytes(http.date_header(std.sys.Clock.wall()))
+    for h in headers { tx.push_str("${h.0}: ${one_line(h.1)}\r\n") }
+    // Un corps que la route n'a pas lu laisserait la connexion inutilisable.
+    if c.left > 0 || c.chunks is .Some(_) { c.closing = true }
+    if c.closing { tx.push_str("connection: close\r\n") }
+    c.answered = true
+    tx
+}
+
+/// Écrit une réponse entière. Une réponse à HEAD garde sa taille annoncée et perd son corps. Ce que le client ne lit pas
+/// tout de suite reste dans la connexion : la salle d'attente le lui écrira sans retenir de travailleur.
+pub fn Conn.send(mut c: Conn, r: Reply) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
+    let tx = c.head(r.status, r.headers)
+    if r.status != 204 && r.status != 304 { tx.push_str("content-length: ${r.body.len()}\r\n") }
+    tx.push_str("\r\n")
+    if !c.silent { tx.push_bytes(r.body) }
+    c.tx = move tx
+    if !write_some(c.fd, mut c.tx) {
+        c.tx.clear()
+        fail Gone {}
+    }
+}
+
+/// Envoie les dernières trames d'une WebSocket, dont la fermeture. Celle du client s'attend dans la salle d'attente.
+pub fn Conn.say_goodbye(mut c: Conn, move frames: std.bytes.Bytes) needs { std.sys.Net } {
+    c.farewell = true
+    c.tx = move frames
+    if !write_some(c.fd, mut c.tx) { c.tx.clear() }
+}
+
+/// Commence une réponse au fil de l'eau, dont la taille n'est pas connue.
+pub fn Conn.begin_stream(mut c: Conn, status: u16, headers: Vec<(str, str)>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
+    let tx = c.head(status, headers)
+    tx.push_str("transfer-encoding: chunked\r\n\r\n")
+    write_fd(c.fd, mut c.poll, tx, std.sys.Clock.now() + IO_NS)?
+}
+
+/// Envoie un morceau de la réponse commencée ; un morceau vide ne part pas.
+pub fn Conn.stream(mut c: Conn, bytes: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
+    if bytes.len == 0 || c.silent { return }
+    let tx = std.bytes.Bytes.new()
+    let size = ""
+    std.text.push_hex_u64(mut size, bytes.len, 1)
+    tx.push_str("$size\r\n")
+    tx.push_bytes(bytes)
+    tx.push_str("\r\n")
+    write_fd(c.fd, mut c.poll, tx, std.sys.Clock.now() + PAUSE_NS)?
+}
+
+/// Termine la réponse commencée. Sans cet appel, la connexion se ferme et le client voit un flux coupé.
+pub fn Conn.end_stream(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
+    if !c.silent { c.write(std.bytes.of_str("0\r\n\r\n"))? }
+}

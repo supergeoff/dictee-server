@@ -1,0 +1,194 @@
+/// Les cas de la reformulation et du glossaire : familles CLN et GLO.
+namespace bench
+
+/// Envoie un son en `dictee-clean` progressif, avec le texte que le moteur entend et la réponse du LLM ; la ligne de
+/// journal porte la décision.
+priv fn cleaned(mut b: Bench, ms: u64, heard: str, move llm: Answer)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    b.queue("asr", asr_text(heard))
+    b.queue("llm", move llm)
+    b.http(tone_req(BOB_KEY, [("model", "dictee-clean"), ("stream", "true")], ms))
+    b.note_seen("llm")
+    b.note_log("route=transcriptions", 1)
+}
+
+pub fn cln_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if b.group("CLN", [("LITELLM_URL", "http://127.0.0.1:$LLM_PORT/")]) {
+        let raw4 = "un deux trois quatre"
+        if b.case("CLN-01/requete-au-llm") {
+            b.queue("asr", asr_text("bonjour euh je teste un essai"))
+            b.http(tone_req(ANNA_KEY, [("model", "dictee-clean")], 1100))
+            b.note_seen("llm")
+            b.note_log("route=transcriptions", 1)
+            b.note_log(" starts=", 1)
+        }
+        if b.case("CLN-02/message-avec-glossaire") {
+            b.queue("asr", asr_text("on essaie nemo trône et light LLM"))
+            b.http(tone_req(ANNA_KEY, [("model", "dictee-clean"), ("stream", "true")], 1200))
+            b.note_seen("llm")
+            b.note_log("route=transcriptions", 1)
+        }
+        if b.case("CLN-02/message-sans-glossaire") { cleaned(mut b, 1300, raw4, llm_says("Un, deux, trois, quatre.")) }
+        if b.case("CLN-03/trois-mots") { cleaned(mut b, 1400, "un deux trois", llm_says("ne part pas")) }
+        if b.case("CLN-03/quatre-mots") { cleaned(mut b, 1500, "un\u{a0}deux\u{202f}trois quatre", llm_says("Un deux trois quatre.")) }
+        for n in [400u64, 401] {
+            if b.case("CLN-03/$n-mots") {
+                let raw = "mot ".repeat(n).trim().clone()
+                cleaned(mut b, 1600 + n, raw, llm_says(raw))
+            }
+        }
+        // Le brut fait 20 points de code : les bornes du rapport tombent à 12 et 28.
+        for n in [11u64, 12, 28, 29] {
+            if b.case("CLN-04/reponse-de-$n-caracteres") { cleaned(mut b, 2100 + n, raw4, llm_says("é".repeat(n))) }
+        }
+        if b.case("CLN-05/balises-et-espaces") {
+            cleaned(mut b, 2200, raw4, llm_says("  \n<transcript>\n Un deux trois quatre. \n</transcript>\n "))
+        }
+        let longer = "un deux trois quatre cinq six sept huit neuf dix onze douze treize quatorze quinze"
+        if b.case("CLN-05/balise-seule") {
+            cleaned(mut b, 2250, longer, llm_says("<transcript> Un deux trois quatre cinq six sept huit neuf dix onze douze treize quatorze quinze."))
+        }
+        if b.case("CLN-05/balises-au-milieu") {
+            cleaned(mut b, 2260, longer, llm_says("Un <transcript>deux</transcript> trois quatre cinq six sept huit neuf dix onze douze treize quatorze quinze."))
+        }
+        if b.case("CLN-06/delai-depasse") { cleaned(mut b, 2300, raw4, llm_says("Trop tard.").delayed(13_000)) }
+        if b.case("CLN-06/coupure") { cleaned(mut b, 2400, raw4, Answer { cut: true }) }
+        if b.case("CLN-06/corps-coupe") {
+            cleaned(mut b, 2450, raw4, Answer { body: std.bytes.of_str("{\"choices\": [{\"message\""), cut_after: .Some(5) })
+        }
+        if b.case("CLN-06/statut-500-corps-valide") {
+            let a = llm_says("Un deux trois quatre.")
+            a.status = 500
+            cleaned(mut b, 2500, raw4, move a)
+        }
+        if b.case("CLN-06/statut-401") { cleaned(mut b, 2550, raw4, Answer.status(401)) }
+        if b.case("CLN-06/redirection") { cleaned(mut b, 2560, raw4, Answer.status(302)) }
+        let bad = [
+            ("pas-du-json", "oups"), ("sans-choix", "{\"choices\": []}"), ("sans-message", "{\"choices\": [{}]}"),
+            ("contenu-null", "{\"choices\": [{\"message\": {\"content\": null}}]}"),
+            ("contenu-liste", "{\"choices\": [{\"message\": {\"content\": [\"a\"]}}]}"), ("tableau", "[]"),
+        ]
+        let ms: u64 = 2600
+        for c in bad {
+            ms += 10
+            if b.case("CLN-06/corps-${c.0}") { cleaned(mut b, ms, raw4, Answer.json(c.1)) }
+        }
+        if b.case("CLN-06/reponse-vide") { cleaned(mut b, 2700, raw4, llm_says("")) }
+        if b.case("CLN-06/reponse-faite-de-balises") {
+            cleaned(mut b, 2710, raw4, llm_says("<transcript>\n \n</transcript>"))
+        }
+        if b.case("CLN-06/sans-flux") {
+            b.queue("asr", asr_text(raw4))
+            b.queue("llm", Answer.status(500))
+            b.http(tone_req(BOB_KEY, [("model", "dictee-clean"), ("response_format", "text")], 2720))
+            b.note_log(" starts=", 1)
+        }
+    }
+    if b.group("CLN", [("LITELLM_URL", "http://127.0.0.1:9"), ("CLEANUP_MODEL", "autre-modele")]) {
+        if b.case("CLN-06/connexion-refusee") {
+            b.queue("asr", asr_text("un deux trois quatre"))
+            b.http(tone_req(BOB_KEY, [("model", "dictee-clean"), ("stream", "true")], 1000))
+            b.note_log("route=transcriptions", 1)
+        }
+    }
+}
+
+/// Le glossaire d'Anna : commentaires, les deux marqueurs, casse et espaces libres, autres parenthèses et caractères
+/// spéciaux, fins de ligne CRLF.
+const GLOSSARY_SQL: str = "update settings set glossary = '# un commentaire (souvent entendu : un)' || char(13, 10) || char(13, 10) || '   ' || char(13, 10) || 'Nemotron (souvent entendu : némo tron, nemo trône, némo)' || char(13, 10) || 'la passerelle (often heard as: light LLM, lite)' || char(13, 10) || '  Zorglub  (  SOUVENT ENTENDU:zorgue ,, c++ , a.b ,d''éna, l’orge )  ' || char(13, 10) || 'Acme (filiale) (Souvent Entendu : akmé)' || char(13, 10) || 'Node.js (serveur)' || char(13, 10) || 'Vide (souvent entendu : )' || char(13, 10) || 'Élan (souvent entendu : élan vital, straße)' || char(13, 10) || 'Premier (souvent entendu : doublon)' || char(13, 10) || 'Second (souvent entendu : doublon)' where user_id = 1;"
+
+/// Envoie un son dont le moteur rend ces mots, et note le texte et les mots corrigés.
+priv fn corrected(mut b: Bench, ms: u64, words: Vec<str>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let text = std.text.join(words, " ")
+    b.queue("asr", asr_words(text, words))
+    b.note("moteur : [${std.text.join(words, "] [")}]")
+    let fields: Vec<(str, str)> = [
+        ("model", "dictee"), ("response_format", "verbose_json"), ("timestamp_granularities[]", "word"),
+        ("timestamp_granularities[]", "segment"),
+    ]
+    b.http(tone_req(ANNA_KEY, fields, ms))
+}
+
+pub fn glo_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if b.group("GLO", []) {
+        b.seed = GLOSSARY_SQL
+        if b.case("GLO-01/lecture-du-glossaire") {
+            b.queue("asr", asr_text("un essai avec assez de mots"))
+            b.http(tone_req(ANNA_KEY, [("model", "dictee-clean")], 1000))
+            b.note_seen("llm")
+        }
+        if b.case("GLO-07/casse-et-accents") { corrected(mut b, 1100, ["NEMO", "TRÔNE,", "Némo", "TRON", "et", "LIGHT", "llm."]) }
+        if b.case("GLO-07/bornee-par-des-mots") {
+            corrected(mut b, 1200, ["zorguette", "bonzorgue", "zorgue_", "zorgue2", "zorgueé", "(zorgue)", "zorgue-là", "llm"])
+        }
+        if b.case("GLO-07/caracteres-speciaux-litteraux") { corrected(mut b, 1300, ["en", "c++", "et", "a.b", "pas", "axb", "c"]) }
+        if b.case("GLO-08/la-plus-longue-gagne") { corrected(mut b, 1400, ["némo", "tron", "némo", "seul", "élan", "vital", "élan"]) }
+        if b.case("GLO-08/repetee-dans-un-mot") { corrected(mut b, 1500, ["zorgue-zorgue", "l'akmé-akmé."]) }
+        if b.case("GLO-08/premiere-entree-gagne") { corrected(mut b, 1550, ["un", "doublon"]) }
+        if b.case("GLO-09/plusieurs-mots-en-un") { corrected(mut b, 1600, ["avec", "light", "LLM", "et", "nemo", "trône", "ici"]) }
+        if b.case("GLO-09/mots-incomplets") { corrected(mut b, 1650, ["light", "rien", "LLM", "light"]) }
+        if b.case("GLO-10/elision-trait-d-union-et-ponctuation") {
+            corrected(mut b, 1700, ["d'akmé,", "l’akmé!", "anti-zorgue?", "«zorgue»", "d'light", "LLM...", "(némo", "tron)"])
+        }
+        if b.case("GLO-10/apostrophes-equivalentes") { corrected(mut b, 1800, ["d’éna", "puis", "d'éna", "puis", "l'orge", "l’orge"]) }
+        if b.case("GLO-07/casefold-eszett") { corrected(mut b, 1850, ["STRASSE", "straße", "STRAẞE"]) }
+        if b.case("GLO-06/bloc-et-texte-reformule") {
+            b.queue("asr", asr_text("nemo trône répond à light LLM ici"))
+            b.http(tone_req(ANNA_KEY, [("model", "dictee-clean"), ("stream", "true")], 1900))
+            b.note_seen("llm")
+        }
+    }
+    if b.group("GLO", []) {
+        b.seed = "update settings set glossary = 'Seul' || char(10) || 'Autre (souvent entendu : hôtre)', instructions = char(10) || '  ' || char(9), voice = '   ' where user_id = 1; insert into settings values (2, '  ' || char(10) || ' ', 'Consignes de Bob.  ', '');"
+        for c in [("anna-consignes-blanches", ANNA_KEY, 1000u64), ("bob-glossaire-blanc", BOB_KEY, 1100)] {
+            if b.case("GLO-03/${c.0}") {
+                b.queue("asr", asr_text("voici un essai de reformulation"))
+                b.http(tone_req(c.1, [("model", "dictee-clean")], c.2))
+                b.note_seen("llm")
+                b.http(speak_req(c.1, "{\"input\": \"Bonjour.\", \"response_format\": \"pcm\"}"))
+                note_posts(mut b)
+            }
+        }
+        if b.case("GLO-06/sans-aucun-terme") {
+            b.queue("asr", asr_text("voici un essai sans aucun terme"))
+            b.http(tone_req(SERVICE_KEY, [("model", "dictee-clean")], 1200))
+            b.note_seen("llm")
+        }
+    }
+    if b.group("GLO", []) {
+        let spaces = "printf('%.*c', 100000, ' ')"
+        b.seed = "update settings set glossary = 'Terme (' || $spaces || 'x' || $spaces || ')' || char(10) || 'Autre ' || $spaces || ' (souvent entendu :' || $spaces || 'otre)' where user_id = 1;"
+        if b.case("GLO-02/longues-suites-d-espaces") {
+            b.queue("asr", asr_text("un otre essai assez long"))
+            b.http(tone_req(ANNA_KEY, [("model", "dictee")], 1000))
+        }
+    }
+    if b.group("GLO", []) {
+        let ms: u64 = 1000
+        let bounds = [
+            ("20000-caracteres", "é".repeat(20000)), ("20001-caracteres", "é".repeat(20001)),
+            ("500-lignes", "a\n".repeat(500)), ("501-lignes", "${"a\n".repeat(500)}b"),
+            ("501-lignes-unicode", "${"a\u{2028}".repeat(500)}b"),
+        ]
+        for c in bounds {
+            ms += 100
+            if b.case("GLO-04/prompt-de-${c.0}") {
+                b.http(tone_req(BOB_KEY, [("model", "dictee"), ("prompt", c.1.clone())], ms))
+            }
+        }
+        if b.case("GLO-05/phrases-retirees-du-prompt") {
+            b.queue("asr", asr_text("noude et mcp parlent ensemble ici"))
+            let prompt = "Node.js (souvent entendu : noude)\nModel Context Protocol (souvent entendu : mcp)\nun deux trois quatre cinq\nun deux trois quatre cinq six\nUne phrase.\nVraiment !\nQuoi ?\nNemotron\nzed\nzed\n# commentaire"
+            b.http(tone_req(ANNA_KEY, [("model", "dictee-clean"), ("prompt", prompt)], 2000))
+            b.note_seen("llm")
+        }
+        if b.case("GLO-05/prompt-blanc") {
+            b.queue("asr", asr_text("un essai avec un prompt blanc"))
+            b.http(tone_req(ANNA_KEY, [("model", "dictee-clean"), ("prompt", " \n\t ")], 2100))
+            b.note_seen("llm")
+        }
+    }
+}

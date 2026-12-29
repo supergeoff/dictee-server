@@ -1,0 +1,233 @@
+/// Les vérifications du serveur CrispASR seul, sur ses vrais modèles.
+///
+/// `check-crispasr [--only a,b,c]` demande la stack de `integration` démarrée. L'audio d'essai n'est pas un fichier du
+/// dépôt : le serveur de voix dit deux phrases neutres, rééchantillonnées à 16 kHz. La clé du serveur est la première de
+/// `CRISPASR_API_KEYS`, jamais affichée. Aucun contrôle n'affiche de texte transcrit.
+namespace tools
+
+const ASR_URL: str = "http://127.0.0.1:18002"
+const VOICE_URL: str = "http://127.0.0.1:18003"
+const VOICE_RATE: u64 = 24000
+const ASR_RATE: u64 = 16000
+const ASR_SECONDS: u64 = 600
+
+/// L'arrondi à l'entier le plus proche, au pair en cas d'égalité.
+pub fn run_round(x: f64) -> i64 {
+    std.num.parse_i64(fixed(x, 0)) ?? 0
+}
+
+fn run_sample_at(pcm: [u8], index: u64) -> f64 {
+    let value = pcm[2 * index].to_u64() + 256 * pcm[2 * index + 1].to_u64()
+    if value >= 32768 { value.to_f64() - 65536.0 } else { value.to_f64() }
+}
+
+/// Rééchantillonne du PCM16 mono par interpolation linéaire.
+pub fn run_resample(pcm: [u8], source: u64, target: u64) -> Vec<u8> {
+    let samples = pcm.len / 2
+    let out: Vec<u8> = []
+    for index in 0..samples * target / source {
+        let position = (index * source).to_f64() / target.to_f64()
+        let low = position.to_u64()
+        let high = std.num.min(low + 1, samples - 1)
+        let fraction = position - low.to_f64()
+        let value = run_round(run_sample_at(pcm, low) * (1.0 - fraction) + run_sample_at(pcm, high) * fraction)
+        let word = (if value < 0 { value + 65536 } else { value }).to_u64()
+        out.push((word % 256).to_u8())
+        out.push((word / 256 % 256).to_u8())
+    }
+    out
+}
+
+/// Les deux phrases séparées d'une seconde de silence, en WAV 16 kHz.
+fn run_asr_audio() -> Vec<u8> needs { RunWorld } fails { RunFail } {
+    let voice = run_env_value("DEFAULT_VOICE")?
+    let pcm: Vec<u8> = []
+    for text in [
+        "Bonjour, je teste la transcription de CrispASR ce matin.",
+        "Très bien, parlons maintenant de la synthèse vocale en français.",
+    ] {
+        if !pcm.is_empty() { pcm.append_move(run_silence(1.0, ASR_RATE)) }
+        let body = "{\"model\":\"tts-1\",\"input\":${std.json.encode(text)},\"voice\":${std.json.encode(voice)},\"response_format\":\"pcm\"}"
+        let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+        let reply = run_request("$VOICE_URL/v1/audio/speech", headers, .Some(std.bytes.of_str(body)), 300, "")?
+        run_expect(reply.status == 200, "phonon : HTTP ${reply.status}")?
+        pcm.append_move(run_resample(reply.body.view_of(), VOICE_RATE, ASR_RATE))
+    }
+    match move try pcm_to_wav(pcm.view_of(), ASR_RATE) {
+        .Ok(wav) => move wav,
+        .Err(e) => fail RunFail { message: "ValueError : ${e.message}" },
+    }
+}
+
+fn run_asr_key() -> str needs { std.sys.Env, std.sys.Fs } fails { RunFail } {
+    let keys = run_env_value("CRISPASR_API_KEYS")?
+    keys[0..keys.find(",") ?? keys.len()].trim()
+}
+
+fn run_asr_transcribe(wav: [u8], diarize: bool) -> RunReply needs { RunWorld } fails { RunFail } {
+    let fields: Vec<(str, str)> = [("response_format", "verbose_json"), ("timestamp_granularities[]", "word"), ("language", "fr")]
+    if diarize {
+        fields.push(("diarize", "true"))
+        fields.push(("diarize_method", "sortformer"))
+    }
+    let boundary = run_boundary()
+    let headers = run_auth(run_asr_key()?)
+    headers.push(("Content-Type", "multipart/form-data; boundary=$boundary"))
+    let body = multipart(boundary, fields.view_of(), "audio.wav", "audio/wav", wav)
+    run_request("$ASR_URL/v1/audio/transcriptions", headers, .Some(body), ASR_SECONDS, "")?
+}
+
+pub fn run_segments(reply: RunReply) -> Vec<std.json.Value> fails { RunFail } {
+    run_expect(reply.status == 200, "HTTP ${reply.status}")?
+    let segments = run_list(sub(reply.json()?, "segments"))
+    run_expect(!segments.is_empty(), "aucun segment dans la réponse")?
+    segments
+}
+
+/// Les mots horodatés de la réponse : présents, datés, dans l'ordre du temps et dans l'audio. Rend leur nombre.
+pub fn run_check_timing(segments: [std.json.Value], seconds: f64) -> u64 fails { RunFail } {
+    let words: Vec<std.json.Value> = []
+    for segment in segments { words.append_move(run_list(sub(segment, "words"))) }
+    run_expect(!words.is_empty(), "aucun mot horodaté")?
+    for word in words {
+        run_expect(field(word, "start") is .Some(_) && field(word, "end") is .Some(_), "un mot sans start ou end")?
+    }
+    let last_start: f64 = 0.0
+    for i in 0..words.len() {
+        let start = run_number(sub(words[i], "start")) ?? 0.0
+        run_expect(i == 0 || start >= last_start, "les mots ne sont pas dans l'ordre du temps")?
+        last_start = start
+    }
+    let end = run_number(sub(words[words.len() - 1], "end")) ?? 0.0
+    run_expect(end <= seconds + 1.0, "fin du dernier mot (${fixed(end, 1)} s) après l'audio")?
+    words.len()
+}
+
+fn run_value_repr(value: std.json.Value) -> str {
+    match value {
+        .Null => "None",
+        .Str { value } => py_repr(value),
+        .Bool { value } => if value { "True" } else { "False" },
+        other => py_dumps(other),
+    }
+}
+
+/// Les locuteurs distincts, triés ; un segment sans locuteur est refusé.
+pub fn run_speakers(segments: [std.json.Value]) -> Vec<str> fails { RunFail } {
+    let speakers: Vec<str> = []
+    for segment in segments {
+        let speaker = sub(segment, "speaker")
+        run_expect(!(speaker is .Null), "un segment sans locuteur")?
+        let shown = run_value_repr(speaker)
+        if !speakers.contains(shown) { speakers.push(shown) }
+    }
+    speakers.sort()
+    speakers
+}
+
+/// Vérifie les relevés de `/progress` : 0 à 100 au travail, -1 au repos. Rend le nombre de relevés au travail.
+pub fn run_check_readings(bodies: [str]) -> u64 fails { RunFail } {
+    run_expect(bodies.len > 0, "/progress n'a jamais répondu 200")?
+    let values: Vec<std.json.Value> = []
+    for body in bodies {
+        let .Some(value) = parse_json(body) else { fail RunFail { message: "JSONDecodeError : relevé illisible" } }
+        values.push(move value)
+    }
+    for value in values {
+        run_expect(sub(value, "busy") is .Bool { .. }, "un relevé sans champ booléen `busy`")?
+    }
+    let busy_count: u64 = 0
+    for value in values {
+        let busy = run_value_repr(sub(value, "busy")) == "True"
+        let ok = match run_number(sub(value, "progress")) {
+            .Some(p) => if busy { p >= 0.0 && p <= 100.0 } else { p == -1.0 },
+            .None => false,
+        }
+        run_expect(ok, "relevé incohérent : busy=${run_value_repr(sub(value, "busy"))} progress=${run_value_repr(sub(value, "progress"))}")?
+        if busy { busy_count += 1 }
+    }
+    busy_count
+}
+
+fn run_poll_progress(key: str, seen: Shared<Mutex<Vec<str>>>) needs { RunCall, std.tasks.Tasks } {
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        if (try run_request("$ASR_URL/progress", run_auth(key), .None, 5, "")) is .Ok(reply) && reply.status == 200 {
+            let text = reply.text()
+            Shared.with_mutex(seen) { mut all => all.push(text.clone()) }
+        }
+        run_pause(500)
+    }
+}
+
+/// `GET /progress` répond pendant un fichier avec locuteurs.
+fn run_check_progress(wav: [u8]) -> str needs { RunWorld } fails { RunFail } {
+    let key = run_asr_key()?
+    let empty: Vec<str> = []
+    let seen = Shared.new_mutex(move empty)
+    let sink = seen.share()
+    let reply = scope {
+        let poll = fork { run_poll_progress(key, sink) }
+        let reply = try run_asr_transcribe(wav, true)
+        std.tasks.Task.cancel(move poll)
+        move reply
+    }
+    let bodies: Vec<str> = Shared.with_mutex(seen) { mut all => all.clone() }
+    Shared.release_mutex(move sink)
+    Shared.release_mutex(move seen)
+    let answer = match move reply {
+        .Ok(answer) => move answer,
+        .Err(e) => fail RunFail { message: e.message.clone() },
+    }
+    let _ = run_segments(answer)?
+    let busy = run_check_readings(bodies.view_of())?
+    "${bodies.len()} relevés, busy vu $busy fois (progress de 0 à 100), au repos progress vaut -1"
+}
+
+fn run_asr_check(key: str, mut audio: Vec<u8>) -> str needs { RunWorld } fails { RunFail } {
+    if key == "health" {
+        let reply = run_request("$ASR_URL/health", [], .None, 10, "")?
+        run_expect(reply.status == 200, "HTTP ${reply.status}")?
+        let status = sub(reply.json()?, "status")
+        run_expect(run_value_repr(status) == "'ok'", "status ${run_value_repr(status)} au lieu de 'ok'")?
+        return "200, status ok"
+    }
+    if audio.is_empty() { audio = run_asr_audio()? }
+    if key == "words" {
+        let started = std.sys.Clock.now()
+        let segments = run_segments(run_asr_transcribe(audio.view_of(), false)?)?
+        let seconds = run_duration(audio.len(), ASR_RATE)
+        let count = run_check_timing(segments.view_of(), seconds)?
+        return "${segments.len()} segments, $count mots horodatés pour ${fixed(seconds, 1)} s d'audio, ${fixed(run_since(started), 1)} s"
+    }
+    if key == "speakers" {
+        let segments = run_segments(run_asr_transcribe(audio.view_of(), true)?)?
+        let speakers = run_speakers(segments.view_of())?
+        return "${segments.len()} segments, locuteurs [${std.text.join(speakers, ", ")}]"
+    }
+    run_check_progress(audio.view_of())?
+}
+
+/// La sous-commande `check-crispasr`.
+pub fn run_check_crispasr(args: [str]) -> u8 needs { RunWorld } {
+    let names: [str; 4] = ["health", "words", "speakers", "progress"]
+    let only = match run_only("check-crispasr", names, args) {
+        .Only(only) => only.clone(),
+        .Exit(code) => return code,
+    }
+    let audio: Vec<u8> = []
+    for row in [
+        ("health", "GET /health"), ("words", "Transcription avec mots horodatés"),
+        ("speakers", "Transcription avec locuteurs"), ("progress", "GET /progress pendant un fichier avec locuteurs"),
+    ] {
+        if !only.is_empty() && !only.contains(row.0) { continue }
+        let started = std.sys.Clock.now()
+        let (ok, detail) = match move try run_asr_check(row.0, mut audio) {
+            .Ok(detail) => (true, detail.clone()),
+            .Err(e) => (false, e.message.clone()),
+        }
+        run_say("${if ok { "OK" } else { "ÉCHEC" }} ${row.1} (${fixed(run_since(started), 1)} s) : ${chars_prefix(detail, 500)}")
+        if !ok { return 1 }
+    }
+    0
+}

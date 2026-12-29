@@ -1,0 +1,1285 @@
+/// Les cas de la dictée en direct et le Realtime : familles LIV et RT.
+namespace bench
+
+const RT_PATH: str = "/v1/realtime?intent=transcription"
+const CREATED: str = "session.created"
+const UPDATED: str = "session.updated"
+const CLEARED: str = "input_audio_buffer.cleared"
+const COMMITTED: str = "input_audio_buffer.committed"
+const DELTA: str = "conversation.item.input_audio_transcription.delta"
+const COMPLETED: str = "conversation.item.input_audio_transcription.completed"
+const COMMIT: str = "{\"type\":\"input_audio_buffer.commit\"}"
+const CLEAR: str = "{\"type\":\"input_audio_buffer.clear\"}"
+
+/// Trouve le programme testé (le seul processus marqué `BENCH_LIVE_DIR` dont le parent ne l'est pas), puis écrit son
+/// numéro et le nombre de ses enfants, zombies compris.
+const PROCESS_SCRIPT: str = """
+marked=" "
+for p in /proc/[0-9]*; do
+  if tr '\\0' '\\n' 2>/dev/null < $$p/environ | grep -qxF "BENCH_LIVE_DIR=$$1"; then marked="$$marked$${p#/proc/} "; fi
+done 2>/dev/null
+root=
+for p in $$marked; do
+  parent=$$(sed 's/.*) . \\([0-9]*\\) .*/\\1/' /proc/$$p/stat 2>/dev/null)
+  case "$$marked" in *" $$parent "*) ;; *) root=$$p ;; esac
+done
+count=0
+for p in /proc/[0-9]*; do
+  parent=$$(sed 's/.*) . \\([0-9]*\\) .*/\\1/' $$p/stat 2>/dev/null)
+  if [ -n "$$root" ] && [ "$$parent" = "$$root" ]; then count=$$((count+1)); fi
+done
+echo "$${root:-0} $$count"
+"""
+
+pub fn live_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if b.group("RT", []) {
+        rt_handshake_cases(mut b)
+        rt_protocol_cases(mut b)
+        rt_access_cases(mut b)
+        rt_error_shape_cases(mut b)
+        rt_session_cases(mut b)
+        rt_setting_refusal_cases(mut b)
+        rt_vad_cases(mut b)
+        rt_audio_cases(mut b)
+        rt_commit_cases(mut b)
+        rt_glossary_cases(mut b)
+        rt_clear_cases(mut b)
+        rt_engine_cases(mut b)
+    }
+    if b.group("RT", []) {
+        rt_shutdown_cases(mut b)
+    }
+    if b.group("LIV", []) {
+        liv_command_cases(mut b)
+        liv_delta_cases(mut b)
+        liv_commit_cases(mut b)
+        liv_clear_cases(mut b)
+        liv_failure_cases(mut b)
+        liv_backlog_cases(mut b)
+        liv_slot_cases(mut b)
+        liv_process_cases(mut b)
+    }
+    if b.group("LIV", [("LIVE_MAX_SESSIONS", "1")]) {
+        liv_single_slot_cases(mut b)
+    }
+    if b.group("LIV", [("LIVE_STREAM_ARGS", "--stream-length 8000 --keep 'a b' \"c d\""), ("LIVE_THREADS", "7")]) {
+        if b.case("LIV-01/reglages-de-ligne-de-commande") { one_turn_argv(mut b, "") }
+    }
+    if b.group("LIV", [("LIVE_MODEL_PATH", "/absent/asr.gguf"), ("LIVE_MAX_SESSIONS", "1")]) {
+        if b.case("LIV-09/modele-absent") { launch_failure(mut b) }
+    }
+    if b.group("LIV", [("LIVE_VAD_MODEL_PATH", "/absent/vad.bin"), ("LIVE_MAX_SESSIONS", "1")]) {
+        if b.case("LIV-09/modele-de-voix-absent") { launch_failure(mut b) }
+    }
+    if b.group("LIV", [("LIVE_COMMAND", "/absent/crispasr"), ("LIVE_MAX_SESSIONS", "1")]) {
+        if b.case("LIV-09/binaire-absent") { launch_failure(mut b) }
+    }
+    if b.group("LIV", [("PATH", "/absent"), ("LIVE_MAX_SESSIONS", "1")]) {
+        if b.case("LIV-09/ffmpeg-absent") { launch_failure(mut b) }
+    }
+}
+
+// Aides.
+
+priv fn utt(partials: Vec<str>, final_text: str) -> Utterance {
+    Utterance { partials: partials.clone(), final_text: final_text.clone() }
+}
+
+priv fn plan(utterances: Vec<Utterance>) -> Scenario {
+    Scenario { utterances: utterances.clone() }
+}
+
+/// Le scénario courant des cas qui n'étudient pas les textes partiels eux-mêmes.
+priv fn hello() -> Scenario {
+    plan([utt(["Bonjour", "Bonjour à", "Bonjour à tous"], "Bonjour à tous."), utt(["Salut", "Salut"], "Salut.")])
+}
+
+priv fn bearer(key: str) -> Vec<(str, str)> {
+    [("Authorization", "Bearer $key")]
+}
+
+/// Ouvre une session avec `headers` et lit `session.created`.
+priv fn open_as(mut b: Bench, headers: Vec<(str, str)>) -> Option<Wire>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    match move b.ws(RT_PATH, headers) {
+        .Some(w) => {
+            let _ = b.hear_until(mut w, CREATED)
+            .Some(move w)
+        },
+        .None => .None,
+    }
+}
+
+priv fn open(mut b: Bench) -> Option<Wire>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    open_as(mut b, bearer(SERVICE_KEY))
+}
+
+priv fn say(mut b: Bench, mut w: Wire, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    b.say(mut w, text, "")
+}
+
+priv fn expect(mut b: Bench, mut w: Wire, kind: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = b.hear_until(mut w, kind)
+}
+
+/// Envoie un `session.update` dont `audio.input` vaut `input`, et lit la réponse attendue.
+priv fn update(mut b: Bench, mut w: Wire, input: str, expected: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    say(mut b, mut w, "{\"type\":\"session.update\",\"session\":{\"type\":\"transcription\",\"audio\":{\"input\":$input}}}")
+    expect(mut b, mut w, expected)
+}
+
+/// `samples` échantillons PCM16 en base64 : un signal constant pour la parole, des zéros pour le silence.
+priv fn samples_b64(samples: u64, speech: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let value: u16 = if speech { 8000 } else { 0 }
+    for _ in 0..samples { out.push_u16_le(value) }
+    std.enc.base64_str(out, .Standard)
+}
+
+priv fn append_message(audio: str) -> str {
+    "{\"type\":\"input_audio_buffer.append\",\"audio\":\"$audio\"}"
+}
+
+priv fn append(mut b: Bench, mut w: Wire, ms: u64, rate: u64, speech: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let kind = if speech { "parole" } else { "silence" }
+    b.say(mut w, append_message(samples_b64(rate * ms / 1000, speech)), "append $kind $ms ms à $rate Hz")
+}
+
+priv fn speak(mut b: Bench, mut w: Wire, ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    append(mut b, mut w, ms, 24000, true)
+}
+
+priv fn quiet(mut b: Bench, mut w: Wire, ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    append(mut b, mut w, ms, 24000, false)
+}
+
+/// Lit `count` deltas.
+priv fn deltas(mut b: Bench, mut w: Wire, count: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for _ in 0..count { expect(mut b, mut w, DELTA) }
+}
+
+priv fn commit_to(mut b: Bench, mut w: Wire, last: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    say(mut b, mut w, COMMIT)
+    expect(mut b, mut w, last)
+}
+
+/// Raccroche proprement et attend la ligne de journal, écrite après la fermeture du moteur.
+priv fn end(mut b: Bench, move w: Wire) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    ws_bye(move w)
+    b.note_log("route=realtime", 1)
+}
+
+/// Attend une erreur puis la fermeture par le serveur.
+priv fn expect_end(mut b: Bench, move w: Wire) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    expect(mut b, mut w, "error")
+    b.hear_nothing(mut w, 10_000)
+    w.close()
+    b.note_log("route=realtime", 1)
+}
+
+/// Le numéro du programme testé et le nombre de ses processus enfants.
+priv fn processes(b: Bench) -> (u64, u64) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", PROCESS_SCRIPT, "sh", b.dir.clone()]
+    cmd.env = .Some(["PATH=/usr/bin:/bin"])
+    let .Ok(out) = try std.sys.Process.run_status(cmd) else { return (0, 999) }
+    let words = out.stdout.trim().split(" ")
+    if words.len() != 2 { return (0, 999) }
+    (std.num.parse_u64(words[0]) ?? 0, std.num.parse_u64(words[1]) ?? 999)
+}
+
+/// Attend que le programme ait `count` processus enfants, 10 s au plus, et note ce nombre.
+priv fn note_children(mut b: Bench, count: u64) needs { std.sys.Process, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 10_000_000_000
+    loop {
+        let now = processes(b).1
+        if now == count || std.sys.Clock.now() > until {
+            b.note("processus enfants : $now")
+            return
+        }
+        pause(50)
+    }
+}
+
+/// Note les arguments reçus par le faux CrispASR, ou son absence de lancement.
+priv fn note_argv(mut b: Bench) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${b.dir}/live-argv") ?? ""
+    if text == "" {
+        b.note("crispasr non lancé")
+    } else {
+        b.note("crispasr ${text.replace(b.dir, "<dir>")}")
+    }
+}
+
+/// Attend que le faux CrispASR ait été lancé.
+priv fn wait_argv(b: Bench) needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 10_000_000_000
+    while (std.sys.Fs.read_text("${b.dir}/live-argv") ?? "") == "" && std.sys.Clock.now() < until { pause(10) }
+}
+
+/// Laisse le faux CrispASR lire son entrée.
+priv fn release_engine(mut b: Bench) needs { std.sys.Fs } {
+    if (try std.sys.write_text("${b.dir}/live-lire", "oui")).is_err() { b.note("! barrière impossible à ouvrir") }
+}
+
+/// Un silence validé aussitôt : le moteur est lancé, et ses arguments sont notés.
+priv fn one_turn_argv(mut b: Bench, transcription: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let .Some(w) = open(mut b) else { return }
+    if transcription != "" { update(mut b, mut w, "{\"transcription\":{$transcription}}", UPDATED) }
+    quiet(mut b, mut w, 500)
+    commit_to(mut b, mut w, COMPLETED)
+    note_argv(mut b)
+    end(mut b, move w)
+}
+
+/// Deux essais de suite avec une seule place : la seconde erreur montre que la place est rendue.
+priv fn launch_failure(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    for _ in 0..2 {
+        let .Some(w) = open(mut b) else { return }
+        speak(mut b, mut w, 500)
+        expect_end(mut b, move w)
+        note_argv(mut b)
+        note_children(mut b, 0)
+        b.log_at = b.log_text().len()
+    }
+}
+
+// RT : poignée de main, accès et forme des erreurs.
+
+/// Ouvre une WebSocket refusée, ou acceptée puis observée jusqu'à sa fermeture.
+priv fn probe(mut b: Bench, path: str, headers: Vec<(str, str)>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let .Some(w) = b.ws(path, headers) else { return }
+    b.hear_nothing(mut w, 10_000)
+    b.hear_nothing(mut w, 10_000)
+    w.close()
+}
+
+priv fn with_headers(move r: Req, headers: Vec<(str, str)>) -> Req {
+    for h in headers { r.headers.push((h.0.clone(), h.1.clone())) }
+    r
+}
+
+priv fn rt_handshake_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("RT-01/session-creee") {
+        if open(mut b) is .Some(w) {
+            b.hear_nothing(mut w, 300)
+            end(mut b, move w)
+        }
+    }
+    if b.case("RT-01/sous-protocoles-du-navigateur") {
+        let headers = bearer(SERVICE_KEY)
+        headers.push(("Sec-WebSocket-Protocol", "realtime, openai-beta.realtime-v1"))
+        headers.push(("Origin", "https://ailleurs.banc.test"))
+        if open_as(mut b, headers) is .Some(w) { end(mut b, move w) }
+    }
+    if b.case("RT-01/http-sans-upgrade") {
+        b.http(get(RT_PATH).auth(SERVICE_KEY))
+        b.http(get(RT_PATH))
+        b.http(post(RT_PATH).auth(SERVICE_KEY))
+    }
+    if b.case("RT-01/autres-chemins") {
+        for path in ["/v1/realtime/?intent=transcription", "/v1/realtimes", "/v1/models", "/health"] {
+            if b.ws(path, bearer(SERVICE_KEY)) is .Some(w) { ws_bye(move w) }
+        }
+    }
+    if b.case("RT-01/poignee-de-main-incomplete") {
+        let no_key: Vec<(str, str)> = [("Connection", "Upgrade"), ("Upgrade", "websocket"), ("Sec-WebSocket-Version", "13")]
+        b.http(with_headers(get(RT_PATH).auth(SERVICE_KEY), no_key))
+        let old: Vec<(str, str)> = [
+            ("Connection", "Upgrade"), ("Upgrade", "websocket"), ("Sec-WebSocket-Version", "8"),
+            ("Sec-WebSocket-Key", "YmFuYy1kaWN0ZWUtMDAwMQ=="),
+        ]
+        b.http(with_headers(get(RT_PATH).auth(SERVICE_KEY), old))
+    }
+    if b.case("RT-01/ping") {
+        if open(mut b) is .Some(w) {
+            b.note("» ping abc")
+            let _ = w.frame(9, std.bytes.of_str("abc"))
+            let until = std.sys.Clock.now() + 10_000_000_000
+            while w.rx.len() < 5 && !w.eof {
+                if !w.fill(until) { break }
+            }
+            if w.rx.len() >= 5 {
+                b.note("« trame ${w.rx.view_of()[0]} ${std.text.from_utf8_lossy(w.rx.view_range(2, 5))}")
+                w.rx.consume(5)
+            }
+            end(mut b, move w)
+        }
+    }
+}
+
+/// Envoie des octets bruts, déjà formés en trames, puis note ce que répond le serveur.
+priv fn raw_frames(mut b: Bench, label: str, bytes: [u8])
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let .Some(w) = open(mut b) else { return }
+    b.note("» $label")
+    if !w.send(bytes) { b.note("! envoi impossible") }
+    b.hear_nothing(mut w, 10_000)
+    w.close()
+    b.note_log("route=realtime", 1)
+}
+
+/// Les messages et les trames mal formés.
+priv fn rt_protocol_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("RT-03/messages-qui-ne-sont-pas-des-objets") {
+        if open(mut b) is .Some(w) {
+            for text in ["bonjour", "", "[1]", "\"texte\"", "3", "null", "NaN", "{\"type\":", "{} {}"] {
+                say(mut b, mut w, text)
+                expect(mut b, mut w, "error")
+            }
+            b.note("» trame binaire $COMMIT")
+            let _ = w.frame(2, std.bytes.of_str(COMMIT))
+            expect(mut b, mut w, "error")
+            b.say(mut w, "\u{feff}$COMMIT", "commit précédé d'un BOM")
+            expect(mut b, mut w, "error")
+            b.say(mut w, "{\"type\":\"x\",\"n\":${"9".repeat(5000)}}", "objet avec un entier de 5000 chiffres")
+            expect(mut b, mut w, "error")
+            end(mut b, move w)
+        }
+    }
+    if b.case("RT-03/types-inconnus") {
+        if open(mut b) is .Some(w) {
+            for text in [
+                "{}", "{\"type\":null}", "{\"type\":3}", "{\"type\":\"response.create\",\"event_id\":\"evt_a\"}",
+                "{\"type\":\"session.created\",\"event_id\":7}", "{\"type\":\"transcription_session.update\"}",
+                "{\"event_id\":\"evt_é\",\"type\":\"inconnu\"}",
+                "{\"type\":\"inconnu\",\"type\":\"input_audio_buffer.commit\",\"event_id\":\"evt_double\"}",
+            ] {
+                say(mut b, mut w, text)
+                expect(mut b, mut w, "error")
+            }
+            end(mut b, move w)
+        }
+    }
+    if b.case("RT-03/message-fragmente") {
+        if open(mut b) is .Some(w) {
+            let head = "{\"type\":\"input_audio_"
+            let tail = "buffer.clear\"}"
+            let out = std.bytes.Bytes.new()
+            out.push_byte(1)
+            out.push_byte(128 | head.len().to_u8())
+            out.push_bytes([0, 0, 0, 0])
+            out.push_str(head)
+            out.push_byte(128)
+            out.push_byte(128 | tail.len().to_u8())
+            out.push_bytes([0, 0, 0, 0])
+            out.push_str(tail)
+            b.note("» clear en deux trames")
+            let _ = w.send(out)
+            expect(mut b, mut w, CLEARED)
+            end(mut b, move w)
+        }
+    }
+    if b.case("RT-03/json-tres-imbrique") {
+        if open(mut b) is .Some(w) {
+            b.say(mut w, "[".repeat(100_000), "100000 crochets ouvrants")
+            expect_end(mut b, move w)
+        }
+    }
+    if b.case("RT-03/texte-qui-n-est-pas-de-l-utf-8") {
+        raw_frames(mut b, "trame texte d'un octet 0xff", [129, 129, 0, 0, 0, 0, 255])
+    }
+    if b.case("RT-03/trame-non-masquee") {
+        raw_frames(mut b, "trame texte non masquée", [129, 2, '{', '}'])
+    }
+    if b.case("RT-03/opcode-reserve") {
+        raw_frames(mut b, "trame d'opcode 3", [131, 128, 0, 0, 0, 0])
+    }
+    if b.case("RT-03/message-trop-grand") {
+        raw_frames(mut b, "annonce d'un message de 17 Mio", [129, 255, 0, 0, 0, 0, 1, 16, 0, 0, 0, 0, 0, 0])
+    }
+    if b.case("RT-03/fermeture-par-le-client-avec-raison") {
+        if open(mut b) is .Some(w) {
+            b.note("» fermeture 4000 au revoir")
+            let out = std.bytes.Bytes.new()
+            out.push_u16_be(4000)
+            out.push_str("au revoir")
+            let _ = w.frame(8, out)
+            b.hear_nothing(mut w, 10_000)
+            w.close()
+            b.note_log("route=realtime", 1)
+        }
+    }
+}
+
+priv fn rt_access_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("RT-02/sans-cle") {
+        probe(mut b, RT_PATH, [])
+        b.note_log("route=realtime", 1)
+    }
+    if b.case("RT-02/mauvaises-cles") {
+        for value in ["Bearer nope", "Bearer", "Basic abc", "Bearer ${SERVICE_KEY}x"] {
+            b.note("Authorization: ${value.replace(SERVICE_KEY, "<clé de service>")}")
+            probe(mut b, RT_PATH, [("Authorization", value.clone())])
+        }
+        b.note_log("route=realtime", 4)
+    }
+    if b.case("RT-02/cle-dans-l-adresse-ou-le-sous-protocole") {
+        probe(mut b, "$RT_PATH&api_key=$ANNA_KEY", [])
+        probe(mut b, RT_PATH, [("Sec-WebSocket-Protocol", "realtime, openai-insecure-api-key.$ANNA_KEY")])
+        b.note_log("route=realtime", 2)
+    }
+    if b.case("RT-02/cle-avant-l-intention") {
+        probe(mut b, "/v1/realtime", bearer("nope"))
+        probe(mut b, "/v1/realtime?intent=transcription&model=gpt-realtime", bearer("nope"))
+        b.note_log("route=realtime", 2)
+    }
+    if b.case("RT-02/sans-intention") {
+        for query in [
+            "", "?model=gpt-realtime", "?intent=conversation", "?intent=Transcription", "?intent=",
+            "?intent=transcription&intent=autre",
+        ] {
+            probe(mut b, "/v1/realtime$query", bearer(SERVICE_KEY))
+        }
+        b.note_log("route=realtime", 6)
+    }
+    if b.case("RT-02/modeles-refuses") {
+        for model in ["gpt-realtime", "whisper-1", "", "Transcribe", "DICTEE"] {
+            probe(mut b, "$RT_PATH&model=$model", bearer(SERVICE_KEY))
+        }
+        b.note_log("route=realtime", 5)
+    }
+    if b.case("RT-02/modeles-acceptes") {
+        for model in ["dictee", "dictee-clean", "dictee-diarize", "gpt-4o-transcribe", "cohere-transcribe", "transcribe"] {
+            if b.ws("$RT_PATH&model=$model", bearer(SERVICE_KEY)) is .Some(w) {
+                expect(mut b, mut w, CREATED)
+                ws_bye(move w)
+                note_new_line(mut b)
+            }
+        }
+    }
+    if b.case("RT-01/cle-personnelle-et-intention-encodee") {
+        if b.ws("/v1/realtime?intent=transcr%69ption", [("Authorization", "bEaReR $ANNA_KEY")]) is .Some(w) {
+            b.note("(clé d'Anna)")
+            expect(mut b, mut w, CREATED)
+            end(mut b, move w)
+        }
+    }
+}
+
+priv fn rt_error_shape_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("RT-03/event-id-du-client") {
+        if open(mut b) is .Some(w) {
+            for id in ["\"evt_client_1\"", "\"\"", "\"<é>&\\u2028\"", "12", "null", "[\"a\"]"] {
+                say(mut b, mut w, "{\"type\":\"input_audio_buffer.commit\",\"event_id\":$id}")
+                expect(mut b, mut w, "error")
+            }
+            end(mut b, move w)
+        }
+    }
+}
+
+// RT : réglages de la session.
+
+priv fn rt_session_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("RT-04/reglages-renvoyes-et-gardes") {
+        if open(mut b) is .Some(w) {
+            update(mut b, mut w, "{}", UPDATED)
+            update(
+                mut b, mut w,
+                "{\"format\":{\"type\":\"audio/pcm\",\"rate\":16000},\"transcription\":{\"model\":\"dictee-clean\",\"language\":\"en\",\"keywords\":[\"Kubernetes\"],\"prompt\":\"x\",\"delay\":\"low\"},\"turn_detection\":null,\"noise_reduction\":{\"type\":\"near_field\"}}",
+                UPDATED,
+            )
+            update(mut b, mut w, "{\"format\":null,\"transcription\":null}", UPDATED)
+            update(mut b, mut w, "{\"transcription\":{}}", UPDATED)
+            update(mut b, mut w, "{\"format\":{\"type\":\"audio/pcm\"}}", UPDATED)
+            for session in ["{}", "{\"audio\":null,\"model\":\"autre\",\"include\":[\"x\"]}", "{\"audio\":{\"input\":null}}"] {
+                say(mut b, mut w, "{\"type\":\"session.update\",\"event_id\":\"evt_u\",\"session\":$session}")
+                expect(mut b, mut w, UPDATED)
+            }
+            end(mut b, move w)
+        }
+    }
+    if b.case("RT-05/debits-acceptes") {
+        if open(mut b) is .Some(w) {
+            for rate in ["8000", "96000", "22050"] {
+                update(mut b, mut w, "{\"format\":{\"type\":\"audio/pcm\",\"rate\":$rate}}", UPDATED)
+            }
+            end(mut b, move w)
+        }
+    }
+    if b.case("RT-05/langues-annoncees") {
+        if open(mut b) is .Some(w) {
+            for fields in [
+                "\"language\":\"fr-FR\"", "\"language\":\"EN\"", "\"language\":\"auto\"", "\"language\":\"de\"",
+                "\"language\":\"AUTO\"", "\"language\":\"es\"", "\"language\":\"und\"", "\"language\":\"UND\"",
+                "\"language\":\"it\"", "\"language\":\"\"", "\"language\":\"it\"", "\"language\":null",
+                "\"languages\":[\"en\",\"fr\"]", "\"languages\":[\"pt-br\",\"inconnue\"]",
+                "\"languages\":[\"de\"],\"language\":\"french\"", "\"languages\":null,\"language\":\"nl\"",
+                "\"languages\":[null]", "\"languages\":[\"auto\"]", "\"language\":\"zz\"",
+            ] {
+                update(mut b, mut w, "{\"transcription\":{$fields}}", UPDATED)
+            }
+            end(mut b, move w)
+        }
+    }
+}
+
+priv fn prompt_of(mut b: Bench, mut w: Wire, prompt: str, label: str, expected: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let text = "{\"type\":\"session.update\",\"session\":{\"audio\":{\"input\":{\"transcription\":{\"prompt\":\"$prompt\"}}}}}"
+    b.say(mut w, text, "session.update prompt de $label")
+    expect(mut b, mut w, expected)
+}
+
+priv fn rt_setting_refusal_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("RT-06/session-qui-n-est-pas-un-objet") {
+        if open(mut b) is .Some(w) {
+            for tail in [
+                "", ",\"session\":null", ",\"session\":[]", ",\"session\":\"x\"", ",\"session\":{\"type\":\"realtime\"}",
+                ",\"session\":{\"type\":null}",
+            ] {
+                say(mut b, mut w, "{\"type\":\"session.update\",\"event_id\":\"evt_s\"$tail}")
+                expect(mut b, mut w, "error")
+            }
+            for session in [
+                "{\"audio\":[]}", "{\"audio\":false}", "{\"audio\":{\"input\":3}}",
+                "{\"audio\":{\"input\":{\"format\":\"pcm\"}}}", "{\"audio\":{\"input\":{\"transcription\":[]}}}",
+            ] {
+                say(mut b, mut w, "{\"type\":\"session.update\",\"session\":$session}")
+                expect(mut b, mut w, "error")
+            }
+            end(mut b, move w)
+        }
+    }
+    if b.case("RT-06/format-et-debit") {
+        if open(mut b) is .Some(w) {
+            for format in [
+                "{}", "{\"type\":\"audio/pcmu\"}", "{\"rate\":16000}", "{\"type\":\"audio/pcm\",\"rate\":7999}",
+                "{\"type\":\"audio/pcm\",\"rate\":96001}", "{\"type\":\"audio/pcm\",\"rate\":24000.0}",
+                "{\"type\":\"audio/pcm\",\"rate\":\"24000\"}", "{\"type\":\"audio/pcm\",\"rate\":true}",
+                "{\"type\":\"audio/pcm\",\"rate\":null}", "{\"type\":\"audio/pcm\",\"rate\":-8000}",
+                "{\"type\":\"audio/pcm\",\"rate\":1e4}", "{\"type\":\"audio/pcm\",\"rate\":100000000000000000000}",
+                "{\"type\":\"autre\",\"rate\":1}",
+            ] {
+                update(mut b, mut w, "{\"format\":$format}", "error")
+            }
+            update(mut b, mut w, "{}", UPDATED)
+            end(mut b, move w)
+        }
+    }
+    if b.case("RT-06/langue-refusee") {
+        if open(mut b) is .Some(w) {
+            for fields in [
+                "\"language\":\"french\"", "\"language\":\"fr_FR\"", "\"language\":\"fr-FRA\"", "\"language\":\" fr\"",
+                "\"language\":\"é\"", "\"language\":3", "\"language\":\"\\ud800\"", "\"languages\":[]",
+                "\"languages\":\"fr\"", "\"languages\":{}", "\"languages\":[\"french\"]", "\"languages\":[3]",
+                "\"languages\":[\"french\",\"fr\"]",
+            ] {
+                update(mut b, mut w, "{\"transcription\":{$fields}}", "error")
+            }
+            end(mut b, move w)
+        }
+    }
+    if b.case("RT-06/mots-cles-et-prompt") {
+        if open(mut b) is .Some(w) {
+            for fields in [
+                "\"keywords\":\"a\"", "\"keywords\":[1]", "\"keywords\":[\"a\",null]", "\"keywords\":{\"a\":1}",
+                "\"keywords\":true", "\"prompt\":3", "\"prompt\":[\"Magpie\"]", "\"prompt\":{\"a\":1}", "\"prompt\":true",
+            ] {
+                update(mut b, mut w, "{\"transcription\":{$fields}}", "error")
+            }
+            for fields in [
+                "\"keywords\":null", "\"keywords\":[]", "\"keywords\":0", "\"keywords\":\"\"", "\"prompt\":null",
+                "\"prompt\":0", "\"prompt\":false", "\"prompt\":[]", "\"prompt\":\"\"", "\"prompt\":\"\\ud800\"",
+                "\"keywords\":[\"\\ud800\"]",
+            ] {
+                update(mut b, mut w, "{\"transcription\":{$fields}}", UPDATED)
+            }
+            end(mut b, move w)
+        }
+    }
+    if b.case("RT-06/bornes-du-prompt") {
+        if open(mut b) is .Some(w) {
+            prompt_of(mut b, mut w, "é".repeat(20_000), "20000 fois é", UPDATED)
+            prompt_of(mut b, mut w, "é".repeat(20_001), "20001 fois é", "error")
+            prompt_of(mut b, mut w, "a\\n".repeat(500), "500 lignes", UPDATED)
+            prompt_of(mut b, mut w, "a\\n".repeat(501), "501 lignes", "error")
+            prompt_of(mut b, mut w, "a\\u2028".repeat(501), "501 lignes séparées par U+2028", "error")
+            end(mut b, move w)
+        }
+    }
+    if b.case("RT-06/la-session-reste-inchangee") {
+        if open(mut b) is .Some(w) {
+            update(
+                mut b, mut w, "{\"format\":{\"type\":\"audio/pcm\",\"rate\":16000},\"transcription\":{\"language\":\"en\"}}",
+                UPDATED,
+            )
+            update(
+                mut b, mut w, "{\"format\":{\"type\":\"audio/pcm\",\"rate\":8000},\"transcription\":{\"language\":\"french\"}}",
+                "error",
+            )
+            update(
+                mut b, mut w,
+                "{\"format\":{\"type\":\"audio/pcm\",\"rate\":8000},\"transcription\":{\"language\":\"de\"},\"turn_detection\":{\"type\":\"semantic_vad\"}}",
+                "error",
+            )
+            update(mut b, mut w, "{\"transcription\":{\"language\":\"de\",\"prompt\":3}}", "error")
+            update(mut b, mut w, "{}", UPDATED)
+            quiet(mut b, mut w, 500)
+            commit_to(mut b, mut w, COMPLETED)
+            note_argv(mut b)
+            end(mut b, move w)
+        }
+    }
+}
+
+priv fn rt_vad_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("RT-08/detection-de-tour-refusee") {
+        if open(mut b) is .Some(w) {
+            for value in [
+                "{\"type\":\"semantic_vad\"}", "{\"type\":\"server_vad\"}",
+                "{\"type\":\"server_vad\",\"silence_duration_ms\":700}",
+                "{\"type\":\"server_vad\",\"silence_duration_ms\":-1}", "{}", "\"server_vad\"", "false", "0", "[]",
+                "{\"type\":\"none\"}",
+            ] {
+                update(mut b, mut w, "{\"turn_detection\":$value}", "error")
+            }
+            update(mut b, mut w, "{\"turn_detection\":null}", UPDATED)
+            end(mut b, move w)
+        }
+    }
+}
+
+// RT : audio, validations, glossaire et fin de session.
+
+priv fn rt_audio_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("RT-09/audio-refuse") {
+        if open(mut b) is .Some(w) {
+            for audio in [
+                "3", "null", "[]", "\"%%%%\"", "\"AAA\"", "\"AA AA\"", "\"AAAA\\n\"", "\"AA-_\"",
+                "\"=AAA\"", "\"AA==\"", "\"AAAA\"",
+            ] {
+                say(mut b, mut w, "{\"type\":\"input_audio_buffer.append\",\"event_id\":\"evt_a\",\"audio\":$audio}")
+                b.hear_nothing(mut w, 1000)
+            }
+            say(mut b, mut w, "{\"type\":\"input_audio_buffer.append\"}")
+            expect(mut b, mut w, "error")
+            end(mut b, move w)
+        }
+    }
+    if b.case("RT-09/audio-avec-un-caractere-non-ascii") {
+        if open(mut b) is .Some(w) {
+            say(mut b, mut w, "{\"type\":\"input_audio_buffer.append\",\"event_id\":\"evt_a\",\"audio\":\"é\"}")
+            expect_end(mut b, move w)
+        }
+    }
+    if b.case("RT-09/base64-au-remplissage-excedentaire") {
+        if open(mut b) is .Some(w) {
+            for audio in ["AAAA====", "AA==AAAA", "AAAAAA==", "AAAAAAA="] {
+                say(mut b, mut w, append_message(audio))
+                b.hear_nothing(mut w, 1000)
+            }
+            end(mut b, move w)
+        }
+    }
+    if b.case("RT-09/nombre-impair-non-compte") {
+        b.live_plan(hello())
+        if open(mut b) is .Some(w) {
+            let zeros = std.bytes.Bytes.new()
+            for _ in 0..28_801 { zeros.push_byte(0) }
+            let odd = std.enc.base64_str(zeros, .Standard)
+            b.say(
+                mut w, "{\"type\":\"input_audio_buffer.append\",\"event_id\":\"evt_client_1\",\"audio\":\"$odd\"}",
+                "append de 28801 octets",
+            )
+            expect(mut b, mut w, "error")
+            note_argv(mut b)
+            say(mut b, mut w, append_message(""))
+            b.hear_nothing(mut w, 300)
+            note_argv(mut b)
+            say(mut b, mut w, COMMIT)
+            expect(mut b, mut w, "error")
+            update(mut b, mut w, "{}", UPDATED)
+            quiet(mut b, mut w, 600)
+            commit_to(mut b, mut w, COMPLETED)
+            end(mut b, move w)
+        }
+    }
+}
+
+priv fn rt_commit_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("RT-12/commit-sans-audio") {
+        if open(mut b) is .Some(w) {
+            say(mut b, mut w, "{\"type\":\"input_audio_buffer.commit\",\"event_id\":\"evt_c\"}")
+            expect(mut b, mut w, "error")
+            quiet(mut b, mut w, 500)
+            commit_to(mut b, mut w, COMPLETED)
+            say(mut b, mut w, COMMIT)
+            expect(mut b, mut w, "error")
+            end(mut b, move w)
+        }
+    }
+    if b.case("RT-12/reglages-apres-le-debut-de-l-audio") {
+        if open(mut b) is .Some(w) {
+            quiet(mut b, mut w, 500)
+            update(mut b, mut w, "{\"format\":{\"type\":\"audio/pcm\",\"rate\":16000}}", "error")
+            say(mut b, mut w, "{\"type\":\"session.update\",\"event_id\":\"evt_u\",\"session\":3}")
+            expect(mut b, mut w, "error")
+            commit_to(mut b, mut w, COMPLETED)
+            update(mut b, mut w, "{}", "error")
+            say(mut b, mut w, CLEAR)
+            expect(mut b, mut w, CLEARED)
+            update(mut b, mut w, "{}", "error")
+            end(mut b, move w)
+        }
+    }
+    if b.case("RT-10/commits-chaines") {
+        if open(mut b) is .Some(w) {
+            for _ in 0..3 {
+                quiet(mut b, mut w, 500)
+                commit_to(mut b, mut w, COMPLETED)
+            }
+            end(mut b, move w)
+        }
+    }
+    if b.case("RT-11/duree-arrondie") {
+        if open(mut b) is .Some(w) {
+            for count in [12u64, 36, 60, 12345, 24000, 33612] {
+                b.say(mut w, append_message(samples_b64(count, false)), "append de $count échantillons à 24000 Hz")
+                commit_to(mut b, mut w, COMPLETED)
+            }
+            for _ in 0..3 { quiet(mut b, mut w, 100) }
+            commit_to(mut b, mut w, COMPLETED)
+            end(mut b, move w)
+        }
+    }
+    if b.case("RT-11/textes-finals-joints") {
+        b.live_plan(plan([utt([], "Bonjour à tous."), utt([], "  "), utt([], " On commence. ")]))
+        if open(mut b) is .Some(w) {
+            speak(mut b, mut w, 1500)
+            quiet(mut b, mut w, 2000)
+            speak(mut b, mut w, 1500)
+            quiet(mut b, mut w, 2000)
+            speak(mut b, mut w, 1500)
+            commit_to(mut b, mut w, COMPLETED)
+            end(mut b, move w)
+        }
+    }
+    if b.case("RT-11/deltas-portent-l-item-a-venir") {
+        b.live_plan(hello())
+        if open_as(mut b, bearer(BOB_KEY)) is .Some(w) {
+            speak(mut b, mut w, 2500)
+            deltas(mut b, mut w, 1)
+            commit_to(mut b, mut w, COMPLETED)
+            speak(mut b, mut w, 2500)
+            deltas(mut b, mut w, 1)
+            commit_to(mut b, mut w, COMPLETED)
+            end(mut b, move w)
+        }
+    }
+}
+
+priv fn spoken_turn(mut b: Bench, headers: Vec<(str, str)>, transcription: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let .Some(w) = open_as(mut b, headers) else { return }
+    if transcription != "" { update(mut b, mut w, "{\"transcription\":{$transcription}}", UPDATED) }
+    speak(mut b, mut w, 1500)
+    commit_to(mut b, mut w, COMPLETED)
+    end(mut b, move w)
+}
+
+const HEARD: str = "le projet némo tron, d'light LLM et nemo trône avec tarvél puis magpie"
+
+priv fn rt_glossary_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("RT-11/glossaire-du-compte") {
+        b.live_plan(plan([utt([], HEARD)]))
+        spoken_turn(mut b, bearer(ANNA_KEY), "")
+    }
+    if b.case("RT-07/glossaire-du-compte-et-du-prompt") {
+        b.live_plan(plan([utt([], HEARD)]))
+        spoken_turn(
+            mut b, bearer(ANNA_KEY),
+            "\"prompt\":\"Tarvel (souvent entendu : tarvél)\\nAutre (souvent entendu : némo tron)\\nUne phrase de contexte bien trop longue (souvent entendu : magpie)\",\"keywords\":[\"Magpie\"]",
+        )
+        note_argv(mut b)
+    }
+    if b.case("RT-07/glossaire-par-l-email-d-openwebui") {
+        b.live_plan(plan([utt([], HEARD)]))
+        let headers = bearer(SERVICE_KEY)
+        headers.push(("X-OpenWebUI-User-Email", "ANNA@exemple.test"))
+        spoken_turn(mut b, headers, "")
+    }
+    if b.case("RT-07/sans-compte-pas-de-glossaire") {
+        b.live_plan(plan([utt([], HEARD)]))
+        spoken_turn(mut b, bearer(SERVICE_KEY), "")
+    }
+    if b.case("RT-07/prompt-garde-par-une-mise-a-jour-sans-prompt") {
+        b.live_plan(plan([utt([], HEARD)]))
+        if open(mut b) is .Some(w) {
+            update(mut b, mut w, "{\"transcription\":{\"prompt\":\"Tarvel (often heard as: tarvél)\"}}", UPDATED)
+            update(mut b, mut w, "{\"transcription\":{\"language\":\"fr\"}}", UPDATED)
+            speak(mut b, mut w, 1500)
+            commit_to(mut b, mut w, COMPLETED)
+            end(mut b, move w)
+        }
+    }
+}
+
+priv fn rt_clear_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("RT-13/vidage-sans-audio") {
+        if open(mut b) is .Some(w) {
+            say(mut b, mut w, "{\"type\":\"input_audio_buffer.clear\",\"event_id\":\"evt_v\"}")
+            expect(mut b, mut w, CLEARED)
+            note_argv(mut b)
+            update(mut b, mut w, "{}", UPDATED)
+            end(mut b, move w)
+        }
+    }
+    if b.case("RT-13/vidage-puis-commit") {
+        if open(mut b) is .Some(w) {
+            quiet(mut b, mut w, 500)
+            say(mut b, mut w, CLEAR)
+            expect(mut b, mut w, CLEARED)
+            say(mut b, mut w, COMMIT)
+            expect(mut b, mut w, "error")
+            quiet(mut b, mut w, 500)
+            commit_to(mut b, mut w, COMPLETED)
+            end(mut b, move w)
+        }
+    }
+}
+
+priv fn rt_engine_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("RT-15/le-moteur-ne-s-ouvre-qu-au-premier-audio") {
+        if open(mut b) is .Some(w) {
+            update(mut b, mut w, "{}", UPDATED)
+            say(mut b, mut w, COMMIT)
+            expect(mut b, mut w, "error")
+            note_argv(mut b)
+            note_children(mut b, 0)
+            quiet(mut b, mut w, 500)
+            wait_argv(b)
+            note_children(mut b, 2)
+            commit_to(mut b, mut w, COMPLETED)
+            let _ = try std.sys.Fs.remove("${b.dir}/live-argv")
+            quiet(mut b, mut w, 500)
+            commit_to(mut b, mut w, COMPLETED)
+            note_argv(mut b)
+            note_children(mut b, 2)
+            end(mut b, move w)
+            note_children(mut b, 0)
+        }
+    }
+    if b.case("RT-14/panne-du-moteur") {
+        b.live_plan(Scenario { exit: .Some(1) })
+        if open(mut b) is .Some(w) {
+            let audio = samples_b64(2400, true)
+            b.say(
+                mut w, "{\"type\":\"input_audio_buffer.append\",\"event_id\":\"evt_p\",\"audio\":\"$audio\"}",
+                "append parole 100 ms",
+            )
+            expect_end(mut b, move w)
+        }
+    }
+}
+
+priv fn rt_shutdown_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("RT-14/arret-du-programme-en-pleine-session") {
+        if open(mut b) is .Some(w) {
+            quiet(mut b, mut w, 500)
+            wait_argv(b)
+            let pid = processes(b).0
+            if pid > 0 { let _ = try std.sys.Process.kill(pid, 15) }
+            b.hear_nothing(mut w, 30_000)
+            w.close()
+            b.note_log("route=realtime", 1)
+            b.note("arrêt : ${b.stop()}")
+        }
+    }
+}
+
+// LIV.
+
+priv fn liv_command_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("LIV-01/ligne-de-commande-par-defaut") { one_turn_argv(mut b, "") }
+    if b.case("LIV-01/langue-regionale") { one_turn_argv(mut b, "\"language\":\"fr-FR\"") }
+    if b.case("LIV-01/langue-de-languages") { one_turn_argv(mut b, "\"languages\":[\"EN\",\"fr\"]") }
+    if b.case("LIV-01/langue-indeterminee") { one_turn_argv(mut b, "\"language\":\"und\"") }
+    for rate in [8000u64, 16000, 48000, 96000] {
+        if b.case("LIV-02/audio-a-$rate-hz") {
+            b.live_plan(plan([utt(["un", "un", "un deux", "un deux", "un deux trois"], "Un deux trois.")]))
+            if open(mut b) is .Some(w) {
+                update(mut b, mut w, "{\"format\":{\"type\":\"audio/pcm\",\"rate\":$rate}}", UPDATED)
+                append(mut b, mut w, 4500, rate, true)
+                deltas(mut b, mut w, 2)
+                commit_to(mut b, mut w, COMPLETED)
+                end(mut b, move w)
+            }
+        }
+    }
+    if b.case("LIV-02/audio-en-petits-morceaux") {
+        b.live_plan(hello())
+        if open(mut b) is .Some(w) {
+            for _ in 0..25 { b.say(mut w, append_message(samples_b64(2400, true)), "append parole 100 ms") }
+            deltas(mut b, mut w, 1)
+            commit_to(mut b, mut w, COMPLETED)
+            end(mut b, move w)
+        }
+    }
+}
+
+/// Une prise de parole de `seconds` secondes et demie avec ces textes partiels : `before` deltas sortent avant le
+/// commit.
+priv fn dictate(mut b: Bench, partials: Vec<str>, final_text: str, seconds: u64, before: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    b.live_plan(plan([utt(partials, final_text)]))
+    let .Some(w) = open(mut b) else { return }
+    speak(mut b, mut w, seconds * 1000 + 500)
+    deltas(mut b, mut w, before)
+    b.hear_nothing(mut w, 500)
+    commit_to(mut b, mut w, COMPLETED)
+    end(mut b, move w)
+}
+
+priv fn liv_delta_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("LIV-03/mots-stables-seulement") {
+        dictate(mut b, ["bonjour", "bonjour à", "bonjour à tous", "bonjour à tous"], "Bonjour à tous.", 3, 2)
+    }
+    if b.case("LIV-03/casse-et-ponctuation") {
+        dictate(mut b, ["Bonjour.", "Bonjour, je", "bonjour je teste", "bonjour - JE teste !"], "Bonjour, je teste.", 4, 3)
+    }
+    if b.case("LIV-03/jamais-retire") {
+        dictate(
+            mut b, ["bonjour", "bonjour à", "bonjour à tous", "bonsoir à tous", "bonsoir à tous"], "Bonsoir à tous.", 5, 2,
+        )
+    }
+    if b.case("LIV-03/casse-unicode-et-espaces-insecables") {
+        dictate(mut b, ["STRASSE été l’an ?", "straße Été l'an\u{a0}deux", "straße été l'an deux"], "Fin.", 3, 2)
+    }
+    if b.case("LIV-04/fenetre-glissante") {
+        dictate(
+            mut b,
+            [
+                "un deux trois", "un deux trois quatre", "deux trois quatre cinq", "trois quatre cinq six",
+                "trois quatre cinq six",
+            ],
+            "Un deux trois quatre cinq six.", 5, 4,
+        )
+    }
+    if b.case("LIV-04/premier-mot-coupe") {
+        dictate(
+            mut b,
+            [
+                "un deux trois quatre cinq", "un deux trois quatre cinq", "eux trois quatre cinq six",
+                "eux trois quatre cinq six",
+            ],
+            "Un deux trois quatre cinq six.", 4, 2,
+        )
+    }
+    if b.case("LIV-04/glissement-trop-court") {
+        dictate(
+            mut b,
+            [
+                "un deux trois", "un deux trois", "deux trois neuf", "deux trois neuf", "deux trois neuf dix",
+                "deux trois neuf dix",
+            ],
+            "Fin.", 6, 2,
+        )
+    }
+    if b.case("LIV-04/espace-entre-deux-prises-de-parole") {
+        b.live_plan(plan([utt(["un", "un"], "Un."), utt(["deux", "deux"], "Deux."), utt(["trois", "trois"], "Trois.")]))
+        if open(mut b) is .Some(w) {
+            speak(mut b, mut w, 2000)
+            quiet(mut b, mut w, 2000)
+            speak(mut b, mut w, 2500)
+            deltas(mut b, mut w, 2)
+            b.hear_nothing(mut w, 500)
+            commit_to(mut b, mut w, COMPLETED)
+            speak(mut b, mut w, 2500)
+            deltas(mut b, mut w, 1)
+            commit_to(mut b, mut w, COMPLETED)
+            end(mut b, move w)
+        }
+    }
+}
+
+priv fn liv_commit_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("LIV-05/les-textes-finals-attendent-le-commit") {
+        b.live_plan(plan([utt([], "Un."), utt([], "Deux.")]))
+        if open(mut b) is .Some(w) {
+            speak(mut b, mut w, 1500)
+            quiet(mut b, mut w, 2000)
+            speak(mut b, mut w, 1500)
+            quiet(mut b, mut w, 2000)
+            b.hear_nothing(mut w, 1000)
+            commit_to(mut b, mut w, COMPLETED)
+            end(mut b, move w)
+        }
+    }
+    if b.case("LIV-06/validation-sans-parole") {
+        if open(mut b) is .Some(w) {
+            quiet(mut b, mut w, 1000)
+            commit_to(mut b, mut w, COMPLETED)
+            b.hear_nothing(mut w, 500)
+            end(mut b, move w)
+        }
+    }
+    if b.case("LIV-06/deux-validations-avant-que-le-moteur-lise") {
+        b.live_plan(Scenario { utterances: [utt([], "Premier."), utt([], "Second.")], wait: true })
+        if open(mut b) is .Some(w) {
+            speak(mut b, mut w, 1000)
+            commit_to(mut b, mut w, COMMITTED)
+            speak(mut b, mut w, 1000)
+            commit_to(mut b, mut w, COMMITTED)
+            release_engine(mut b)
+            expect(mut b, mut w, COMPLETED)
+            expect(mut b, mut w, COMPLETED)
+            end(mut b, move w)
+        }
+    }
+}
+
+priv fn liv_clear_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("LIV-07/vidage-de-la-prise-en-cours") {
+        b.live_plan(plan([utt(["oublié", "oublié"], "Oublié."), utt(["gardé", "gardé"], "Gardé.")]))
+        if open(mut b) is .Some(w) {
+            speak(mut b, mut w, 2500)
+            deltas(mut b, mut w, 1)
+            say(mut b, mut w, CLEAR)
+            expect(mut b, mut w, CLEARED)
+            speak(mut b, mut w, 2500)
+            deltas(mut b, mut w, 1)
+            commit_to(mut b, mut w, COMPLETED)
+            end(mut b, move w)
+        }
+    }
+    if b.case("LIV-07/vidage-apres-un-texte-final-non-valide") {
+        b.live_plan(plan([utt([], "Fermé."), utt([], "Après.")]))
+        if open(mut b) is .Some(w) {
+            speak(mut b, mut w, 1500)
+            quiet(mut b, mut w, 2000)
+            say(mut b, mut w, CLEAR)
+            expect(mut b, mut w, CLEARED)
+            speak(mut b, mut w, 1500)
+            commit_to(mut b, mut w, COMPLETED)
+            end(mut b, move w)
+        }
+    }
+    if b.case("LIV-07/vidage-pendant-une-validation-ouverte") {
+        b.live_plan(Scenario {
+            utterances: [utt(["gardé", "gardé"], "Gardé."), utt(["vidé", "vidé"], "Vidé."), utt([], "Ensuite.")],
+            wait: true,
+        })
+        if open(mut b) is .Some(w) {
+            speak(mut b, mut w, 2000)
+            commit_to(mut b, mut w, COMMITTED)
+            speak(mut b, mut w, 2000)
+            say(mut b, mut w, CLEAR)
+            expect(mut b, mut w, CLEARED)
+            release_engine(mut b)
+            expect(mut b, mut w, COMPLETED)
+            speak(mut b, mut w, 1500)
+            commit_to(mut b, mut w, COMPLETED)
+            end(mut b, move w)
+        }
+    }
+}
+
+priv fn liv_failure_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("LIV-09/le-moteur-s-arrete-avec-succes") {
+        b.live_plan(Scenario { exit: .Some(0) })
+        if open(mut b) is .Some(w) {
+            quiet(mut b, mut w, 100)
+            expect_end(mut b, move w)
+            note_children(mut b, 0)
+        }
+    }
+    if b.case("LIV-09/le-moteur-meurt-pendant-une-validation") {
+        b.live_plan(Scenario { utterances: [utt(["un"], "Un.")], exit_after_bytes: .Some(40000) })
+        if open(mut b) is .Some(w) {
+            speak(mut b, mut w, 1000)
+            commit_to(mut b, mut w, COMMITTED)
+            expect_end(mut b, move w)
+            note_children(mut b, 0)
+        }
+    }
+    if b.case("LIV-09/ligne-de-plus-de-64-kio") {
+        b.live_plan(Scenario { long_line: true })
+        if open(mut b) is .Some(w) {
+            quiet(mut b, mut w, 100)
+            expect_end(mut b, move w)
+            b.note_log("live transcription", 1)
+            note_children(mut b, 0)
+        }
+    }
+}
+
+priv fn pcm_8000(mut b: Bench, mut w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    update(mut b, mut w, "{\"format\":{\"type\":\"audio/pcm\",\"rate\":8000}}", UPDATED)
+}
+
+priv fn liv_backlog_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("LIV-10/au-dela-de-120-s-en-attente") {
+        b.live_plan(Scenario { wait: true })
+        if open(mut b) is .Some(w) {
+            pcm_8000(mut b, mut w)
+            append(mut b, mut w, 100_000, 8000, false)
+            append(mut b, mut w, 21_000, 8000, false)
+            expect_end(mut b, move w)
+            note_children(mut b, 0)
+        }
+    }
+    if b.case("LIV-10/un-seul-envoi-de-plus-de-120-s") {
+        if open(mut b) is .Some(w) {
+            pcm_8000(mut b, mut w)
+            b.say(mut w, append_message(samples_b64(960_001, false)), "append de 960001 échantillons à 8000 Hz")
+            expect_end(mut b, move w)
+        }
+    }
+    if b.case("LIV-10/120-s-acceptees-et-validation-jamais-refusee") {
+        b.live_plan(Scenario { wait: true })
+        if open(mut b) is .Some(w) {
+            pcm_8000(mut b, mut w)
+            append(mut b, mut w, 100_000, 8000, false)
+            append(mut b, mut w, 20_000, 8000, false)
+            b.hear_nothing(mut w, 500)
+            commit_to(mut b, mut w, COMMITTED)
+            release_engine(mut b)
+            expect(mut b, mut w, COMPLETED)
+            append(mut b, mut w, 100_000, 8000, false)
+            commit_to(mut b, mut w, COMPLETED)
+            end(mut b, move w)
+        }
+    }
+}
+
+/// Note la prochaine ligne de journal d'une session, et elle seule.
+priv fn note_new_line(mut b: Bench) needs { std.sys.Fs, std.sys.Clock } {
+    b.note_log("route=realtime", 1)
+    b.log_at = b.log_text().len()
+}
+
+priv fn liv_slot_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("LIV-08/troisieme-session-saturee") {
+        if open(mut b) is .Some(first) {
+            quiet(mut b, mut first, 500)
+            commit_to(mut b, mut first, COMPLETED)
+            if open(mut b) is .Some(second) {
+                quiet(mut b, mut second, 500)
+                commit_to(mut b, mut second, COMPLETED)
+                note_children(mut b, 4)
+                if open(mut b) is .Some(third) {
+                    quiet(mut b, mut third, 100)
+                    expect(mut b, mut third, "error")
+                    b.hear_nothing(mut third, 10_000)
+                    third.close()
+                    note_new_line(mut b)
+                }
+                ws_bye(move first)
+                note_new_line(mut b)
+                note_children(mut b, 2)
+                if open(mut b) is .Some(fourth) {
+                    quiet(mut b, mut fourth, 500)
+                    commit_to(mut b, mut fourth, COMPLETED)
+                    ws_bye(move second)
+                    note_new_line(mut b)
+                    ws_bye(move fourth)
+                    note_new_line(mut b)
+                    note_children(mut b, 0)
+                } else {
+                    second.close()
+                }
+            } else {
+                first.close()
+            }
+        }
+    }
+}
+
+priv fn liv_single_slot_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("LIV-08/une-place-rendue-apres-chaque-panne") {
+        b.live_plan(Scenario { exit: .Some(1) })
+        for _ in 0..3 {
+            if open(mut b) is .Some(w) {
+                quiet(mut b, mut w, 100)
+                expect_end(mut b, move w)
+                b.log_at = b.log_text().len()
+            }
+        }
+    }
+    if b.case("LIV-08/la-place-suit-l-audio-et-non-la-connexion") {
+        if open(mut b) is .Some(first) {
+            if open(mut b) is .Some(second) {
+                quiet(mut b, mut second, 500)
+                commit_to(mut b, mut second, COMPLETED)
+                quiet(mut b, mut first, 500)
+                expect_end(mut b, move first)
+                quiet(mut b, mut second, 500)
+                commit_to(mut b, mut second, COMPLETED)
+                b.log_at = b.log_text().len()
+                end(mut b, move second)
+                note_children(mut b, 0)
+            } else {
+                first.close()
+            }
+        }
+    }
+}
+
+/// Raccroche sans fermeture WebSocket, puis montre la ligne de journal et l'absence de processus.
+priv fn hang_up(mut b: Bench, move w: Wire)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    b.note("! le client coupe la connexion")
+    w.close()
+    b.note_log("route=realtime", 1)
+    note_children(mut b, 0)
+}
+
+priv fn liv_process_cases(mut b: Bench)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if b.case("LIV-11/raccroche-en-pleine-prise-de-parole") {
+        b.live_plan(hello())
+        if open(mut b) is .Some(w) {
+            speak(mut b, mut w, 2500)
+            deltas(mut b, mut w, 1)
+            note_children(mut b, 2)
+            hang_up(mut b, move w)
+        }
+    }
+    if b.case("LIV-11/raccroche-moteur-bloque-et-audio-en-attente") {
+        b.live_plan(Scenario { wait: true })
+        if open(mut b) is .Some(w) {
+            quiet(mut b, mut w, 30_000)
+            commit_to(mut b, mut w, COMMITTED)
+            wait_argv(b)
+            note_children(mut b, 2)
+            hang_up(mut b, move w)
+        }
+    }
+    if b.case("LIV-11/raccroche-juste-apres-le-premier-audio") {
+        if open(mut b) is .Some(w) {
+            quiet(mut b, mut w, 100)
+            hang_up(mut b, move w)
+        }
+    }
+    if b.case("LIV-11/fermeture-propre") {
+        if open(mut b) is .Some(w) {
+            quiet(mut b, mut w, 500)
+            wait_argv(b)
+            note_children(mut b, 2)
+            end(mut b, move w)
+            note_children(mut b, 0)
+        }
+    }
+}

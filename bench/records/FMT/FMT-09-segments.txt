@@ -1,0 +1,5 @@
+> POST /v1/audio/transcriptions {model=dictee, response_format=verbose_json, file=essai.wav 32044 octets}
+< 200
+< content-length: 407
+< content-type: application/json
+{"task":"transcribe","language":"und","duration":1.0,"text":"Bonjour à tous. Salut.","segments":[{"id":0,"seek":0,"start":0.0,"end":1.2,"text":"Bonjour à tous.","tokens":[],"temperature":0.0,"avg_logprob":0.0,"compression_ratio":0.0,"no_speech_prob":0.0},{"id":1,"seek":0,"start":2.0,"end":2.5,"text":"Salut.","tokens":[],"temperature":0.0,"avg_logprob":0.0,"compression_ratio":0.0,"no_speech_prob":0.0}]}

@@ -1,0 +1,5 @@
+> tools compat --points 1
+code 1
+sortie audio d'entrée : 'Bonjour, peux-tu me dire quelle heure il est à Tokyo ?', 2.00 s à 24000 Hz, puis 1.5 s de silence, morceaux de 50 ms
+sortie FAIL 1 : connexion sans clé ou avec une mauvaise clé refusée : sans en-tête Authorization : connexion acceptée, premier message {"type": "session.created"}
+sortie RESULTAT : échec des points 1

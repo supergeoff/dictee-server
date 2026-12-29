@@ -1,0 +1,5 @@
+> POST /v1/audio/transcriptions {prompt=(1001 octets), file=essai.wav 16044 octets}
+< 400
+< content-length: 147
+< content-type: application/json
+{"error":{"message":"prompt is limited to 20000 characters and 500 lines.","type":"invalid_request_error","param":"prompt","code":"invalid_value"}}

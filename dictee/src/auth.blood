@@ -1,0 +1,48 @@
+/// Identification de l'appelant d'une route `/v1`.
+namespace dictee
+
+/// Le compte que l'appel désigne ; `None` signifie « valeurs par défaut ».
+@derive(Copy)
+pub struct Caller {
+    pub user_id: Option<i64>
+}
+
+/// Le numéro du compte tel que le journal l'écrit.
+pub fn Caller.logged(c: Caller) -> str {
+    match c.user_id {
+        .Some(id) => "$id",
+        .None => "default",
+    }
+}
+
+/// Désigne l'appelant d'après sa clé, avant que le corps de la requête soit lu. Une clé personnelle désigne son
+/// propriétaire. La clé de service d'Open WebUI désigne le compte dont l'email est donné, ou les valeurs par défaut quand
+/// l'email manque ou est inconnu.
+pub fn require_caller(r: Request, settings: Settings) -> Caller needs { Accounts } fails { ApiError, StoreError } {
+    let token = bearer_token(r.header("authorization") ?? "")
+    if token.is_empty() {
+        fail ApiError {
+            status: 401,
+            message: "You didn't provide an API key. Send it in the Authorization header as 'Bearer <key>'.",
+            code: .Some("invalid_api_key"),
+        }
+    }
+    let service = settings.openwebui_service_key
+    if std.crypto.ct_eq(std.bytes.of_str(token), std.bytes.of_str(service)) {
+        let email = r.header("x-openwebui-user-email") ?? ""
+        if email.is_empty() { return Caller { user_id: .None } }
+        return Caller { user_id: Accounts.user_by_email(email)? }
+    }
+    let owner = Accounts.key_owner(token)?
+    if owner is .None {
+        fail ApiError { status: 401, message: "Incorrect API key provided.", code: .Some("invalid_api_key") }
+    }
+    Caller { user_id: owner }
+}
+
+/// La clé d'un en-tête `Bearer <clé>`, ou un texte vide.
+fn bearer_token(authorization: str) -> str {
+    let at = authorization.find(" ") ?? authorization.len()
+    if authorization[0..at].clone().lower() != "bearer" || at == authorization.len() { return "" }
+    py_strip(authorization[at + 1..])
+}

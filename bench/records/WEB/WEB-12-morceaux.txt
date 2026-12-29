@@ -1,0 +1,64 @@
+> POST /settings {32 Kio en morceaux}
+< 400
+< cache-control: no-store
+< content-security-policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; font-src 'self'; media-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'
+< content-type: text/html; charset=utf-8
+< vary: Cookie
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>dictee</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<style>empreinte 1118571955</style>
+</head>
+<body>
+<main class="column">
+<header class="page-header page-header-center">
+<h1 class="brand brand-wordmark">
+<img src="/icon.svg" alt="" width="32" height="32">Dictée</h1>
+</header>
+<section class="card stack">
+<p>Aucune modification : le formulaire ne contient ni glossaire, ni consignes, ni voix.</p>
+<div class="actions">
+<a class="button button-primary" href="/">Retour à la page de configuration</a>
+</div>
+</section>
+</main>
+</body>
+</html>
+> POST /settings {272 Kio en morceaux}
+< 413
+< cache-control: no-store
+< content-security-policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; font-src 'self'; media-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'
+< content-type: text/html; charset=utf-8
+< vary: Cookie
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>dictee</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<style>empreinte 1118571955</style>
+</head>
+<body>
+<main class="column">
+<header class="page-header page-header-center">
+<h1 class="brand brand-wordmark">
+<img src="/icon.svg" alt="" width="32" height="32">Dictée</h1>
+</header>
+<section class="card stack">
+<p>Le formulaire est trop volumineux.</p>
+<div class="actions">
+<a class="button button-primary" href="/">Retour à la page de configuration</a>
+</div>
+</section>
+</main>
+</body>
+</html>

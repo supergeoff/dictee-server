@@ -1,0 +1,30 @@
+/// La lecture des messages JSON reçus.
+namespace tools
+
+/// Le JSON de `text`, ou `None` s'il n'en est pas un.
+pub fn parse_json(text: str) -> Option<std.json.Value> {
+    try std.json.decode_value_bytes(std.bytes.of_str(text), 64)
+}
+
+/// La valeur du champ `key`, ou `None` si `value` n'est pas un objet qui le porte.
+pub fn field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    try std.json.Value.get(value, key)
+}
+
+/// Le texte du champ `key`, ou `None` s'il est absent ou n'est pas un texte.
+pub fn text_field(value: std.json.Value, key: str) -> Option<str> {
+    match field(value, key) {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+/// L'objet du champ `key`, ou `null`.
+pub fn sub(value: std.json.Value, key: str) -> std.json.Value {
+    field(value, key) ?? .Null
+}
+
+/// Le `type` d'un événement Realtime, ou un texte vide.
+pub fn kind_of(event: std.json.Value) -> str {
+    text_field(event, "type") ?? ""
+}

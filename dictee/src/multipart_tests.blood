@@ -1,0 +1,64 @@
+namespace dictee
+
+/// Découpe `body` en le donnant par blocs de `size` octets, et résume ce qui en sort.
+fn pieces(body: str, size: u64) -> str {
+    let m = Multipart.new("b")
+    let bytes = std.bytes.of_str(body)
+    let out = ""
+    let at: u64 = 0
+    loop {
+        match move try m.next() {
+            .Ok(.More) => {
+                if at == bytes.len() { return out }
+                let end = std.num.min(at + size, bytes.len())
+                m.rx.push_bytes(bytes[at..end])
+                at = end
+            },
+            .Ok(.Part { name, is_file }) => { out.push(if is_file { "[fichier $name:" } else { "[$name:" }) },
+            .Ok(.Data(d)) => { out.push(std.text.from_utf8_lossy(d)) },
+            .Ok(.PartEnd) => { out.push("]") },
+            .Ok(.NextPart) => {},
+            .Err(_) => { return "illisible" },
+        }
+    }
+}
+
+fn agrees(body: str, wanted: str) -> bool {
+    for size in [1u64, 2, 3, 7, 1000] {
+        let got = pieces(body, size)
+        if got != wanted { return false }
+    }
+    true
+}
+
+test "le découpage ne dépend pas de la taille des blocs reçus (ENV-02)" {
+    let part = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n"
+    assert(agrees("${part}un\r\n--b--\r\n", "[a:un]"))
+    assert(agrees("\r\n${part}\r\n--b--", "[a:]"))
+    assert(agrees("${part}x\r\n--c\r\n--b\r\r\n-\r\n--b--", "[a:x\r\n--c\r\n--b\r\r\n-]"))
+    assert(agrees("${part}x\r\n${part}y\r\n--b--", "[a:x][a:y]"))
+    assert(agrees("--b\r\ncontent-disposition: form-data; NAME=\"f;\\\"é\"; filename=x\r\nX: y\r\n\r\nz\r\n--b--", "[fichier f;\"é:z]"))
+    assert(agrees("--b\r\nContent-Disposition: form-data\r\n\r\nx\r\n--b--", "[:x]"))
+    assert(agrees("--b--\r\nreste", ""))
+}
+
+test "un multipart illisible est refusé (ENV-02)" {
+    for body in [
+        "n'importe quoi",
+        "--bx",
+        "--b\r\nsans deux points\r\n\r\nx",
+        "--b\r\n: x\r\n\r\n",
+        "--b\r\na: b\rc",
+        "--b\r\n${"a: b\r\n".repeat(9)}\r\n",
+        "--b\r\na: ${"b".repeat(5000)}\r\n\r\n",
+    ] {
+        assert(agrees(body, "illisible"))
+    }
+}
+
+test "la frontière se lit dans Content-Type" {
+    assert((form_boundary("Multipart/Form-Data; charset=x; boundary=\"a b\"") ?? "") == "a b")
+    assert((form_boundary("multipart/form-data;boundary=x-y") ?? "") == "x-y")
+    assert(form_boundary("multipart/form-data") is .None)
+    assert(form_boundary("multipart/mixed; boundary=x") is .None)
+}

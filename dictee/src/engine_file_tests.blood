@@ -1,0 +1,256 @@
+namespace dictee
+
+/// Le résultat d'une transcription, ou un texte que rien ne rend.
+fn or_broken(move got: Option<Final>) -> Final {
+    move got ?? Final { text: "failed", words: [] }
+}
+
+const CHUNK_JSON: str = """
+{"text": " Bonjour, à tous. ", "segments": [
+  {"speaker": "A", "words": [{"word": "Bonjour,", "start": 0.00, "end": 0.64}, {"word": "à", "start": 0.64, "end": 1}]},
+  {"speaker": "B", "words": [{"word": "tous.", "start": 1.5, "end": 2.25}]},
+  {"text": ""}
+]}
+"""
+
+/// La classe de l'échec d'un morceau, `None` pour une transcription réussie.
+fn failure_of_chunk() -> Option<EngineError> needs { FileTranscriber } {
+    try { let _ = FileTranscriber.transcribe_chunk(b"RIFF", "fr")?; .None } catch {
+        EngineError.Unavailable => .Some(.Unavailable),
+        EngineError.Overloaded => .Some(.Overloaded),
+        EngineError.Failed => .Some(.Failed),
+    }
+}
+
+test "CSP-01 un morceau part en multipart avec la clé, sans aucun terme" {
+    provide { TestHost } {
+        let (listener, fake) = fake_start([Scripted { body: CHUNK_JSON }])?
+        defer fake_stop(move listener, move fake)
+        scope {
+            let server = fork { fake_serve(listener, fake) }
+            provide { Crispasr("${fake.url()}//", "secret-key", "sortformer") } {
+                let final_ = or_broken(try FileTranscriber.transcribe_chunk(b"RIFF", "fr-FR"))
+                assert final_.text == "Bonjour, à tous."
+                assert final_.words.len() == 3
+                assert final_.words[0] == Word { text: "Bonjour,", start: 0.0, end: 0.64 }
+                assert final_.words[1] == Word { text: "à", start: 0.64, end: 1.0 }
+                assert final_.words[2].speaker is .None
+                assert FileTranscriber.marks_speakers()
+                assert FileTranscriber.stream_chunk_s() == 15.0
+                let _ = or_broken(try FileTranscriber.transcribe_chunk(b"RIFF", "auto"))
+            }
+            let first = fake.next()
+            assert first.head.starts_with("POST /v1/audio/transcriptions HTTP/1.1\r\n")
+            assert first.head.contains("\r\nauthorization: Bearer secret-key\r\n")
+            assert first.head.contains("content-type: multipart/form-data; boundary=")
+            assert first.body.contains("name=\"response_format\"\r\n\r\nverbose_json\r\n")
+            assert first.body.contains("name=\"timestamp_granularities[]\"\r\n\r\nword\r\n")
+            assert first.body.contains("name=\"language\"\r\n\r\nfr\r\n")
+            assert first.body.contains("filename=\"audio.wav\"\r\ncontent-type: audio/wav\r\n\r\nRIFF\r\n")
+            assert !first.body.contains("diarize") && !first.body.contains("hotwords")
+            assert fake.next().body.contains("name=\"language\"\r\n\r\nauto\r\n")
+            std.tasks.Task.cancel(move server)
+        }
+    }
+}
+
+test "CSP-02 et CSP-06 une réunion lit le fichier du disque et marque les personnes" {
+    provide { TestHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-crispasr")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "audio.wav")
+        // Plus d'un bloc de lecture, pour que le fichier parte en plusieurs fois.
+        let audio = "RIFF${"a".repeat(200000)}FIN"
+        std.sys.Fs.write(path, std.bytes.of_str(audio))?
+        let (listener, fake) = fake_start([Scripted { body: CHUNK_JSON }])?
+        defer fake_stop(move listener, move fake)
+        scope {
+            let server = fork { fake_serve(listener, fake) }
+            provide { Crispasr(fake.url(), "k", "pyannote") } {
+                let final_ = or_broken(try FileTranscriber.transcribe_speakers(path, "fr"))
+                assert final_.words.len() == 3
+                assert final_.words[0].speaker == .Some("A") && final_.words[2].speaker == .Some("B")
+                assert (try FileTranscriber.transcribe_speakers("${path}.absent", "fr")).is_err()
+            }
+            let got = fake.next()
+            assert got.body.contains("name=\"diarize\"\r\n\r\ntrue\r\n")
+            assert got.body.contains("name=\"diarize_method\"\r\n\r\npyannote\r\n")
+            assert got.body.contains(audio)
+            std.tasks.Task.cancel(move server)
+        }
+    }
+}
+
+test "CSP-03 prêt seulement pour un 200 dont le statut vaut ok, sans clé" {
+    provide { TestHost } {
+        let (listener, fake) = fake_start([
+            Scripted { body: "{\"status\": \"ok\"}" }, Scripted { status: 503, body: "{\"status\": \"ok\"}" },
+            Scripted { body: "{\"status\": \"loading\"}" }, Scripted { body: "[]" },
+        ])?
+        defer fake_stop(move listener, move fake)
+        scope {
+            let server = fork { fake_serve(listener, fake) }
+            provide { Crispasr(fake.url(), "secret-key", "sortformer") } {
+                assert FileTranscriber.ready()
+                assert !FileTranscriber.ready()
+                assert !FileTranscriber.ready()
+                assert !FileTranscriber.ready()
+            }
+            let got = fake.next()
+            assert got.head.starts_with("GET /health HTTP/1.1\r\n") && !got.head.contains("authorization")
+            std.tasks.Task.cancel(move server)
+        }
+        provide { Crispasr("http://127.0.0.1:1", "k", "sortformer") } {
+            assert !FileTranscriber.ready()
+            assert (try FileTranscriber.transcribe_chunk(b"RIFF", "fr")).is_err()
+        }
+    }
+}
+
+test "CSP-04 chaque panne a sa classe" {
+    provide { TestHost } {
+        let (listener, fake) = fake_start([
+            Scripted { status: 503 }, Scripted { status: 429 }, Scripted { status: 500, body: "secret" },
+            Scripted { status: 400 }, Scripted { body: "{\"progress\": 0}" }, Scripted { body: "<html>" },
+            Scripted { body: "{\"text\": \"a\", \"segments\": [{\"words\": [{}]}]}" },
+            Scripted { body: "{\"text\": \"\", \"segments\": [{\"text\": \"\"}]}" },
+        ])?
+        defer fake_stop(move listener, move fake)
+        scope {
+            let server = fork { fake_serve(listener, fake) }
+            provide { Crispasr(fake.url(), "k", "sortformer") } {
+                assert failure_of_chunk() == .Some(.Unavailable)
+                assert failure_of_chunk() == .Some(.Overloaded)
+                for _ in 0..5 { assert failure_of_chunk() == .Some(.Failed) }
+                // Un silence : un segment vide, sans liste de mots.
+                let silence = or_broken(try FileTranscriber.transcribe_chunk(b"RIFF", "fr"))
+                assert silence.text == "" && silence.words.is_empty()
+            }
+            std.tasks.Task.cancel(move server)
+        }
+    }
+}
+
+test "CSP-05 et CSP-07 délai d'une réunion et avancement estimé" {
+    assert whole_timeout_s(44 + 300 * 32000) == 600.0
+    assert whole_timeout_s(44 + 7200 * 32000) == 7200.0
+    assert whole_timeout_s(0) == 600.0
+    provide { TestHost } {
+        provide { Crispasr("http://127.0.0.1:1", "k", "sortformer") } {
+            assert FileTranscriber.speakers_progress(25.0, 1000.0) == 100.0
+            assert FileTranscriber.speakers_progress(0.0, 1000.0) == 0.0
+            assert FileTranscriber.speakers_progress(10000.0, 1000.0) == 950.0
+        }
+    }
+}
+
+test "CSP-06 abandonner une réunion ferme la requête avant sa réponse" {
+    provide { TestHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-crispasr")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "audio.wav")
+        std.sys.Fs.write(path, b"RIFF")?
+        let (listener, fake) = fake_start([Scripted { delay_ms: 20000, body: CHUNK_JSON }])?
+        defer fake_stop(move listener, move fake)
+        let url = fake.url()
+        scope {
+            let server = fork { fake_serve(listener, fake) }
+            // L'annulation vaut pour toute la portée de la tâche : l'appel a la sienne, le serveur continue.
+            let started = scope {
+                let call = fork {
+                    provide { Crispasr(url.clone(), "k", "sortformer") } {
+                        (try FileTranscriber.transcribe_speakers(path, "fr")).is_ok()
+                    }
+                }
+                let _ = fake.next()
+                let now = std.sys.Clock.now()
+                std.tasks.Task.cancel(move call)
+                now
+            }
+            assert fake.saw_abandon()
+            assert std.sys.Clock.now() - started < 1_000_000_000
+            std.tasks.Task.cancel(move server)
+        }
+    }
+}
+
+test "CSP-04 une réponse qui ne vient pas avant le délai rend le moteur indisponible" {
+    provide { TestHost } {
+        let (listener, fake) = fake_start([Scripted { delay_ms: 5000, body: CHUNK_JSON }])?
+        defer fake_stop(move listener, move fake)
+        let url = fake.url()
+        scope {
+            let server = fork { fake_serve(listener, fake) }
+            let said = try {
+                let _ = send_engine(Call { method: "GET", url: url.clone(), idle_s: .Some(0.2) })?
+                "answered"
+            } catch {
+                EngineError.Unavailable => "unavailable",
+                EngineError.Overloaded => "overloaded",
+                EngineError.Failed => "failed",
+            }
+            assert said == "unavailable"
+            std.tasks.Task.cancel(move server)
+        }
+    }
+}
+
+test "CSP-05 et CSP-06 un morceau attend 600 s, et un fichier entier part du disque" {
+    provide { std.sys.Random.Live } {
+        let built = try transcription_call("http://moteur", "k", "fr", [], .File("/dossier/audio.wav"))
+        let .Ok(call) = move built else {
+            assert false
+            return
+        }
+        assert call.idle_s == .Some(600.0) && call.connect_s == 10.0
+        // Le fichier n'est pas chargé en mémoire : l'appel n'en porte que le chemin.
+        assert call.body.len() == 3
+        assert call.body[1] is .File(path) && path == "/dossier/audio.wav"
+    }
+}
+
+/// Le nombre de descripteurs de ce programme ouverts sur `path`.
+fn open_on(path: str) -> u64 needs { std.sys.Process } {
+    let listed = std.sys.command("find")
+    listed.args = ["/proc/${std.os.current_pid()}/fd", "-lname", path.clone()]
+    let done: Option<std.sys.Output> = try std.sys.Process.run(listed)
+    match done {
+        .Some(out) => {
+            let count: u64 = 0
+            for _ in out.stdout.lines() { count += 1 }
+            count
+        },
+        .None => std.u64.MAX,
+    }
+}
+
+test "CSP-06 le fichier envoyé est refermé après une erreur du serveur comme après un abandon" {
+    provide { TestHost, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-crispasr")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "audio.wav")
+        std.sys.Fs.write(path, b"RIFF")?
+        let (listener, fake) = fake_start([Scripted { status: 500 }, Scripted { delay_ms: 20000 }])?
+        defer fake_stop(move listener, move fake)
+        let url = fake.url()
+        scope {
+            let server = fork { fake_serve(listener, fake) }
+            provide { Crispasr(url.clone(), "k", "sortformer") } {
+                assert (try FileTranscriber.transcribe_speakers(path, "fr")).is_err()
+            }
+            assert open_on(path) == 0
+            let _ = fake.next()
+            scope {
+                let call = fork {
+                    provide { Crispasr(url.clone(), "k", "sortformer") } {
+                        (try FileTranscriber.transcribe_speakers(path, "fr")).is_ok()
+                    }
+                }
+                let _ = fake.next()
+                std.tasks.Task.cancel(move call)
+            }
+            assert open_on(path) == 0
+            std.tasks.Task.cancel(move server)
+        }
+    }
+}

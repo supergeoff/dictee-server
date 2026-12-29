@@ -1,0 +1,10 @@
+> WS /v1/realtime?intent=transcription
+< 101
+« {"type":"session.created","event_id":"event_1","session":{"id":"<sess 1>","object":"realtime.transcription_session","type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"dictee","language":null},"turn_detection":null}}}}
+» {"type":"session.update","session":{"type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":8000}}}}}
+« {"type":"session.updated","event_id":"event_2","session":{"id":"<sess 1>","object":"realtime.transcription_session","type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":8000},"transcription":{"model":"dictee","language":null},"turn_detection":null}}}}
+» {"type":"session.update","session":{"type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":96000}}}}}
+« {"type":"session.updated","event_id":"event_3","session":{"id":"<sess 1>","object":"realtime.transcription_session","type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":96000},"transcription":{"model":"dictee","language":null},"turn_detection":null}}}}
+» {"type":"session.update","session":{"type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":22050}}}}}
+« {"type":"session.updated","event_id":"event_4","session":{"id":"<sess 1>","object":"realtime.transcription_session","type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":22050},"transcription":{"model":"dictee","language":null},"turn_detection":null}}}}
+journal <date et heure> INFO dictee route=realtime user=default audio_s=0.0 turns=0 status=closed

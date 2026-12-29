@@ -1,0 +1,5 @@
+> POST /v1/audio/transcriptions (formulaire de 1048577 octets)
+< 413
+< content-length: 147
+< content-type: application/json
+{"error":{"message":"The request body is larger than the limit of 1 MB.","type":"invalid_request_error","param":"file","code":"payload_too_large"}}

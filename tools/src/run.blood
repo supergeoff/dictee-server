@@ -1,0 +1,187 @@
+/// Le test d'intégration de bout en bout de dictee, sur la stack complète et les vrais modèles.
+///
+/// `run [--only a,b,c]` joue les contrôles dans l'ordre et s'arrête au premier échec. Avec `--only`, il rejoue les
+/// contrôles nommés, avec ceux dont ils dépendent, sur une stack déjà démarrée. La clé de service vient de
+/// `OPENWEBUI_SERVICE_KEY`, de l'environnement ou du `.env`, et n'est jamais affichée. Les audios produits vont dans
+/// `.integration/`.
+namespace tools
+
+pub struct RunCheck {
+    pub key: str
+    pub title: str
+    pub after: str
+}
+
+/// Les contrôles, dans leur ordre : les longs à la fin, et `restart`, qui redémarre dictee, en dernier.
+pub fn run_checks() -> Vec<RunCheck> {
+    let rows: [(str, str, str); 18] = [
+        ("health", "GET /health", ""),
+        ("voice", "Voix : WAV à 24000 Hz de plus d'une seconde", "health"),
+        ("synthesis", "Synthèse des deux phrases en wav", "health"),
+        ("transcription", "Transcription dictee du dialogue", "synthesis"),
+        ("language", "Langue rendue : und sans langue, fr avec language=fr", "synthesis"),
+        ("diarize", "dictee-diarize en diarized_json, vtt et srt", "synthesis"),
+        ("stream", "stream=true", "synthesis"),
+        ("clean", "dictee-clean avec la passerelle injoignable", "transcription"),
+        ("formats", "Synthèse en mp3, opus, aac, flac et pcm", "health"),
+        ("background", "Tâche en arrière-plan lue par GET", "synthesis"),
+        ("live", "Dictée en direct, avec input_audio_buffer.clear", "synthesis"),
+        ("concurrency", "Concurrence", "synthesis"),
+        ("rejoin", "Requête coupée puis fichier renvoyé", "synthesis"),
+        ("hangup", "Raccroché d'une requête synchrone", "synthesis"),
+        ("streamhangup", "Raccroché en plein flux", "transcription"),
+        ("longstream", "Flux de l'audio long jusqu'au bout", "synthesis"),
+        ("queued", "File des tâches longues pleine", "synthesis"),
+        ("restart", "Redémarrage de dictee pendant une tâche", "synthesis"),
+    ]
+    let out: Vec<RunCheck> = []
+    for row in rows { out.push(RunCheck { key: row.0.clone(), title: row.1.clone(), after: row.2.clone() }) }
+    out
+}
+
+/// Les contrôles demandés, avec ceux dont ils dépendent, dans l'ordre ; tous sans demande.
+pub fn run_select(only: [str]) -> Vec<str> {
+    let checks = run_checks()
+    let wanted: Vec<str> = only.to_vec()
+    for back in 0..checks.len() {
+        let i = checks.len() - 1 - back
+        if wanted.contains(checks[i].key) && !checks[i].after.is_empty() { wanted.push(checks[i].after.clone()) }
+    }
+    let out: Vec<str> = []
+    for check in checks {
+        if only.len == 0 || wanted.contains(check.key) { out.push(check.key.clone()) }
+    }
+    out
+}
+
+/// Ce que `--only` demande, ou le code de sortie quand les arguments s'arrêtent là.
+pub enum RunArgs {
+    Only(Vec<str>),
+    Exit(u8),
+}
+
+pub fn run_only(program: str, names: [str], args: [str]) -> RunArgs needs { std.sys.Stdio } {
+    let usage = "usage: $program [-h] [--only ONLY]"
+    let value = ""
+    let i: u64 = 0
+    while i < args.len {
+        let arg = args[i].clone()
+        if arg == "-h" || arg == "--help" {
+            run_say("$usage\n\nContrôles : ${std.text.join(names.to_vec(), ", ")}")
+            return .Exit(0)
+        }
+        if arg == "--only" && i + 1 < args.len {
+            value = args[i + 1].clone()
+            i += 2
+        } else if arg.starts_with("--only=") {
+            value = arg[7..].clone()
+            i += 1
+        } else {
+            let why = if arg == "--only" { "argument --only: expected one argument" } else { "unrecognized arguments: $arg" }
+            run_eprint("$usage\n$program: error: $why")
+            return .Exit(2)
+        }
+    }
+    let only: Vec<str> = []
+    let unknown: Vec<str> = []
+    for part in value.split(",") {
+        let name: str = part.trim()
+        if name.is_empty() || only.contains(name) { continue }
+        only.push(name.clone())
+        if !names.to_vec().contains(name) { unknown.push(name.clone()) }
+    }
+    if !unknown.is_empty() {
+        unknown.sort()
+        run_eprint("$usage\n$program: error: contrôle inconnu : ${std.text.join(unknown, ", ")}")
+        return .Exit(2)
+    }
+    .Only(only)
+}
+
+fn run_one(mut state: RunState, key: str) -> str needs { RunWorld } fails { RunFail } {
+    match key {
+        "health" => check_health(state)?,
+        "voice" => check_voice(state)?,
+        "synthesis" => check_synthesis(mut state)?,
+        "transcription" => check_transcription(mut state)?,
+        "language" => check_language(state)?,
+        "diarize" => check_diarize(state)?,
+        "stream" => check_stream(state)?,
+        "clean" => check_clean(state)?,
+        "formats" => check_formats(state)?,
+        "background" => check_background(state)?,
+        "live" => check_live(state)?,
+        "concurrency" => check_concurrency(mut state)?,
+        "rejoin" => check_rejoin(state)?,
+        "hangup" => check_hangup(state)?,
+        "streamhangup" => check_stream_hangup(mut state)?,
+        "longstream" => check_long_stream(mut state)?,
+        "queued" => check_queued(mut state)?,
+        _ => check_restart(mut state)?,
+    }
+}
+
+fn run_selected(mut state: RunState, selected: [str]) -> u8 needs { RunWorld } {
+    let passed: u64 = 0
+    let ran: u64 = 0
+    let failed = false
+    for check in run_checks() {
+        if !selected.to_vec().contains(check.key) { continue }
+        let started = std.sys.Clock.now()
+        let (label, detail) = match move try run_one(mut state, check.key) {
+            .Ok(detail) => ("OK", detail.clone()),
+            .Err(e) => ("ÉCHEC", e.message.clone()),
+        }
+        run_say("$label ${check.title} (${fixed(run_since(started), 1)} s) : ${chars_prefix(detail, 700)}")
+        ran += 1
+        if label != "OK" {
+            failed = true
+            break
+        }
+        passed += 1
+    }
+    run_info(run_peaks(state))
+    run_say("$passed contrôle(s) OK sur $ran${if failed { ", arrêt au premier échec" } else { "" }}")
+    if failed { 1 } else { 0 }
+}
+
+fn run_container(service: str) -> str needs { std.sys.Env, std.sys.Process } {
+    run_compose(["ps", "-q", service.clone()], false).out.trim()
+}
+
+/// La sous-commande `run`.
+pub fn run_integration_checks(args: [str]) -> u8 needs { RunWorld } {
+    let names: Vec<str> = []
+    for check in run_checks() { names.push(check.key.clone()) }
+    let only = match run_only("run", names.view_of(), args) {
+        .Only(only) => only.clone(),
+        .Exit(code) => return code,
+    }
+    let selected = run_select(only.view_of())
+    let .Some(key) = run_env_or_report("OPENWEBUI_SERVICE_KEY") else { return 1 }
+    let _ = try std.sys.Fs.make_dir_all(".integration")
+    let empty: Vec<(u64, u64, f64)> = []
+    let memory = Shared.new_mutex(move empty)
+    let state = RunState {
+        key, engine_container: run_container("crispasr"), dictee: run_container("dictee"), memory,
+    }
+    let containers: Vec<str> = []
+    for service in ["crispasr", "phonon", "dictee"] {
+        let id = run_container(service)
+        if !id.is_empty() {
+            state.services.push(service.clone())
+            containers.push(id)
+        }
+    }
+    let channel = state.memory.share()
+    let status = scope {
+        let sampler = fork { run_sample(containers, channel) }
+        let code = run_selected(mut state, selected.view_of())
+        std.tasks.Task.cancel(move sampler)
+        let RunState { memory: kept, .. } = move state
+        Shared.release_mutex(move kept)
+        code
+    }
+    Shared.release_mutex(move channel)
+    status
+}

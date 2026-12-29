@@ -1,0 +1,12 @@
+> tools run --only stream
+code 0
+sortie OK stream=true (<durée> s) : 2 deltas pour 33 s d'audio, dont la concaténation égale le texte de transcript.text.done aux espaces près ; premier delta après <durée> s, fin après <durée> s
+sortie 3 contrôle(s) OK sur 3
+> tools run --only stream
+code 1
+sortie ÉCHEC stream=true (<durée> s) : 1 delta seulement pour 33 s d'audio
+sortie 2 contrôle(s) OK sur 3, arrêt au premier échec
+> tools run --only stream
+code 1
+sortie ÉCHEC stream=true (<durée> s) : les deltas mis bout à bout 'Bonjour à tous' diffèrent du texte final 'Bonjour à tous.'
+sortie 2 contrôle(s) OK sur 3, arrêt au premier échec

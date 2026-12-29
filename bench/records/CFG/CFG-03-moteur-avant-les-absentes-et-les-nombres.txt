@@ -1,0 +1,3 @@
+$ dictee STT_ENGINE=[foo] LIVE_ENGINE=[bar] SESSION_SECRET=[<absent>] MAX_UPLOAD_MB=[x]
+sortie code 1, 0 octets sur la sortie standard
+configuration error: STT_ENGINE must be one of crispasr, got 'foo'

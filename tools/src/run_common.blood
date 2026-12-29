@@ -1,0 +1,242 @@
+/// Les aides communes des outils d'intégration : `.env`, compose, commandes, texte et échecs.
+namespace tools
+
+/// Tout ce que les outils d'intégration appellent.
+pub bundle RunWorld = {
+    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.Process, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks,
+}
+
+/// Ce qu'un appel à dictee demande : c'est aussi ce qu'une tâche lancée à côté peut recevoir.
+pub bundle RunCall = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup }
+
+/// Un contrôle qui échoue ; le message dit pourquoi.
+pub struct RunFail {
+    pub message: str
+}
+
+pub fn run_expect(condition: bool, move message: str) fails { RunFail } {
+    if !condition { fail RunFail { message } }
+}
+
+pub fn run_eprint(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+/// La valeur de `name` dans le texte d'un `.env`.
+pub fn run_env_in(text: str, name: str) -> Option<str> {
+    for line in text.lines() {
+        let cut = line.find("=") ?? line.len()
+        if line[0..cut].trim() == name {
+            let value: str = if cut < line.len() { line[cut + 1..].trim() } else { "" }
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+/// La variable `name` de l'environnement si elle n'est pas vide, sinon sa valeur dans le `.env` du dossier courant.
+/// La valeur n'est jamais affichée : le message d'erreur ne cite que son nom.
+pub fn run_env_value(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { RunFail } {
+    if std.sys.Env.var_non_empty(name) is .Some(value) { return value.clone() }
+    if run_env_in(std.sys.Fs.read_text(".env") ?? "", name) is .Some(value) { return value.clone() }
+    fail RunFail { message: "$name absente de l'environnement et de .env (lancer `blood run tools.main -- integration`)" }
+}
+
+/// La clé du `.env` ou de l'environnement ; l'outil s'arrête avec son nom quand elle manque.
+pub fn run_env_or_report(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    match try run_env_value(name) {
+        .Ok(value) => .Some(value.clone()),
+        .Err(e) => {
+            run_eprint(e.message)
+            .None
+        },
+    }
+}
+
+/// Le résultat d'une commande ; `code` vaut -1 quand elle ne se lance pas ou meurt d'un signal.
+pub struct RunOutput {
+    pub code: i64
+    pub out: str
+    pub err: str
+}
+
+/// Lance une commande et attend ses sorties. Avec `show`, elles vont sur celles de l'outil.
+pub fn run_command(program: str, move args: Vec<str>, show: bool) -> RunOutput needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: if show { .Inherit } else { .Capture },
+        stderr: if show { .Inherit } else { .Capture },
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let spawned = try std.sys.spawn_io(cmd, options)
+    let .Ok(child) = move spawned else { return RunOutput { code: -1, out: "", err: "commande introuvable : $program" } }
+    match move try std.sys.IoChild.close(move child) {
+        .Ok(output) => {
+            let code: i64 = match output.status {
+                .Code { code } => code.to_i64(),
+                _ => -1,
+            }
+            RunOutput { code, out: output.stdout.clone(), err: output.stderr.clone() }
+        },
+        .Err(_) => RunOutput { code: -1, out: "", err: "lecture de la commande impossible : $program" },
+    }
+}
+
+/// Les blancs que `str.split()` de Python reconnaît.
+fn run_blank(c: u32) -> bool {
+    (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || c == 133 || c == 160 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// Les mots d'un texte, séparés par des blancs.
+pub fn run_split_blanks(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in text.chars() {
+        if !run_blank(c) {
+            word.push_scalar(c)
+        } else if !word.is_empty() {
+            out.push(word.clone())
+            word = ""
+        }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+/// Le binaire compose : `COMPOSE` s'il est fixé, sinon le plugin `docker compose`, sinon `docker-compose`.
+pub fn run_compose_base() -> Vec<str> needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var_non_empty("COMPOSE") is .Some(value) { return run_split_blanks(value) }
+    if run_command("docker", ["compose", "version"], false).code == 0 { return ["docker", "compose"] }
+    ["docker-compose"]
+}
+
+/// Lance compose sur le compose d'intégration.
+pub fn run_compose(args: [str], show: bool) -> RunOutput needs { std.sys.Env, std.sys.Process } {
+    let words = run_compose_base()
+    if words.is_empty() { return RunOutput { code: -1, out: "", err: "COMPOSE est vide" } }
+    let all: Vec<str> = []
+    for i in 1..words.len() { all.push(words[i].clone()) }
+    all.push("-f")
+    all.push("compose.integration.yaml")
+    for a in args { all.push(a.clone()) }
+    run_command(words[0], move all, show)
+}
+
+fn run_word_char(c: u32) -> bool {
+    if c == 95 { return true }
+    if c >= 0x110000 || (c >= 0xD800 && c <= 0xDFFF) { return false }
+    std.text.is_alphanumeric(std.text.Char(c))
+}
+
+/// Les mots d'un texte, en minuscules et sans ponctuation.
+pub fn run_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in std.text.lower(text).chars() {
+        if run_word_char(c) {
+            word.push_scalar(c)
+        } else if !word.is_empty() {
+            out.push(word.clone())
+            word = ""
+        }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+/// Le nombre de mots de `expected` retrouvés dans `text`, chacun autant de fois qu'il y est attendu.
+pub fn run_found(expected: [str], text: str) -> u64 {
+    let left = run_words(text)
+    let found: u64 = 0
+    for word in expected {
+        for i in 0..left.len() {
+            if left[i] == word {
+                left[i] = ""
+                found += 1
+                break
+            }
+        }
+    }
+    found
+}
+
+/// Un texte sans aucun blanc.
+pub fn run_squeeze(text: str) -> str {
+    std.text.join(run_split_blanks(text), "")
+}
+
+/// Une part écrite en pourcents avec `decimals` chiffres.
+pub fn run_percent(share: f64, decimals: u64) -> str {
+    "${fixed(share * 100.0, decimals)}%"
+}
+
+/// `repr` des premiers octets d'une réponse, comme Python l'écrit.
+pub fn run_bytes_repr(data: [u8]) -> str {
+    let single = false
+    let double = false
+    for b in data {
+        if b == 39 { single = true }
+        if b == 34 { double = true }
+    }
+    let quote: u8 = if single && !double { 34 } else { 39 }
+    let out = "b"
+    out.push_scalar(quote.to_u32())
+    for b in data {
+        if b == 92 {
+            out.push("\\\\")
+        } else if b == 10 {
+            out.push("\\n")
+        } else if b == 13 {
+            out.push("\\r")
+        } else if b == 9 {
+            out.push("\\t")
+        } else if b == quote {
+            out.push("\\'")
+        } else if b < 32 || b >= 127 {
+            out.push("\\x")
+            std.text.push_hex_u64(mut out, b.to_u64(), 2)
+        } else {
+            out.push_scalar(b.to_u32())
+        }
+    }
+    out.push_scalar(quote.to_u32())
+    out
+}
+
+/// Une liste de textes écrite comme Python l'écrit.
+pub fn run_list_repr(items: [str]) -> str {
+    let parts: Vec<str> = []
+    for item in items { parts.push(py_repr(item)) }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+pub fn run_number(value: std.json.Value) -> Option<f64> {
+    if !(value is .Number { .. }) { return .None }
+    (try std.num.parse_f64("$value")).ok()
+}
+
+pub fn run_list(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if value is .List { items } {
+        for i in 0..items.len() { out.push(items[i].clone()) }
+    }
+    out
+}
+
+pub fn run_since(start: u64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - start).to_f64() / 1e9
+}
+
+/// Attend `ms` millisecondes, sans échouer quand la tâche est annulée.
+pub fn run_pause(ms: u64) needs { std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.nanos(ms * 1_000_000))
+}
+
+pub fn run_say(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$line\n")
+}

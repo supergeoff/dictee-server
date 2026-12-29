@@ -1,0 +1,251 @@
+/// Les appels HTTP de dictee vers les autres services : une connexion par appel, un corps lu depuis la mémoire ou depuis
+/// le disque, et une réponse gardée en entier.
+namespace dictee
+
+/// Une partie du corps d'un appel.
+pub enum Part {
+    Bytes(Vec<u8>),
+    /// Tout le contenu d'un fichier, envoyé par blocs.
+    File(str),
+}
+
+pub struct Call {
+    pub method: str
+    pub url: str
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<Part> = []
+    /// Délai de connexion, en secondes.
+    pub connect_s: f64 = 5.0
+    /// Délai sans aucun octet reçu ou accepté, en secondes. `None` attend sans limite.
+    pub idle_s: Option<f64> = .None
+    /// Taille maximale de la réponse.
+    pub max_reply: u64 = 268_435_456
+}
+
+pub struct Answer {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+/// Le service ne répond pas : adresse inconnue, connexion refusée ou coupée, délai dépassé, réponse illisible.
+/// `timed_out` dit qu'un délai de l'appel a été dépassé, `connecting` que la connexion n'a jamais été ouverte.
+@derive(Copy)
+pub struct Unreachable {
+    pub timed_out: bool = false
+    pub connecting: bool = false
+}
+
+/// Le schéma, l'hôte, le port et le chemin d'une adresse `http://` ou `https://`.
+pub struct Address {
+    pub secure: bool
+    pub host: str
+    pub port: u16
+    /// Ce que l'en-tête `Host` porte.
+    pub authority: str
+    pub target: str
+}
+
+pub fn parse_address(url: str) -> Option<Address> {
+    let secure = url.starts_with("https://")
+    if !secure && !url.starts_with("http://") { return .None }
+    let skip: u64 = if secure { 8 } else { 7 }
+    let rest: str = url[skip..].clone()
+    let cut = rest.find("/") ?? rest.find("?") ?? rest.len()
+    let authority: str = rest[0..cut].clone()
+    let tail: str = rest[cut..].clone()
+    let target = if tail.is_empty() { "/" } else if tail.starts_with("?") { "/$tail" } else { tail }
+    let bracket = authority.find("]") ?? 0
+    let colon = authority.find_from(":", bracket) ?? authority.len()
+    let host: str = authority[0..colon].clone().replace("[", "").replace("]", "").clone()
+    let port: u64 = if colon < authority.len() {
+        std.num.parse_u64(authority[colon + 1..]) ?? 0
+    } else if secure {
+        443
+    } else {
+        80
+    }
+    if host.is_empty() || port == 0 || port > 65535 { return .None }
+    .Some(Address { secure, host, port: port.to_u16(), authority, target })
+}
+
+fn after(seconds: Option<f64>) -> u64 needs { std.sys.Clock } {
+    let .Some(s) = seconds else { return std.u64.MAX }
+    std.sys.Clock.now() + (s * 1e9).to_u64()
+}
+
+/// Ouvre une connexion vers le premier des hôtes `at` qui répond avant `connect_s` secondes.
+pub fn dial(at: Address, connect_s: f64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock, http.HostLookup } fails { Unreachable } {
+    let .Ok(names) = try http.HostLookup.resolve(at.host) else { fail Unreachable { connecting: true } }
+    let deadline = after(.Some(connect_s))
+    for name in names {
+        let target: std.sys.SocketAddr = match http.parse_ip(name) {
+            .Some(.V4 { addr }) => .V4 { ip: std.sys.Ipv4Addr.from_bits(addr), port: at.port },
+            .Some(.V6 { hi, lo }) => .V6 { ip: std.sys.Ipv6Addr { hi, lo }, port: at.port },
+            .None => continue,
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let left = deadline - now
+        let limit = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+        match move try std.sys.Net.connect(target, .Some(limit)) {
+            .Ok(fd) => return fd,
+            .Err(_) => {},
+        }
+    }
+    fail Unreachable { timed_out: std.sys.Clock.now() >= deadline, connecting: true }
+}
+
+fn open_socket(at: Address, connect_s: f64) -> http.Socket
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup
+    } fails { Unreachable } {
+    let deadline = after(.Some(connect_s))
+    if !at.secure {
+        let plain: Option<http.Socket> = try http.Socket.from_fd(dial(at, connect_s)?)
+        return move plain ?? fail Unreachable {}
+    }
+    let .Ok(server_name) = try tls.ServerName.parse(at.host) else { fail Unreachable {} }
+    let .Ok(roots) = try tls.TrustStore.system() else { fail Unreachable {} }
+    let config = tls.ClientConfig { server_name, roots, alpn: ["http/1.1"] }
+    let fd = dial(at, connect_s)?
+    let seed: [u8; 32] = tls.array32(std.sys.Random.bytes(32) ?? [])
+    let shake = tls.io.Handshake.client_manual(move config, move fd, seed, std.sys.Clock.wall())
+    let secure: Option<http.Socket> = try http.Socket.handshake(move shake, deadline)
+    move secure ?? fail Unreachable { timed_out: std.sys.Clock.now() >= deadline, connecting: true }
+}
+
+/// Envoie l'appel et rend la réponse entière, quel que soit son statut.
+pub fn exchange(call: Call) -> Answer
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup
+    } fails { Unreachable } {
+    let .Some(at) = parse_address(call.url) else { fail Unreachable {} }
+    let size: u64 = 0
+    for part in call.body {
+        size += match part {
+            .Bytes(b) => b.len(),
+            .File(path) => match try std.sys.Fs.stat(path) {
+                .Ok(st) => st.len,
+                .Err(_) => fail Unreachable {},
+            },
+        }
+    }
+    let sock = open_socket(at, call.connect_s)?
+    defer sock.close()
+    let head = "${call.method} ${at.target} HTTP/1.1\r\nhost: ${at.authority}\r\nconnection: close\r\n"
+    for h in call.headers { head.push("${h.0}: ${h.1}\r\n") }
+    if size > 0 || call.method == "POST" { head.push("content-length: $size\r\n") }
+    head.push("\r\n")
+    if (try push_call(mut sock, head, call)) is .Err(e) {
+        if e.timed_out { fail e }
+        // Un service qui refuse l'appel sans lire tout le corps a pu répondre avant de raccrocher.
+        let refused: Option<Answer> = try read_answer(mut sock, call)
+        return refused ?? fail e
+    }
+    read_answer(mut sock, call)?
+}
+
+fn push_call(mut sock: http.Socket, head: str, call: Call)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Unreachable } {
+    push(mut sock, std.bytes.of_str(head), call.idle_s)?
+    for part in call.body {
+        match part {
+            .Bytes(b) => push(mut sock, b, call.idle_s)?,
+            .File(path) => push_file(mut sock, path, call.idle_s)?,
+        }
+    }
+}
+
+fn push(mut sock: http.Socket, bytes: [u8], idle_s: Option<f64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Unreachable } {
+    let deadline = after(idle_s)
+    let sent: Option<()> = try sock.write_all(bytes, deadline)
+    if sent is .None { fail Unreachable { timed_out: std.sys.Clock.now() >= deadline } }
+}
+
+fn push_file(mut sock: http.Socket, path: str, idle_s: Option<f64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Unreachable } {
+    let .Ok(file) = move try std.sys.Fs.open(path, .Read) else { fail Unreachable {} }
+    defer std.sys.Fs.close_quiet(move file)
+    let block = std.bytes.Bytes.new()
+    loop {
+        block.clear()
+        let .Ok(got) = try std.sys.Fs.read_some(file, mut block) else { fail Unreachable {} }
+        if got == 0 { return }
+        push(mut sock, block, idle_s)?
+    }
+}
+
+/// Lit encore des octets ; rend 0 à la fin de la connexion.
+fn pull(mut sock: http.Socket, mut rx: std.bytes.Bytes, idle_s: Option<f64>) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Unreachable } {
+    let deadline = after(idle_s)
+    let got: Option<u64> = try sock.read(mut rx, 65536, deadline)
+    got ?? fail Unreachable { timed_out: std.sys.Clock.now() >= deadline }
+}
+
+/// Le statut d'une tête de réponse, lu sur ses octets : un service défaillant peut y mettre n'importe quoi.
+fn status_of(head: [u8]) -> Option<u16> {
+    if head.len < 12 || !std.bytes.starts_with(head, b"HTTP/1.") || head[8] != ' ' { return .None }
+    let status: u16 = 0
+    for b in head[9..12] {
+        if b < '0' || b > '9' { return .None }
+        status = status * 10 + (b - '0').to_u16()
+    }
+    .Some(status)
+}
+
+fn read_answer(mut sock: http.Socket, call: Call) -> Answer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Unreachable } {
+    let rx = std.bytes.Bytes.new()
+    let answer = Answer { status: 0, headers: [], body: [] }
+    loop {
+        let end = std.bytes.find(rx, 0, rx.len(), b"\r\n\r\n")
+        if end < rx.len() {
+            answer.status = status_of(rx.view_range(0, end)) ?? fail Unreachable {}
+            let text = std.text.from_utf8_lossy(rx.view_range(0, end))
+            rx.consume(end + 4)
+            answer.headers = header_lines(text)
+            if answer.status >= 200 { break }
+        } else if rx.len() > 65536 || pull(mut sock, mut rx, call.idle_s)? == 0 {
+            fail Unreachable {}
+        }
+    }
+    if call.method == "HEAD" || answer.status == 204 || answer.status == 304 { return answer }
+    let body = std.bytes.Bytes.new()
+    if (answer.header("transfer-encoding") ?? "").contains("chunked") {
+        let dec = http.ChunkedDecoder.new()
+        loop {
+            let .Ok(used) = try dec.feed(rx, mut body) else { fail Unreachable {} }
+            rx.consume(used)
+            if dec.is_done() { break }
+            if body.len() > call.max_reply || pull(mut sock, mut rx, call.idle_s)? == 0 { fail Unreachable {} }
+        }
+    } else {
+        let length = answer.header("content-length")
+        let want: u64 = match length {
+            .Some(text) => std.num.parse_u64(text) ?? fail Unreachable {},
+            .None => std.u64.MAX,
+        }
+        while rx.len() < want {
+            if rx.len() > call.max_reply { fail Unreachable {} }
+            if pull(mut sock, mut rx, call.idle_s)? == 0 {
+                if length is .Some(_) { fail Unreachable {} }
+                break
+            }
+        }
+        body = move rx
+    }
+    answer.body = std.bytes.Bytes.into_vec(move body)
+    answer
+}
+
+pub fn Answer.header(a: Answer, name: str) -> Option<str> {
+    for h in a.headers {
+        if h.0 == name { return .Some(h.1.clone()) }
+    }
+    .None
+}
+

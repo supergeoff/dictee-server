@@ -1,0 +1,90 @@
+/// La lecture et l'écriture des WAV et la durée du PCM.
+namespace tools
+
+/// La fréquence du PCM 16 bits mono que la synthèse rend et que le service reçoit.
+pub const PCM_RATE: u64 = 24000
+
+pub struct Wav {
+    pub rate: u64
+    pub channels: u64
+    pub bits: u64
+    pub data_len: u64
+}
+
+pub struct BadAudio {
+    pub message: str
+}
+
+fn le(data: [u8], at: u64, len: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..len { n += data[at + i].to_u64() << (8 * i) }
+    n
+}
+
+fn tag(data: [u8], at: u64, name: str) -> bool {
+    std.bytes.find(data, at, at + 4, std.bytes.of_str(name)) == at
+}
+
+/// La fréquence, les canaux, les bits et la taille des données d'un WAV. La taille du bloc `data` est bornée par les
+/// octets présents, ce qui couvre les WAV en flux dont la taille déclarée est fausse.
+pub fn wav_data_info(data: [u8]) -> Wav fails { BadAudio } {
+    if data.len < 12 || !tag(data, 0, "RIFF") || !tag(data, 8, "WAVE") {
+        fail BadAudio { message: "en-tête RIFF/WAVE absent" }
+    }
+    let format: Option<(u64, u64, u64)> = .None
+    let pos: u64 = 12
+    while pos + 8 <= data.len {
+        let size = le(data, pos + 4, 4)
+        let body = pos + 8
+        if tag(data, pos, "fmt ") {
+            if size < 16 || body + 16 > data.len { fail BadAudio { message: "chunk fmt tronqué" } }
+            let channels = le(data, body + 2, 2)
+            let rate = le(data, body + 4, 4)
+            let bits = le(data, body + 14, 2)
+            if rate == 0 || channels == 0 || bits == 0 { fail BadAudio { message: "chunk fmt invalide" } }
+            format = .Some((rate, channels, bits))
+        } else if tag(data, pos, "data") {
+            let .Some(f) = format else { fail BadAudio { message: "chunk data avant le chunk fmt" } }
+            let present = data.len - body
+            return Wav { rate: f.0, channels: f.1, bits: f.2, data_len: if size < present { size } else { present } }
+        }
+        pos = body + size + size % 2
+    }
+    if format is .None { fail BadAudio { message: "chunk fmt introuvable" } }
+    fail BadAudio { message: "chunk data introuvable" }
+}
+
+/// La durée d'un PCM 16 bits mono, en secondes.
+pub fn pcm_duration_s(n_bytes: u64, sample_rate: u64) -> f64 fails { BadAudio } {
+    if sample_rate == 0 { fail BadAudio { message: "taille ou taux invalide" } }
+    n_bytes.to_f64() / (2 * sample_rate).to_f64()
+}
+
+/// La durée d'un PCM à `PCM_RATE`, en secondes.
+pub fn pcm_seconds(n_bytes: u64) -> f64 {
+    match try pcm_duration_s(n_bytes, PCM_RATE) {
+        .Ok(seconds) => seconds,
+        .Err(_) => 0.0,
+    }
+}
+
+/// Un PCM 16 bits mono dans un WAV.
+pub fn pcm_to_wav(pcm: [u8], sample_rate: u64) -> Vec<u8> fails { BadAudio } {
+    if sample_rate == 0 { fail BadAudio { message: "taux invalide" } }
+    if pcm.len % 2 != 0 { fail BadAudio { message: "nombre d'octets impair pour du PCM 16 bits" } }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(std.bytes.of_str("RIFF"))
+    out.push_u32_le((36 + pcm.len).to_u32())
+    out.push_bytes(std.bytes.of_str("WAVEfmt "))
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(sample_rate.to_u32())
+    out.push_u32_le((sample_rate * 2).to_u32())
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_bytes(std.bytes.of_str("data"))
+    out.push_u32_le(pcm.len.to_u32())
+    out.push_bytes(pcm)
+    std.bytes.Bytes.into_vec(move out)
+}

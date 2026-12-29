@@ -1,0 +1,5 @@
+> POST /v1/audio/transcriptions {file en champ texte}
+< 400
+< content-length: 141
+< content-type: application/json
+{"error":{"message":"Missing required parameter: 'file'.","type":"invalid_request_error","param":"file","code":"missing_required_parameter"}}

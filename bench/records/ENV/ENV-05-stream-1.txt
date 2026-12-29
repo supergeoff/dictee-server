@@ -1,0 +1,5 @@
+> POST /v1/audio/transcriptions {stream=1, file=1440 ms}
+< 400
+< content-length: 117
+< content-type: application/json
+{"error":{"message":"stream must be 'true' or 'false'.","type":"invalid_request_error","param":"stream","code":null}}

@@ -1,0 +1,6 @@
+> POST /v1/audio/speech {"model": "x\nuser=1 status=200", "input": "Bonjour.", "response_format": "pcm"}
+< 200
+< content-type: audio/pcm
+< transfer-encoding: chunked
+(pcm, 3 dixièmes de seconde)
+journal <date et heure> INFO dictee user=1 route=speech model=x?user?1?status?200 chars=8 sentences=1 voice=Sofia format=pcm first_ms=<durée> engine_ms=<durée> status=200

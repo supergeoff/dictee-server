@@ -1,0 +1,6 @@
+> POST /v1/audio/transcriptions {file=1200 ms, stream=oui}
+< 400
+< content-length: 117
+< content-type: application/json
+{"error":{"message":"stream must be 'true' or 'false'.","type":"invalid_request_error","param":"stream","code":null}}
+dossier data/tasks : []

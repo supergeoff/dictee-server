@@ -1,0 +1,11 @@
+> POST /v1/audio/transcriptions {background=true, file=2500 ms}
+< 200
+< content-length: 223
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"queued","model":"","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":2.5,"progress":0.0,"error":null,"output":null}
+base rétention de 4,5 s : expiration-fin=4
+> GET /v1/audio/transcriptions/<trn 1>
+< 404
+< content-length: 156
+< content-type: application/json
+{"error":{"message":"No transcription task found with id '<trn 1>'.","type":"invalid_request_error","param":null,"code":"not_found"}}

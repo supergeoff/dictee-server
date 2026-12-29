@@ -1,0 +1,45 @@
+> POST /v1/audio/transcriptions {background=true, file=5100 ms}
+< 200
+< content-length: 223
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"queued","model":"","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":5.1,"progress":0.0,"error":null,"output":null}
+> POST /v1/audio/transcriptions {response_format=text, model=autre-nom, background=true, file=5100 ms}
+< 200
+< content-length: 228
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"in_progress","model":"","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":5.1,"progress":0.0,"error":null,"output":null}
+> POST /v1/audio/transcriptions {response_format=srt, file=5100 ms}
+< 200
+< content-length: 89
+< content-type: text/plain; charset=utf-8
+1
+00:00:00,000 --> 00:00:01,200
+Bonjour à tous.
+
+2
+00:00:02,000 --> 00:00:02,500
+Salut.
+
+> POST /v1/audio/transcriptions {response_format=vtt, file=5100 ms}
+< 200
+< content-length: 93
+< content-type: text/vtt; charset=utf-8
+WEBVTT
+
+00:00:00.000 --> 00:00:01.200
+Bonjour à tous.
+
+00:00:02.000 --> 00:00:02.500
+Salut.
+
+> POST /v1/audio/transcriptions {response_format=verbose_json, timestamp_granularities[]=word, file=5100 ms}
+< 200
+< content-length: 252
+< content-type: application/json
+{"task":"transcribe","language":"und","duration":5.1,"text":"Bonjour à tous. Salut.","words":[{"word":"Bonjour","start":0.0,"end":0.4},{"word":"à","start":0.5,"end":0.6},{"word":"tous.","start":0.6,"end":1.2},{"word":"Salut.","start":2.0,"end":2.5}]}
+> GET /v1/audio/transcriptions/<trn 1>
+< 200
+< content-length: 268
+< content-type: application/json
+{"id":"<trn 1>","object":"audio.transcription.task","status":"completed","model":"","created_at":<instant>,"completed_at":<instant>,"expires_at":<instant>,"duration":5.1,"progress":1.0,"error":null,"output":{"text":"Bonjour à tous. Salut."}}
+requêtes reçues par asr : 1
