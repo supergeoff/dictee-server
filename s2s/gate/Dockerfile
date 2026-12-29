@@ -1,8 +1,8 @@
 FROM debian:trixie-20261020-slim AS build
 
-ARG BLOOD_VERSION=0.0.25
-ARG BLOOD_SHA256_AMD64=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
-ARG BLOOD_SHA256_ARM64=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
+ARG BLOOD_VERSION=0.0.26
+ARG BLOOD_SHA256_AMD64=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+ARG BLOOD_SHA256_ARM64=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
 # TARGETARCH est posé par BuildKit ; sans lui (builder classique), on lit l'architecture du système.
 ARG TARGETARCH
 
@@ -28,7 +28,7 @@ WORKDIR /work
 RUN printf '%s\n' \
     'Workspace {' \
     '    members: ["gate"]' \
-    '    toolchain: "0.0.25"' \
+    '    toolchain: "0.0.26"' \
     '    grants: [' \
     '        Grant { via: ["http", "schedule"], caps: [.Clock] }' \
     '        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }' \
