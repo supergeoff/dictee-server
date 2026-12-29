@@ -175,7 +175,9 @@ fn key_row(key: KeyInfo, csrf: str) -> html.Html {
     let action = match key.revoked_at {
         .Some(at) => {
             let revoked = day(at)
-            html"<span class=\"badge\">révoquée le $revoked</span>"
+            let target = "/keys/${key.id}/delete"
+            let token = csrf_field(csrf)
+            html"<form class=\"actions\" method=\"post\" action=\"$target\">$token<span class=\"badge\">révoquée le $revoked</span><button class=\"button button-danger button-small\" type=\"submit\">Supprimer</button></form>"
         },
         .None => {
             let target = "/keys/${key.id}/revoke"

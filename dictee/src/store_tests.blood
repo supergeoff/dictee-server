@@ -50,10 +50,15 @@ test "accounts, keys and settings" {
             assert Accounts.key_owner(key)? == .Some(1)
             assert Accounts.key_owner("dk_autre")? == .None
             assert Accounts.revoke_key(2, 1)? == false
+            // Une clé encore valable, ou celle d'un autre, ne se supprime pas.
+            assert !Accounts.delete_key(1, 1)?
             assert Accounts.revoke_key(1, 1)? && !Accounts.revoke_key(1, 1)?
+            assert !Accounts.delete_key(2, 1)?
             assert Accounts.key_owner(key)? == .None
             let keys = Accounts.list_keys(1)?
             assert keys.len() == 1 && keys[0].prefix == key[0..10] && keys[0].last_used_at is .Some(_)
+            assert Accounts.delete_key(1, 1)? && !Accounts.delete_key(1, 1)?
+            assert Accounts.list_keys(1)?.is_empty()
 
             assert Accounts.settings_of(1)? == StoredSettings {}
             Accounts.save_settings(1, .Some("a"), .None, .Some("Sofia"))?

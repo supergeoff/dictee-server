@@ -62,7 +62,11 @@ cookie envoyé : session de Bob, clé révoquée
 <td><date></td>
 <td>jamais</td>
 <td>
+<form class="actions" method="post" action="/keys/2/delete">
+<input type="hidden" name="csrf" value="jeton-csrf-du-banc">
 <span class="badge">révoquée le <date></span>
+<button class="button button-danger button-small" type="submit">Supprimer</button>
+</form>
 </td>
 </tr>
 </tbody>
