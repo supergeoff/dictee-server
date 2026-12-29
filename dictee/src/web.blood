@@ -32,6 +32,7 @@ pub enum Page {
     Logout,
     CreateKey,
     RevokeKey,
+    DeleteKey,
     Settings,
     ResetInstructions,
     Preview,
@@ -61,14 +62,20 @@ pub fn page_of(path: str) -> Option<(Page, str)> {
         "/apple-touch-icon.png" => .Some((.Asset(.TouchIcon), "GET")),
         "/fonts/Figtree-Variable.ttf" => .Some((.Asset(.Font), "GET")),
         "/htmx.min.js" => .Some((.Asset(.Htmx), "GET")),
-        _ => if revoked_key(path) is .Some(_) { .Some((.RevokeKey, "POST")) } else { .None },
+        _ => if key_number(path, "/revoke") is .Some(_) {
+            .Some((.RevokeKey, "POST"))
+        } else if key_number(path, "/delete") is .Some(_) {
+            .Some((.DeleteKey, "POST"))
+        } else {
+            .None
+        },
     }
 }
 
-/// Le numéro de clé, en chiffres, d'un chemin `/keys/<numéro>/revoke`.
-fn revoked_key(path: str) -> Option<str> {
-    if !path.starts_with("/keys/") || !path.ends_with("/revoke") || path.len() <= 13 { return .None }
-    let id: str = path[6..path.len() - 7].clone()
+/// Le numéro de clé, en chiffres, d'un chemin `/keys/<numéro><action>`.
+fn key_number(path: str, action: str) -> Option<str> {
+    if !path.starts_with("/keys/") || !path.ends_with(action) || path.len() <= 6 + action.len() { return .None }
+    let id: str = path[6..path.len() - action.len()].clone()
     for i in 0..id.len() {
         if id.byte(i) < '0' || id.byte(i) > '9' { return .None }
     }
@@ -139,12 +146,22 @@ fn route(mut c: Conn, r: Request, page: Page, settings: Settings, mut session: S
         .RevokeKey => {
             let (user, _fields) = read_post(mut c, r, mut session)?
             // Un numéro trop grand pour la base n'est celui d'aucune clé.
-            let number: Option<i64> = py_int(revoked_key(r.path) ?? "")
+            let number: Option<i64> = py_int(key_number(r.path, "/revoke") ?? "")
             let revoked = match number {
                 .Some(id) => Accounts.revoke_key(user, id)?,
                 .None => false,
             }
             if !revoked { fail denied(404, "Cette clé n'existe pas ou est déjà révoquée.") }
+            redirect(303, "/?saved=1")
+        },
+        .DeleteKey => {
+            let (user, _fields) = read_post(mut c, r, mut session)?
+            let number: Option<i64> = py_int(key_number(r.path, "/delete") ?? "")
+            let deleted = match number {
+                .Some(id) => Accounts.delete_key(user, id)?,
+                .None => false,
+            }
+            if !deleted { fail denied(404, "Cette clé n'existe pas ou n'est pas révoquée.") }
             redirect(303, "/?saved=1")
         },
         .Settings => save_settings(mut c, r, settings, mut session)?,

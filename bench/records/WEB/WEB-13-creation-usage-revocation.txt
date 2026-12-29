@@ -499,7 +499,11 @@ cookie envoyé : session d'Anna, après révocation
 <td><date></td>
 <td><date></td>
 <td>
+<form class="actions" method="post" action="/keys/3/delete">
+<input type="hidden" name="csrf" value="jeton-csrf-du-banc">
 <span class="badge">révoquée le <date></span>
+<button class="button button-danger button-small" type="submit">Supprimer</button>
+</form>
 </td>
 </tr>
 </tbody>

@@ -124,6 +124,8 @@ pub shareable service Accounts {
     fn list_keys(user_id: i64) -> Vec<KeyInfo> fails { StoreError };
     /// Révoque une clé de ce compte ; faux si elle n'existe pas, appartient à un autre ou est déjà révoquée.
     fn revoke_key(user_id: i64, key_id: i64) -> bool fails { StoreError };
+    /// Efface une clé révoquée de ce compte ; faux si elle n'existe pas, appartient à un autre ou n'est pas révoquée.
+    fn delete_key(user_id: i64, key_id: i64) -> bool fails { StoreError };
     fn settings_of(user_id: i64) -> StoredSettings fails { StoreError };
     /// Enregistre les réglages donnés ; ceux qui valent `None` gardent leur valeur.
     fn save_settings(user_id: i64, glossary: Option<str>, instructions: Option<str>, voice: Option<str>)
@@ -221,6 +223,13 @@ select id, label, prefix, created_at, last_used_at, revoked_at from api_keys whe
         let rows = ask(lock, path, """
 update api_keys set revoked_at = ? where id = ? and user_id = ? and revoked_at is null returning id
 """, [text(iso_now()), .Int(key_id), .Int(user_id)])?
+        !rows.is_empty()
+    }
+
+    fn delete_key(user_id: i64, key_id: i64) -> bool fails { StoreError } {
+        let rows = ask(lock, path, """
+delete from api_keys where id = ? and user_id = ? and revoked_at is not null returning id
+""", [.Int(key_id), .Int(user_id)])?
         !rows.is_empty()
     }
 

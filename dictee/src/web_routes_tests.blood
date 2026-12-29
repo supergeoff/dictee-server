@@ -79,7 +79,7 @@ test "aucun POST n'agit sans le jeton de sa propre session" {
             let bob = Accounts.upsert_user("sub-bob", "bob@exemple.test", "Bob")?
             let _ = Accounts.create_key(anna, "banc")?
             let mine = session_of(anna, "sub-anna", "jeton-anna")
-            let targets = ["/keys", "/keys/1/revoke", "/settings", "/settings/reset-instructions", "/logout"]
+            let targets = ["/keys", "/keys/1/revoke", "/keys/1/delete", "/settings", "/settings/reset-instructions", "/logout"]
             for target in targets {
                 assert page_of(target) is .Some(found) && found.1 == "POST"
                 for body in ["label=x&glossary=x", "label=x&csrf=jeton-bob", "label=x&csrf=", "label=x&csrf=jeton-ann"] {
@@ -102,8 +102,14 @@ test "aucun POST n'agit sans le jeton de sa propre session" {
             // Avec son propre jeton, la clé d'un autre reste intouchable.
             let other = session_of(bob, "sub-bob", "jeton-bob")
             assert ask_site("POST", "/keys/1/revoke", form_headers(other), "csrf=jeton-bob")?.status == 404
+            assert ask_site("POST", "/keys/1/delete", form_headers(mine), "csrf=jeton-anna")?.status == 404
+            assert Accounts.list_keys(anna)?.len() == 1
             let revoked = ask_site("POST", "/keys/1/revoke", form_headers(mine), "csrf=jeton-anna")?
             assert revoked.status == 303 && (revoked.header("location") ?? "") == "/?saved=1"
+            assert ask_site("POST", "/keys/1/delete", form_headers(other), "csrf=jeton-bob")?.status == 404
+            let deleted = ask_site("POST", "/keys/1/delete", form_headers(mine), "csrf=jeton-anna")?
+            assert deleted.status == 303 && (deleted.header("location") ?? "") == "/?saved=1"
+            assert Accounts.list_keys(anna)?.is_empty()
         }
     }
 }
