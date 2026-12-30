@@ -1,0 +1,394 @@
+/// Le modèle de la file des audios longs : la règle, pas le code. Il est exploré en entier, puis cassé à dessein.
+///
+/// Les longs sont `0` et `1`, des tâches, et `2`, le flux. La courte ne prend aucune place. La limite est de deux places,
+/// plus celles des reprises. `line` est la ligne des tours et `asked` un fantôme qui garde l'ordre des demandes de tour ;
+/// `reserved` ne sert qu'à la variante qui range par réservation. `given` compte les places rendues par long.
+namespace dictee
+
+@derive(Eq, Hash, Copy)
+enum QmPhase { Absent, Decoding, InLine, Passing, Done, Refused }
+
+@derive(Eq, Hash, Copy)
+enum QmShort { Absent, Waiting, Passing, Done }
+
+/// Jusqu'à trois identifiants, `0` pour une case vide et `i + 1` pour le long `i`.
+@derive(Eq, Hash, Copy)
+struct QmOrder { a: u8, b: u8, c: u8 }
+
+@derive(Eq, Hash, Copy)
+struct QmLong { phase: QmPhase, held: bool, given: u8, resumed: bool }
+
+@derive(Eq, Hash, Copy)
+struct QmState { l0: QmLong, l1: QmLong, f: QmLong, short: QmShort, line: QmOrder, asked: QmOrder, reserved: QmOrder }
+
+@derive(Eq, Hash, Copy)
+enum QmAct {
+    Reserve(u8), Ask(u8), Pass(u8), Finish(u8), DecodeFail(u8), CancelQueued(u8), CancelPassing(u8), Depart(u8),
+    Resume(u8), Again(u8), ShortArrive, ShortStart, ShortFinish,
+}
+
+/// Les variantes fautives.
+@derive(Eq, Copy)
+enum QmBug { None, KeptOnCancel, KeptOnDepart, KeptOnDecodeFail, DoubleFree, ByReservation, TwoPass, NoLimit, ShortQueued }
+
+@derive(Copy)
+struct QmModel {
+    tasks: u8
+    flux: bool
+    short: bool
+    bug: QmBug
+    /// La limite de places, hors reprises ; `conform` la réduit à une pour atteindre le refus avec deux longs.
+    limit: u8 = 2
+    /// Les règles de sûreté sont vérifiées ; la vivacité de la variante fautive les désactive.
+    safety: bool = true
+}
+
+fn qm_full(bug: QmBug) -> QmModel {
+    QmModel { tasks: 2, flux: true, short: true, bug }
+}
+
+fn qm_blank_long() -> QmLong {
+    QmLong { phase: .Absent, held: false, given: 0, resumed: false }
+}
+
+fn qm_no_order() -> QmOrder { QmOrder { a: 0, b: 0, c: 0 } }
+
+fn qm_blank() -> QmState {
+    QmState {
+        l0: qm_blank_long(), l1: qm_blank_long(), f: qm_blank_long(), short: .Absent, line: qm_no_order(),
+        asked: qm_no_order(), reserved: qm_no_order(),
+    }
+}
+
+fn qm_get(s: QmState, i: u8) -> QmLong {
+    if i == 0 { s.l0 } else if i == 1 { s.l1 } else { s.f }
+}
+
+fn qm_put(mut s: QmState, i: u8, l: QmLong) {
+    if i == 0 { s.l0 = l } else if i == 1 { s.l1 = l } else { s.f = l }
+}
+
+fn qm_exists(m: QmModel, i: u8) -> bool {
+    if i == 2 { m.flux } else { i < m.tasks }
+}
+
+fn qm_push(o: QmOrder, v: u8) -> QmOrder {
+    if o.a == v || o.b == v || o.c == v { return o }
+    if o.a == 0 { QmOrder { a: v, b: 0, c: 0 } }
+    else if o.b == 0 { QmOrder { a: o.a, b: v, c: 0 } }
+    else { QmOrder { a: o.a, b: o.b, c: v } }
+}
+
+fn qm_drop(o: QmOrder, v: u8) -> QmOrder {
+    let out = qm_no_order()
+    for x in [o.a, o.b, o.c] {
+        if x != 0 && x != v { out = qm_push(out, x) }
+    }
+    out
+}
+
+/// La ligne rangée dans l'ordre des réservations.
+fn qm_by_reservation(line: QmOrder, reserved: QmOrder, v: u8) -> QmOrder {
+    let wanted = qm_push(line, v)
+    let out = qm_no_order()
+    for x in [reserved.a, reserved.b, reserved.c] {
+        if x != 0 && (wanted.a == x || wanted.b == x || wanted.c == x) { out = qm_push(out, x) }
+    }
+    out
+}
+
+fn qm_held(s: QmState) -> u8 {
+    (if s.l0.held { 1u8 } else { 0u8 }) + (if s.l1.held { 1u8 } else { 0u8 }) + (if s.f.held { 1u8 } else { 0u8 })
+}
+
+/// Le long `i` finit et rend sa place, sauf si `kept`, qui la garde dans la ligne.
+fn qm_leave(mut s: QmState, i: u8, kept: bool) {
+    let l = qm_get(s, i)
+    qm_put(mut s, i, QmLong {
+        phase: .Done, held: kept, given: if kept || !l.held { l.given } else { l.given + 1 }, resumed: l.resumed,
+    })
+    s.asked = qm_drop(s.asked, i + 1)
+    s.reserved = qm_drop(s.reserved, i + 1)
+    if !kept { s.line = qm_drop(s.line, i + 1) }
+}
+
+fn qm_passing(s: QmState) -> bool {
+    s.l0.phase == .Passing || s.l1.phase == .Passing || s.f.phase == .Passing
+}
+
+fn qm_next(m: QmModel, s: QmState, a: QmAct) -> Option<QmState> {
+    let n = qm_blank()
+    n = s
+    match a {
+        .ShortArrive => if m.short && s.short == .Absent {
+            n.short = .Waiting
+            return .Some(n)
+        },
+        .ShortStart => if s.short == .Waiting && (m.bug != .ShortQueued || (s.line.a == 0 && !qm_passing(s))) {
+            n.short = .Passing
+            return .Some(n)
+        },
+        .ShortFinish => if s.short == .Passing {
+            n.short = .Done
+            return .Some(n)
+        },
+        .Reserve(i) => if qm_exists(m, i) && qm_get(s, i).phase == .Absent {
+            if qm_held(s) >= m.limit && m.bug != .NoLimit {
+                qm_put(mut n, i, QmLong { phase: .Refused, held: false, given: 0, resumed: false })
+            } else {
+                qm_put(mut n, i, QmLong { phase: .Decoding, held: true, given: 0, resumed: false })
+                if m.bug == .ByReservation { n.reserved = qm_push(s.reserved, i + 1) }
+            }
+            return .Some(n)
+        },
+        .Resume(i) => if i < 2 && qm_exists(m, i) && qm_get(s, i).phase == .Absent {
+            qm_put(mut n, i, QmLong { phase: .InLine, held: true, given: 0, resumed: true })
+            if m.bug == .ByReservation { n.reserved = qm_push(s.reserved, i + 1) }
+            n.line = qm_push(s.line, i + 1)
+            n.asked = qm_push(s.asked, i + 1)
+            return .Some(n)
+        },
+        .Ask(i) => if qm_exists(m, i) && qm_get(s, i).phase == .Decoding {
+            let l = qm_get(s, i)
+            qm_put(mut n, i, QmLong { phase: .InLine, held: l.held, given: l.given, resumed: l.resumed })
+            n.line = if m.bug == .ByReservation { qm_by_reservation(s.line, s.reserved, i + 1) } else { qm_push(s.line, i + 1) }
+            n.asked = qm_push(s.asked, i + 1)
+            return .Some(n)
+        },
+        .Pass(i) => if qm_exists(m, i) && qm_get(s, i).phase == .InLine
+            && ((s.line.a == i + 1 && !qm_passing(s)) || (m.bug == .TwoPass && qm_passing(s) && s.line.b == i + 1)) {
+            let l = qm_get(s, i)
+            qm_put(mut n, i, QmLong { phase: .Passing, held: l.held, given: l.given, resumed: l.resumed })
+            return .Some(n)
+        },
+        .Finish(i) => if qm_exists(m, i) && qm_get(s, i).phase == .Passing {
+            qm_leave(mut n, i, false)
+            return .Some(n)
+        },
+        .DecodeFail(i) => if qm_exists(m, i) && qm_get(s, i).phase == .Decoding {
+            qm_leave(mut n, i, m.bug == .KeptOnDecodeFail)
+            return .Some(n)
+        },
+        .CancelQueued(i) => if i < 2 && qm_exists(m, i) && qm_get(s, i).phase == .InLine {
+            qm_leave(mut n, i, m.bug == .KeptOnCancel)
+            return .Some(n)
+        },
+        .CancelPassing(i) => if i < 2 && qm_exists(m, i) && qm_get(s, i).phase == .Passing {
+            qm_leave(mut n, i, m.bug == .KeptOnCancel)
+            return .Some(n)
+        },
+        .Depart(i) => if i == 2 && m.flux {
+            let p = s.f.phase
+            if p == .Decoding || p == .InLine || p == .Passing {
+                qm_leave(mut n, i, m.bug == .KeptOnDepart)
+                return .Some(n)
+            }
+        },
+        // Rendre une seconde fois : sans effet, sauf dans la variante qui libère la place d'un autre.
+        .Again(i) => if qm_exists(m, i) && qm_get(s, i).phase == .Done {
+            if m.bug == .DoubleFree {
+                for j in [0u8, 1u8, 2u8] {
+                    let other = qm_get(s, j)
+                    if j != i && other.held && other.phase != .Done {
+                        qm_put(mut n, j, QmLong { phase: other.phase, held: false, given: other.given + 1, resumed: other.resumed })
+                        n.line = qm_drop(s.line, j + 1)
+                        break
+                    }
+                }
+            }
+            return .Some(n)
+        },
+    }
+    .None
+}
+
+fn qm_acts(m: QmModel, s: QmState, mut out: Vec<QmAct>) {
+    for i in [0u8, 1u8, 2u8] {
+        for a in [
+            QmAct.Reserve(i), .Ask(i), .Pass(i), .Finish(i), .DecodeFail(i), .CancelQueued(i), .CancelPassing(i),
+            .Depart(i), .Resume(i), .Again(i),
+        ] {
+            if qm_next(m, s, a) is .Some(_) { out.push(a) }
+        }
+    }
+    for a in [QmAct.ShortArrive, .ShortStart, .ShortFinish] {
+        if qm_next(m, s, a) is .Some(_) { out.push(a) }
+    }
+}
+
+fn qm_broke(mut broken: Vec<verify.FailureId>, op: str, what: str) {
+    broken.push(verify.FailureId.invariant(op, verify.FailureKind.Custom(what.clone())))
+}
+
+impl verify.Model<QmState, QmAct> for QmModel {
+    fn init(_m: Self, mut out: Vec<QmState>) { out.push(qm_blank()) }
+    fn actions(m: Self, s: QmState, mut out: Vec<QmAct>) { qm_acts(m, s, mut out) }
+    fn step(m: Self, s: QmState, a: QmAct) -> Option<QmState> { qm_next(m, s, a) }
+    fn check(m: Self, s: QmState, mut broken: Vec<verify.FailureId>) {
+        if !m.safety { return }
+        let running = (if s.l0.phase == .Passing { 1u8 } else { 0u8 }) + (if s.l1.phase == .Passing { 1u8 } else { 0u8 })
+            + (if s.f.phase == .Passing { 1u8 } else { 0u8 })
+        if running > 1 { qm_broke(mut broken, "un-seul-long", "deux-longs") }
+        let own = 0u8
+        for i in [0u8, 1u8, 2u8] {
+            let l = qm_get(s, i)
+            if l.phase == .Passing {
+                // Règle 2 : celui qui a le tour est le plus ancien demandeur.
+                if s.asked.a != i + 1 { qm_broke(mut broken, "ordre", "depassement") }
+            }
+            if l.held && !l.resumed { own += 1 }
+            // Règle 3 : une place tant que le long vit, rendue une fois quand il est fini.
+            let live = l.phase == .Decoding || l.phase == .InLine || l.phase == .Passing
+            if live && !l.held { qm_broke(mut broken, "place-tenue", "perdue") }
+            if l.phase == .Done && (l.held || l.given != 1) { qm_broke(mut broken, "place-rendue", "pas-une-fois") }
+            if (l.phase == .Absent || l.phase == .Refused) && (l.held || l.given != 0) {
+                qm_broke(mut broken, "place-rendue", "jamais-prise")
+            }
+        }
+        if own > m.limit { qm_broke(mut broken, "limite", "depassee") }
+        if s.short == .Waiting && qm_next(m, s, .ShortStart) is .None { qm_broke(mut broken, "courte", "attend") }
+    }
+}
+
+fn qm_name(a: QmAct) -> str {
+    match a {
+        .Reserve(i) => "reserve-$i",
+        .Ask(i) => "demande-$i",
+        .Pass(i) => "passe-$i",
+        .Finish(i) => "finit-$i",
+        .DecodeFail(i) => "echec-decodage-$i",
+        .CancelQueued(i) => "annule-en-file-$i",
+        .CancelPassing(i) => "annule-au-passage-$i",
+        .Depart(i) => "depart-client-$i",
+        .Resume(i) => "reprise-$i",
+        .Again(i) => "rend-encore-$i",
+        .ShortArrive => "courte-arrive",
+        .ShortStart => "courte-part",
+        .ShortFinish => "courte-finit",
+    }
+}
+
+impl verify.Named<QmAct> for QmModel {
+    fn action_name(_m: Self, a: QmAct) -> str { qm_name(a) }
+}
+
+fn qm_proof(m: QmModel) -> verify.Proof<QmAct> {
+    verify.spec<QmModel, QmState, QmAct>(m).try_explore(.{ name: "file" }).verdict
+}
+
+test "le modèle de la file est prouvé avec deux tâches longues, un flux et une courte" {
+    match qm_proof(qm_full(.None)) {
+        verify.Proof.Proved { stats: .Graph { states, edges, depth, .. } } => {
+            assert states == 1640 && edges == 8306 && depth == 11
+        },
+        _ => assert false,
+    }
+}
+
+fn qm_broken(bug: QmBug, name: str, op: str, what: str) -> verify.BreakVerdict {
+    verify.breaks(name, qm_proof(qm_full(bug)), op: .Some(op.clone()), kind: .Some(verify.FailureKind.Custom(what.clone())))
+}
+
+test "chaque règle de la file a une variante fautive détectée" {
+    verify.assert_all_break([
+        qm_broken(.KeptOnCancel, "l'annulation garde la place", "place-rendue", "pas-une-fois"),
+        qm_broken(.KeptOnDepart, "le départ du client garde la place", "place-rendue", "pas-une-fois"),
+        qm_broken(.KeptOnDecodeFail, "l'échec du décodage garde la place", "place-rendue", "pas-une-fois"),
+        qm_broken(.DoubleFree, "rendre deux fois libère la place d'un autre", "place-tenue", "perdue"),
+        qm_broken(.ByReservation, "la ligne suit les réservations", "ordre", "depassement"),
+        qm_broken(.TwoPass, "le tour est ignoré", "un-seul-long", "deux-longs"),
+        qm_broken(.NoLimit, "la limite est ignorée", "limite", "depassee"),
+        qm_broken(.ShortQueued, "la courte attend les longues", "courte", "attend"),
+    ])
+}
+
+@derive(Eq, Copy)
+enum QmPred { Waits0, Waits1, Waits2, Served0, Served1, Served2 }
+
+@derive(Eq, Copy)
+enum QmLaw { Pass0, Pass1, Pass2, End0, End1, End2 }
+
+fn qm_waits(s: QmState, i: u8) -> bool { qm_get(s, i).phase == .InLine }
+
+/// Servi, annulé ou parti : le long a le tour ou il est fini.
+fn qm_served(s: QmState, i: u8) -> bool { qm_get(s, i).phase == .Passing || qm_get(s, i).phase == .Done }
+
+impl verify.Temporal<QmState, QmAct, QmPred, QmLaw> for QmModel {
+    fn holds(_m: Self, p: QmPred, s: QmState) -> bool {
+        match p {
+            .Waits0 => qm_waits(s, 0),
+            .Waits1 => qm_waits(s, 1),
+            .Waits2 => qm_waits(s, 2),
+            .Served0 => qm_served(s, 0),
+            .Served1 => qm_served(s, 1),
+            .Served2 => qm_served(s, 2),
+        }
+    }
+    fn law(_m: Self, a: QmAct) -> Option<QmLaw> {
+        match a {
+            .Pass(i) => .Some(if i == 0 { .Pass0 } else if i == 1 { .Pass1 } else { .Pass2 }),
+            .Finish(i) => .Some(if i == 0 { .End0 } else if i == 1 { .End1 } else { .End2 }),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: QmLaw) -> u8 {
+        match law { .Pass0 => 0, .Pass1 => 1, .Pass2 => 2, .End0 => 3, .End1 => 4, .End2 => 5 }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<QmPred>>, mut fair: Vec<verify.Fairness<QmLaw>>) {
+        props.push(verify.Property.LeadsTo { trigger: QmPred.Waits0, response: QmPred.Served0 })
+        props.push(verify.Property.LeadsTo { trigger: QmPred.Waits1, response: QmPred.Served1 })
+        props.push(verify.Property.LeadsTo { trigger: QmPred.Waits2, response: QmPred.Served2 })
+        // Équité faible seulement : celui qui a le tour finit par passer, et tout passage finit. Aucune équité ne porte sur
+        // les arrivées, les reprises, les annulations ni les départs.
+        for law in [QmLaw.Pass0, .Pass1, .Pass2, .End0, .End1, .End2] { fair.push(verify.Fairness.Weak { law }) }
+    }
+}
+
+test "un long dans la ligne finit par passer, être annulé ou partir" {
+    let sp = verify.spec<QmModel, QmState, QmAct>(qm_full(.None))
+    let found = sp.try_explore(.{ name: "file" })
+    assert found.verdict is .Proved { .. }
+    assert sp.try_liveness(found.space, .{ name: "file" }) is .Proved { .. }
+}
+
+test "une place perdue par une annulation bloque la file" {
+    let m = QmModel { tasks: 2, flux: true, short: false, bug: .KeptOnCancel, safety: false }
+    let sp = verify.spec<QmModel, QmState, QmAct>(m)
+    let found = sp.try_explore(.{ name: "file" })
+    assert found.verdict is .Proved { .. }
+    assert sp.try_liveness(found.space, .{ name: "file" }) is .Violated { .. }
+}
+
+fn qm_reach(mut rt: verify.ReachTracker, s: QmState, a: QmAct, n: QmState) {
+    let _ = rt.sometimes("refus", a is .Reserve(_) && n.l0.phase == .Refused)
+    let _ = rt.sometimes("flux derrière une longue", a is .Ask(2) && s.line.a == 1)
+    let _ = rt.sometimes("annulation en file", a is .CancelQueued(_))
+    let _ = rt.sometimes("annulation au passage", a is .CancelPassing(_))
+    let _ = rt.sometimes("départ au décodage", a is .Depart(_) && s.f.phase == .Decoding)
+    let _ = rt.sometimes("départ dans la ligne", a is .Depart(_) && s.f.phase == .InLine)
+    let _ = rt.sometimes("départ au passage", a is .Depart(_) && s.f.phase == .Passing)
+    let _ = rt.sometimes("reprise au-delà de la limite", a is .Resume(_) && qm_held(n) == 3)
+    let _ = rt.sometimes("rendre deux fois", a is .Again(_) && qm_held(s) > 0 && n == s)
+    let _ = rt.sometimes("courte pendant une longue", a is .ShortStart && qm_passing(s) && s.line.b != 0)
+}
+
+test "les situations importantes de la file sont atteintes" {
+    let m = qm_full(.None)
+    let rt = verify.ReachTracker.new()
+    for name in [
+        "refus", "flux derrière une longue", "annulation en file", "annulation au passage", "départ au décodage",
+        "départ dans la ligne", "départ au passage", "reprise au-delà de la limite", "rendre deux fois",
+        "courte pendant une longue",
+    ] { rt.expect(.Sometimes, name) }
+    let found = verify.spec<QmModel, QmState, QmAct>(m).try_explore(.{ name: "file" })
+    let acts: Vec<QmAct> = []
+    for i in 0..found.space.states_len() {
+        let .Some(s) = found.space.get_cloned(i) else { continue }
+        acts.clear()
+        qm_acts(m, s, mut acts)
+        for a in acts {
+            if qm_next(m, s, a) is .Some(n) { qm_reach(mut rt, s, a, n) }
+        }
+    }
+    rt.assert_all()
+}

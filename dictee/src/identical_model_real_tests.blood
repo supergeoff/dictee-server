@@ -1,0 +1,431 @@
+/// Le lien entre le modèle des envois identiques et le vrai code, puis les courses réelles.
+///
+/// Passent par le vrai code : la recherche (`Runner.identical`), la création (`Tasks.create`), le départ, la fin, l'échec
+/// et l'annulation (`Tasks.start`, `complete`, `mark_failed`, `cancel`). L'expiration est une date de fin déjà passée,
+/// écrite à la fin de la tâche quand le chemin l'expire plus loin. Dans chaque état atteint, la recherche réelle de chaque
+/// envoi possible est comparée à celle du modèle. Chaque chemin porte sur une empreinte d'audio neuve.
+namespace dictee
+
+/// Les réglages d'un envoi. Le moteur n'en fait pas partie : deux envois qui ne diffèrent que par le moteur partagent la
+/// même empreinte, et changer de moteur ne sépare donc pas les tâches.
+fn ir_params(setting: u8) -> TaskParams {
+    if setting == 0 {
+        TaskParams { language: "fr", mode: .Raw, glossary: [], instructions: .None }
+    } else {
+        TaskParams { language: "fr", mode: .Clean, glossary: [], instructions: .Some("Sois bref.") }
+    }
+}
+
+fn ir_owner(owner: u8) -> Option<i64> { if owner == 0 { .None } else { .Some(owner.to_i64()) } }
+
+fn ir_create(id: str, sha: str, who: u8, created: i64) -> Task needs { Tasks } fails { StoreError } {
+    Tasks.create(NewTask {
+        id: id.clone(), owner: ir_owner(who / 2), model: "dictee", params: ir_params(who % 2),
+        response_format: "json", granularities: [], upload_sha256: sha.clone(), duration: 1.0,
+    }, created)?
+}
+
+/// Ce que le test garde : les envois, et les identifiants des deux tâches.
+@derive(Copy)
+struct IrHand { s0: ImSend = .Idle, s1: ImSend = .Idle, made: u8 = 0 }
+
+fn ir_id(run: u64, k: u8) -> str { "i$run-$k" }
+
+fn ir_search(r: Runner, run: u64, who: u8) -> Option<u8>
+    needs { Tasks, std.sys.Clock, std.tasks.Tasks } fails { StoreError } {
+    let found = r.identical(ir_owner(who / 2), "s$run", ir_params(who % 2))?
+    match found {
+        .Some(t) => .Some(if t.id == ir_id(run, 0) { 0u8 } else { 1u8 }),
+        .None => .None,
+    }
+}
+
+fn ir_expired_later(path: Vec<ImAct>, at: u64, k: u8) -> bool {
+    for i in at..path.len() {
+        if path[i] is .Expire(x) {
+            if x == k { return true }
+        }
+    }
+    false
+}
+
+fn ir_do(r: Runner, path: Vec<ImAct>, at: u64, run: u64, mut h: IrHand) needs { TaskWorld } fails { StoreError } {
+    let now = now_unix()
+    match path[at] {
+        .Search(e, who) => {
+            let got: ImSend = match ir_search(r, run, who)? {
+                .Some(k) => .Joined(k),
+                .None => .Missed(who),
+            }
+            if e == 0 { h.s0 = got } else { h.s1 = got }
+        },
+        .Create(e) => {
+            let sent: ImSend = if e == 0 { h.s0 } else { h.s1 }
+            if sent is .Missed(who) {
+                let k = h.made
+                let _ = ir_create(ir_id(run, k), "s$run", who, 1000 + k.to_i64())?
+                h.made += 1
+                if e == 0 { h.s0 = .Created(k) } else { h.s1 = .Created(k) }
+            }
+        },
+        .Make(who) => {
+            let _ = ir_create(ir_id(run, h.made), "s$run", who, 1000 + h.made.to_i64())?
+            h.made += 1
+        },
+        .Start(k) => { let _ = Tasks.start(ir_id(run, k), now)? },
+        .Finish(k) | .Fall(k) => {
+            let found = Tasks.find(ir_id(run, k))?
+            let clean_mode = match found {
+                .Some(t) => t.params.mode == .Clean,
+                .None => false,
+            }
+            let decision: Option<str> = if path[at] is .Fall(_) {
+                .Some("llm_error")
+            } else if clean_mode {
+                .Some("cleaned")
+            } else {
+                .None
+            }
+            let until = if ir_expired_later(path, at, k) { now - 1 } else { now + 86400 }
+            let _ = Tasks.complete(ir_id(run, k), TaskResult {
+                text: "a", words: [], segments: .None, duration: 1.0, language: "fr", decision,
+            }, now, until)?
+        },
+        .Fail(k) => { let _ = Tasks.mark_failed(ir_id(run, k), "engine_failed", "x", now, now + 86400)? },
+        .Cancel(k) => { let _ = Tasks.cancel(ir_id(run, k), now, now + 86400)? },
+        // La date de fin a été écrite à la fin de la tâche.
+        .Expire(_) => {},
+    }
+}
+
+fn ir_look_task(run: u64, k: u8) -> (ImTask, i64) needs { Tasks, std.sys.Clock } fails { StoreError } {
+    let found = Tasks.find(ir_id(run, k))?
+    let .Some(t) = move found else { return (im_blank_task(), 0) }
+    let expired = match t.expires_at {
+        .Some(at) => at <= now_unix(),
+        .None => false,
+    }
+    let status: ImStatus = match t.status {
+        .Queued => .Queued,
+        .InProgress => .Running,
+        .Failed => .Failed,
+        .Cancelled => .Cancelled,
+        .Completed => {
+            let fell = match t.result {
+                .Some(result) => match result.decision {
+                    .Some(d) => d == "llm_error",
+                    .None => false,
+                },
+                .None => false,
+            }
+            if expired { .Expired } else if fell { .Fallback } else { .Done }
+        },
+    }
+    let owner: u8 = match t.owner {
+        .Some(n) => n.to_u8(),
+        .None => 0,
+    }
+    (ImTask { status, owner, setting: if t.params.mode == .Clean { 1 } else { 0 } }, t.created_at)
+}
+
+fn ir_run(r: Runner, m: ImModel, path: Vec<ImAct>, run: u64) -> ImState
+    needs { TaskWorld, std.test.Asserts } fails { StoreError } {
+    let h = IrHand {}
+    for at in 0..path.len() { ir_do(r, path, at, run, mut h)? }
+    let (t0, made0) = ir_look_task(run, 0)?
+    let (t1, made1) = ir_look_task(run, 1)?
+    let seen = ImState { t0, t1, s0: h.s0, s1: h.s1, newest: if made1 > made0 { 1 } else { 0 } }
+    let whos: Vec<u8> = []
+    im_whos(m, mut whos)
+    for who in whos { assert ir_search(r, run, who)? == im_find(m, seen, who) }
+    seen
+}
+
+fn ir_name(path: Vec<ImAct>) -> str {
+    let name = ""
+    for a in path { name = "$name/${im_name(a)}" }
+    name
+}
+
+struct IrSut { table: Map<str, ImState>, path: str, seen: ImState }
+
+impl verify.Sut<ImState, ImAct> for IrSut {
+    fn reset(mut sut: Self) {
+        sut.path = ""
+        if sut.table.lookup("") is .Some(s) { sut.seen = s }
+    }
+    fn apply(mut sut: Self, a: ImAct) fails { verify.Refused } {
+        sut.path = "${sut.path}/${im_name(a)}"
+        let .Some(s) = sut.table.lookup(sut.path) else { fail verify.Refused {} }
+        sut.seen = s
+    }
+    fn observe(sut: Self) -> ImState { sut.seen }
+}
+
+fn ir_conform(settings: Settings, m: ImModel) -> (u64, u64) needs { TaskWorld, std.test.Asserts } fails { StoreError } {
+    let r = Runner.new(settings, rn_tuning())
+    defer r.close()
+    let table = Map.new<str, ImState>()
+    let states: Vec<ImState> = [im_blank()]
+    let paths: Vec<Vec<ImAct>> = [[]]
+    let seen = Set.new<ImState>()
+    let _ = seen.insert(im_blank())
+    table.insert("", ir_run(r, m, [], 0)?)
+    let runs: u64 = 1
+    let at: u64 = 0
+    while at < states.len() {
+        let s = states[at]
+        let offered: Vec<ImAct> = []
+        im_acts(m, s, mut offered)
+        for a in offered {
+            let longer = paths[at].clone()
+            longer.push(a)
+            table.insert(ir_name(longer), ir_run(r, m, longer, runs)?)
+            runs += 1
+            if im_next(m, s, a) is .Some(after) {
+                if seen.insert(after) {
+                    states.push(after)
+                    paths.push(longer.clone())
+                }
+            }
+        }
+        at += 1
+    }
+    let sp = verify.spec<ImModel, ImState, ImAct>(m)
+    let found = sp.try_explore(.{ name: "conform" })
+    assert found.verdict is .Proved { .. }
+    let sut = IrSut { table, path: "", seen: im_blank() }
+    sp.conform(found.space, mut sut, .{ name: "conform" })
+    (found.space.states_len(), runs)
+}
+
+test "la vraie recherche suit le modèle : avec reformulation, la première tâche d'un compte" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-envois")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let (states, runs) = ir_conform(settings, ImModel { bug: .None, owners: 2, settings: 1, senders: false, direct: true, first: 3 })?
+            assert states == 106 && runs == 248
+        }
+    }
+}
+
+test "la vraie recherche suit le modèle : avec reformulation, la première tâche de l'inconnu" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-envois")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let (states, runs) = ir_conform(settings, ImModel { bug: .None, owners: 2, settings: 1, senders: false, direct: true, first: 1 })?
+            assert states == 106 && runs == 248
+        }
+    }
+}
+
+test "la vraie recherche suit le modèle : un compte, la première tâche en texte brut" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-envois")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let (states, runs) = ir_conform(settings, ImModel { bug: .None, owners: 1, senders: false, direct: true, first: 2 })?
+            assert states == 85 && runs == 182
+        }
+    }
+}
+
+test "la vraie recherche suit le modèle : un compte, la première tâche reformulée" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-envois")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let (states, runs) = ir_conform(settings, ImModel { bug: .None, owners: 1, senders: false, direct: true, first: 3 })?
+            assert states == 99 && runs == 226
+        }
+    }
+}
+
+test "la vraie recherche suit le modèle : deux envois qui cherchent puis créent" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-envois")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let (states, runs) = ir_conform(settings, ImModel { bug: .None, owners: 1, settings: 1 })?
+            assert states == 144 && runs == 309
+        }
+    }
+}
+
+test "chaque champ des réglages change l'empreinte" {
+    let base = TaskParams { language: "fr", mode: .Clean, glossary: [], instructions: .Some("a") }
+    let others = [
+        TaskParams { language: "en", mode: .Clean, glossary: [], instructions: .Some("a") },
+        TaskParams { language: "fr", mode: .Raw, glossary: [], instructions: .Some("a") },
+        TaskParams { language: "fr", mode: .Clean, glossary: [GlossaryEntry { term: "x" }], instructions: .Some("a") },
+        TaskParams {
+            language: "fr", mode: .Clean, glossary: [GlossaryEntry { term: "x", heard_as: ["y"] }],
+            instructions: .Some("a"),
+        },
+        TaskParams { language: "fr", mode: .Clean, glossary: [], instructions: .Some("b") },
+        TaskParams { language: "fr", mode: .Clean, glossary: [], instructions: .None },
+    ]
+    let digests = Set.new<str>()
+    assert digests.insert(base.digest())
+    // Le moteur n'est pas un champ de `TaskParams` : il ne fait pas partie de l'empreinte.
+    for other in others { assert digests.insert(other.digest()) }
+}
+
+test "concurrence : deux envois qui cherchent avant que l'un crée font deux tâches" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-envois")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            let gate = std.sync.Atomic.new(0u64)
+            let missed = std.sync.Atomic.new(0u64)
+            let _ = std.tasks.run_workers(2) { i =>
+                let done: Option<()> = try {
+                    let found = r.identical(.Some(1), "s", ir_params(0))?
+                    if found is .None { let _ = missed.fetch_add(1, .AcqRel) }
+                    let _ = gate.fetch_add(1, .AcqRel)
+                    while gate.load(.Acquire) < 2 { rn_pause(1) }
+                    let _ = ir_create("c$i", "s", 2, 1000 + i.to_i64())?
+                }
+                if done is .None { let _ = missed.fetch_add(100, .AcqRel) }
+            }
+            assert missed.load(.Acquire) == 2 && tr_count() == 2
+            let joined = r.identical(.Some(1), "s", ir_params(0))?
+            assert joined is .Some(_)
+            if joined is .Some(t) { assert t.id == "c1" }
+            let _ = std.sync.Atomic.into_inner(move gate)
+            let _ = std.sync.Atomic.into_inner(move missed)
+        }
+    }
+}
+
+/// Envoie une requête au chemin donné et rend « statut corps ». L'audio d'une seconde porte partout l'octet `sample`.
+fn ir_post(port: u16, path: str, sample: u8, fields: Vec<(str, str)>) -> str needs { World } {
+    let body = std.bytes.Bytes.new()
+    for f in fields {
+        body.push_str("--b\r\ncontent-disposition: form-data; name=\"${f.0}\"\r\n\r\n${f.1}\r\n")
+    }
+    body.push_str("--b\r\ncontent-disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n")
+    body.push_bytes(wav_header(32000).view_of())
+    for _ in 0..32000 { body.push_byte(sample) }
+    body.push_str("\r\n--b--\r\n")
+    let got: Option<Answer> = try exchange(Call {
+        method: "POST",
+        url: "http://127.0.0.1:$port$path",
+        headers: [("authorization", "Bearer x"), ("content-type", "multipart/form-data; boundary=b")],
+        body: [.Bytes(std.bytes.Bytes.into_vec(move body))],
+        idle_s: .Some(20.0),
+    })
+    match got {
+        .Some(a) => "${a.status} ${std.text.from_utf8_lossy(a.body)}",
+        .None => "no answer",
+    }
+}
+
+/// L'identifiant de tâche d'une réponse, ou un texte vide.
+fn ir_task_id(answer: str) -> str {
+    let at = answer.find("trn_") ?? answer.len()
+    if at == answer.len() { return "" }
+    answer[at..at + 30].clone()
+}
+
+test "concurrence : par la vraie route, deux envois identiques simultanés font une ou deux tâches, et deux au moins une fois" {
+    provide { TrHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-envois")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide {
+            Store.File(settings.db_path), RnFake, WebCache.Memory,
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+        } {
+            let any: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(2130706433), port: 0 }
+            let listener = std.sys.Net.listen(any, .{ backlog: 8 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port: u16 = std.sys.Net.local_port(listener) ?? 0
+            let app = App.new(settings, dir.path(), rn_tuning())
+            // Le lanceur ne sert pas : les tâches restent en file, donc rejoignables.
+            let twice = false
+            for round in 0u8..10u8 {
+                let before = tr_count()
+                let first = ""
+                let second = ""
+                scope {
+                    let serving0 = fork { tr_serve_one(listener, app) }
+                    let serving1 = fork { tr_serve_one(listener, app) }
+                    let client = fork { ir_post(port, "/v1/audio/transcriptions", round, [("background", "true")]) }
+                    second = ir_post(port, "/v1/audio/transcriptions", round, [("background", "true")])
+                    first = std.tasks.Task.join_ok(move client)
+                    std.tasks.Task.join_ok(move serving0)
+                    std.tasks.Task.join_ok(move serving1)
+                }
+                assert first.starts_with("200 ") && second.starts_with("200 ")
+                let made = tr_count() - before
+                assert made == 1 || made == 2
+                assert (ir_task_id(first) == ir_task_id(second)) == (made == 1)
+                if made == 2 {
+                    twice = true
+                    break
+                }
+            }
+            assert twice
+            app.close()
+        }
+    }
+}
+
+test "concurrence : par la vraie route, annuler la tâche partagée répond 409 à l'envoi qui attend" {
+    provide { TrHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-envois")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide {
+            Store.File(settings.db_path), RnFake, WebCache.Memory,
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+        } {
+            let any: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(2130706433), port: 0 }
+            let listener = std.sys.Net.listen(any, .{ backlog: 8 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port: u16 = std.sys.Net.local_port(listener) ?? 0
+            let app = App.new(settings, dir.path(), rn_tuning())
+            RnControl.hold(true)
+            scope {
+                let working = fork { app.runner.serve() }
+                let waited = ""
+                let joined = ""
+                let cancelled = ""
+                scope {
+                    let serving0 = fork { tr_serve_one(listener, app) }
+                    let serving1 = fork { tr_serve_one(listener, app) }
+                    let serving2 = fork { tr_serve_one(listener, app) }
+                    let waiting = fork { ir_post(port, "/v1/audio/transcriptions", 0, []) }
+                    rn_until_calls(1)
+                    joined = ir_post(port, "/v1/audio/transcriptions", 0, [("background", "true")])
+                    let id = ir_task_id(joined)
+                    cancelled = ir_post(port, "/v1/audio/transcriptions/$id/cancel", 0, [])
+                    waited = std.tasks.Task.join_ok(move waiting)
+                    std.tasks.Task.join_ok(move serving0)
+                    std.tasks.Task.join_ok(move serving1)
+                    std.tasks.Task.join_ok(move serving2)
+                }
+                assert joined.starts_with("200 ") && cancelled.starts_with("200 ") && tr_count() == 1
+                assert waited.starts_with("409 ") && waited.contains("\"code\":\"task_cancelled\"")
+                assert RnControl.calls() == 1
+                RnControl.hold(false)
+                app.runner.stop()
+                std.tasks.Task.cancel(move working)
+            }
+            app.close()
+        }
+    }
+}
