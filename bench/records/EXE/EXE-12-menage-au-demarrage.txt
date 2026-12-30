@@ -1,6 +1,6 @@
 base tâches : <trn 1> completed
 base morceaux : <trn 1>
 dossier tâche expirée : présent
-dossier tâche gardée, vieux : présent
+dossier tâche gardée, vieux : absent
 dossier orphelin vieux : absent
 dossier orphelin récent : présent
