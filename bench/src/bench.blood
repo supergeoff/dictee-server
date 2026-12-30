@@ -184,7 +184,7 @@ pub fn Bench.group(mut b: Bench, family: str, extra: Vec<(str, str)>) -> bool
 /// Commence un cas, dont l'identifiant commence par le numéro du comportement : `TRX-03/format-inconnu`. Rend faux
 /// s'il n'est pas demandé.
 pub fn Bench.case(mut b: Bench, id: str) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     b.end_case()
     if b.case_filter != "" && !id.contains(b.case_filter) { return false }
     if b.child is .None && !b.manual {
@@ -281,7 +281,7 @@ priv fn method_line(r: Req) -> str {
 
 /// Envoie une requête sans attendre sa réponse. `None` si dictee ne répond plus.
 pub fn Bench.send(mut b: Bench, r: Req) -> Option<Wire>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     b.note(method_line(r))
     let w = try Wire.open(APP_PORT)
     match move w {
@@ -301,7 +301,7 @@ pub fn Bench.send(mut b: Bench, r: Req) -> Option<Wire>
 
 /// Lit la réponse d'une requête envoyée par `send`, la note et la rend.
 pub fn Bench.receive(mut b: Bench, move w: Wire, head_only: bool) -> Reply
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     let until = std.sys.Clock.now() + 60_000_000_000
     let empty = Reply { status: 0, headers: [], body: [] }
     let .Some(reply) = w.read_head(until) else {
@@ -318,7 +318,7 @@ pub fn Bench.receive(mut b: Bench, move w: Wire, head_only: bool) -> Reply
 
 /// Envoie une requête, attend sa réponse, note les deux et rend la réponse.
 pub fn Bench.ask(mut b: Bench, r: Req) -> Reply
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     match move b.send(r) {
         .Some(w) => b.receive(move w, r.method == "HEAD"),
         .None => Reply { status: 0, headers: [], body: [] },
@@ -327,7 +327,7 @@ pub fn Bench.ask(mut b: Bench, r: Req) -> Reply
 
 /// Envoie une requête, attend sa réponse et note les deux.
 pub fn Bench.http(mut b: Bench, r: Req)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     let _ = b.ask(r)
 }
 
@@ -520,7 +520,7 @@ pub fn prepare_dir(dir: str, seed: str) needs { std.sys.Fs, std.sys.Clock, std.s
 
 /// Lance le programme et attend qu'il réponde, 30 s au plus.
 pub fn Bench.start(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     let cmd = command_of(b.target, b.env, b.dir)
     if b.target is .Image(_) {
         docker_remove("banc-dictee")
@@ -603,7 +603,7 @@ pub fn Bench.exited(mut b: Bench) -> bool needs { std.sys.Process } {
     }
 }
 
-priv fn healthy() -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn healthy() -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     match move try Wire.open(APP_PORT) {
         .Ok(w) => {
             w.send(std.bytes.of_str(head_text("GET", "/health", [], .None)))
@@ -672,7 +672,7 @@ pub fn Bench.stop(mut b: Bench) -> str needs { std.sys.Process } {
 
 /// Relance le programme sur la même base, avec les mêmes réglages.
 pub fn Bench.restart(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     let end = b.stop()
     b.note("arrêt : $end")
     b.start()

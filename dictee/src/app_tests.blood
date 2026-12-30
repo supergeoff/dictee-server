@@ -3,7 +3,7 @@
 namespace dictee
 
 bundle AppHost = {
-    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, tls.Unaudited,
     std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Dns.Live, http.DnsLookup, std.tasks.PoolTasks,
 }
 

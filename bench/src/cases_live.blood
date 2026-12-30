@@ -32,7 +32,7 @@ echo "$${root:-0} $$count"
 """
 
 pub fn live_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if b.group("RT", []) {
         rt_handshake_cases(mut b)
         rt_protocol_cases(mut b)
@@ -101,7 +101,7 @@ priv fn bearer(key: str) -> Vec<(str, str)> {
 
 /// Ouvre une session avec `headers` et lit `session.created`.
 priv fn open_as(mut b: Bench, headers: Vec<(str, str)>) -> Option<Wire>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     match move b.ws(RT_PATH, headers) {
         .Some(w) => {
             let _ = b.hear_until(mut w, CREATED)
@@ -112,21 +112,21 @@ priv fn open_as(mut b: Bench, headers: Vec<(str, str)>) -> Option<Wire>
 }
 
 priv fn open(mut b: Bench) -> Option<Wire>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     open_as(mut b, bearer(SERVICE_KEY))
 }
 
-priv fn say(mut b: Bench, mut w: Wire, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn say(mut b: Bench, mut w: Wire, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     b.say(mut w, text, "")
 }
 
-priv fn expect(mut b: Bench, mut w: Wire, kind: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn expect(mut b: Bench, mut w: Wire, kind: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let _ = b.hear_until(mut w, kind)
 }
 
 /// Envoie un `session.update` dont `audio.input` vaut `input`, et lit la réponse attendue.
 priv fn update(mut b: Bench, mut w: Wire, input: str, expected: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     say(mut b, mut w, "{\"type\":\"session.update\",\"session\":{\"type\":\"transcription\",\"audio\":{\"input\":$input}}}")
     expect(mut b, mut w, expected)
 }
@@ -144,37 +144,37 @@ priv fn append_message(audio: str) -> str {
 }
 
 priv fn append(mut b: Bench, mut w: Wire, ms: u64, rate: u64, speech: bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let kind = if speech { "parole" } else { "silence" }
     b.say(mut w, append_message(samples_b64(rate * ms / 1000, speech)), "append $kind $ms ms à $rate Hz")
 }
 
-priv fn speak(mut b: Bench, mut w: Wire, ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn speak(mut b: Bench, mut w: Wire, ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     append(mut b, mut w, ms, 24000, true)
 }
 
-priv fn quiet(mut b: Bench, mut w: Wire, ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn quiet(mut b: Bench, mut w: Wire, ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     append(mut b, mut w, ms, 24000, false)
 }
 
 /// Lit `count` deltas.
-priv fn deltas(mut b: Bench, mut w: Wire, count: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn deltas(mut b: Bench, mut w: Wire, count: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     for _ in 0..count { expect(mut b, mut w, DELTA) }
 }
 
-priv fn commit_to(mut b: Bench, mut w: Wire, last: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn commit_to(mut b: Bench, mut w: Wire, last: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     say(mut b, mut w, COMMIT)
     expect(mut b, mut w, last)
 }
 
 /// Raccroche proprement et attend la ligne de journal, écrite après la fermeture du moteur.
-priv fn end(mut b: Bench, move w: Wire) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn end(mut b: Bench, move w: Wire) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     ws_bye(move w)
     b.note_log("route=realtime", 1)
 }
 
 /// Attend une erreur puis la fermeture par le serveur.
-priv fn expect_end(mut b: Bench, move w: Wire) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn expect_end(mut b: Bench, move w: Wire) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     expect(mut b, mut w, "error")
     b.hear_nothing(mut w, 10_000)
     w.close()
@@ -228,7 +228,7 @@ priv fn release_engine(mut b: Bench) needs { std.sys.Fs } {
 
 /// Un silence validé aussitôt : le moteur est lancé, et ses arguments sont notés.
 priv fn one_turn_argv(mut b: Bench, transcription: str)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     let .Some(w) = open(mut b) else { return }
     if transcription != "" { update(mut b, mut w, "{\"transcription\":{$transcription}}", UPDATED) }
     quiet(mut b, mut w, 500)
@@ -238,7 +238,7 @@ priv fn one_turn_argv(mut b: Bench, transcription: str)
 }
 
 /// Deux essais de suite avec une seule place : la seconde erreur montre que la place est rendue.
-priv fn launch_failure(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+priv fn launch_failure(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     for _ in 0..2 {
         let .Some(w) = open(mut b) else { return }
         speak(mut b, mut w, 500)
@@ -253,7 +253,7 @@ priv fn launch_failure(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Po
 
 /// Ouvre une WebSocket refusée, ou acceptée puis observée jusqu'à sa fermeture.
 priv fn probe(mut b: Bench, path: str, headers: Vec<(str, str)>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     let .Some(w) = b.ws(path, headers) else { return }
     b.hear_nothing(mut w, 10_000)
     b.hear_nothing(mut w, 10_000)
@@ -266,7 +266,7 @@ priv fn with_headers(move r: Req, headers: Vec<(str, str)>) -> Req {
 }
 
 priv fn rt_handshake_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("RT-01/session-creee") {
         if open(mut b) is .Some(w) {
             b.hear_nothing(mut w, 300)
@@ -317,7 +317,7 @@ priv fn rt_handshake_cases(mut b: Bench)
 
 /// Envoie des octets bruts, déjà formés en trames, puis note ce que répond le serveur.
 priv fn raw_frames(mut b: Bench, label: str, bytes: [u8])
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     let .Some(w) = open(mut b) else { return }
     b.note("» $label")
     if !w.send(bytes) { b.note("! envoi impossible") }
@@ -328,7 +328,7 @@ priv fn raw_frames(mut b: Bench, label: str, bytes: [u8])
 
 /// Les messages et les trames mal formés.
 priv fn rt_protocol_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("RT-03/messages-qui-ne-sont-pas-des-objets") {
         if open(mut b) is .Some(w) {
             for text in ["bonjour", "", "[1]", "\"texte\"", "3", "null", "NaN", "{\"type\":", "{} {}"] {
@@ -411,7 +411,7 @@ priv fn rt_protocol_cases(mut b: Bench)
 }
 
 priv fn rt_access_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("RT-02/sans-cle") {
         probe(mut b, RT_PATH, [])
         b.note_log("route=realtime", 1)
@@ -467,7 +467,7 @@ priv fn rt_access_cases(mut b: Bench)
 }
 
 priv fn rt_error_shape_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("RT-03/event-id-du-client") {
         if open(mut b) is .Some(w) {
             for id in ["\"evt_client_1\"", "\"\"", "\"<é>&\\u2028\"", "12", "null", "[\"a\"]"] {
@@ -482,7 +482,7 @@ priv fn rt_error_shape_cases(mut b: Bench)
 // RT : réglages de la session.
 
 priv fn rt_session_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("RT-04/reglages-renvoyes-et-gardes") {
         if open(mut b) is .Some(w) {
             update(mut b, mut w, "{}", UPDATED)
@@ -527,14 +527,14 @@ priv fn rt_session_cases(mut b: Bench)
 }
 
 priv fn prompt_of(mut b: Bench, mut w: Wire, prompt: str, label: str, expected: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let text = "{\"type\":\"session.update\",\"session\":{\"audio\":{\"input\":{\"transcription\":{\"prompt\":\"$prompt\"}}}}}"
     b.say(mut w, text, "session.update prompt de $label")
     expect(mut b, mut w, expected)
 }
 
 priv fn rt_setting_refusal_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("RT-06/session-qui-n-est-pas-un-objet") {
         if open(mut b) is .Some(w) {
             for tail in [
@@ -636,7 +636,7 @@ priv fn rt_setting_refusal_cases(mut b: Bench)
     }
 }
 
-priv fn rt_vad_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+priv fn rt_vad_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("RT-08/detection-de-tour-refusee") {
         if open(mut b) is .Some(w) {
             for value in [
@@ -655,7 +655,7 @@ priv fn rt_vad_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll
 
 // RT : audio, validations, glossaire et fin de session.
 
-priv fn rt_audio_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+priv fn rt_audio_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("RT-09/audio-refuse") {
         if open(mut b) is .Some(w) {
             for audio in [
@@ -710,7 +710,7 @@ priv fn rt_audio_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Po
     }
 }
 
-priv fn rt_commit_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+priv fn rt_commit_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("RT-12/commit-sans-audio") {
         if open(mut b) is .Some(w) {
             say(mut b, mut w, "{\"type\":\"input_audio_buffer.commit\",\"event_id\":\"evt_c\"}")
@@ -783,7 +783,7 @@ priv fn rt_commit_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.P
 }
 
 priv fn spoken_turn(mut b: Bench, headers: Vec<(str, str)>, transcription: str)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     let .Some(w) = open_as(mut b, headers) else { return }
     if transcription != "" { update(mut b, mut w, "{\"transcription\":{$transcription}}", UPDATED) }
     speak(mut b, mut w, 1500)
@@ -794,7 +794,7 @@ priv fn spoken_turn(mut b: Bench, headers: Vec<(str, str)>, transcription: str)
 const HEARD: str = "le projet némo tron, d'light LLM et nemo trône avec tarvél puis magpie"
 
 priv fn rt_glossary_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("RT-11/glossaire-du-compte") {
         b.live_plan(plan([utt([], HEARD)]))
         spoken_turn(mut b, bearer(ANNA_KEY), "")
@@ -829,7 +829,7 @@ priv fn rt_glossary_cases(mut b: Bench)
     }
 }
 
-priv fn rt_clear_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+priv fn rt_clear_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("RT-13/vidage-sans-audio") {
         if open(mut b) is .Some(w) {
             say(mut b, mut w, "{\"type\":\"input_audio_buffer.clear\",\"event_id\":\"evt_v\"}")
@@ -853,7 +853,7 @@ priv fn rt_clear_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Po
     }
 }
 
-priv fn rt_engine_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+priv fn rt_engine_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("RT-15/le-moteur-ne-s-ouvre-qu-au-premier-audio") {
         if open(mut b) is .Some(w) {
             update(mut b, mut w, "{}", UPDATED)
@@ -888,7 +888,7 @@ priv fn rt_engine_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.P
 }
 
 priv fn rt_shutdown_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("RT-14/arret-du-programme-en-pleine-session") {
         if open(mut b) is .Some(w) {
             quiet(mut b, mut w, 500)
@@ -906,7 +906,7 @@ priv fn rt_shutdown_cases(mut b: Bench)
 // LIV.
 
 priv fn liv_command_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("LIV-01/ligne-de-commande-par-defaut") { one_turn_argv(mut b, "") }
     if b.case("LIV-01/langue-regionale") { one_turn_argv(mut b, "\"language\":\"fr-FR\"") }
     if b.case("LIV-01/langue-de-languages") { one_turn_argv(mut b, "\"languages\":[\"EN\",\"fr\"]") }
@@ -937,7 +937,7 @@ priv fn liv_command_cases(mut b: Bench)
 /// Une prise de parole de `seconds` secondes et demie avec ces textes partiels : `before` deltas sortent avant le
 /// commit.
 priv fn dictate(mut b: Bench, partials: Vec<str>, final_text: str, seconds: u64, before: u64)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     b.live_plan(plan([utt(partials, final_text)]))
     let .Some(w) = open(mut b) else { return }
     speak(mut b, mut w, seconds * 1000 + 500)
@@ -947,7 +947,7 @@ priv fn dictate(mut b: Bench, partials: Vec<str>, final_text: str, seconds: u64,
     end(mut b, move w)
 }
 
-priv fn liv_delta_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+priv fn liv_delta_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("LIV-03/mots-stables-seulement") {
         dictate(mut b, ["bonjour", "bonjour à", "bonjour à tous", "bonjour à tous"], "Bonjour à tous.", 3, 2)
     }
@@ -1010,7 +1010,7 @@ priv fn liv_delta_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.P
 }
 
 priv fn liv_commit_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("LIV-05/les-textes-finals-attendent-le-commit") {
         b.live_plan(plan([utt([], "Un."), utt([], "Deux.")]))
         if open(mut b) is .Some(w) {
@@ -1046,7 +1046,7 @@ priv fn liv_commit_cases(mut b: Bench)
     }
 }
 
-priv fn liv_clear_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+priv fn liv_clear_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("LIV-07/vidage-de-la-prise-en-cours") {
         b.live_plan(plan([utt(["oublié", "oublié"], "Oublié."), utt(["gardé", "gardé"], "Gardé.")]))
         if open(mut b) is .Some(w) {
@@ -1093,7 +1093,7 @@ priv fn liv_clear_cases(mut b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.P
 }
 
 priv fn liv_failure_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("LIV-09/le-moteur-s-arrete-avec-succes") {
         b.live_plan(Scenario { exit: .Some(0) })
         if open(mut b) is .Some(w) {
@@ -1122,12 +1122,12 @@ priv fn liv_failure_cases(mut b: Bench)
     }
 }
 
-priv fn pcm_8000(mut b: Bench, mut w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn pcm_8000(mut b: Bench, mut w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     update(mut b, mut w, "{\"format\":{\"type\":\"audio/pcm\",\"rate\":8000}}", UPDATED)
 }
 
 priv fn liv_backlog_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("LIV-10/au-dela-de-120-s-en-attente") {
         b.live_plan(Scenario { wait: true })
         if open(mut b) is .Some(w) {
@@ -1169,7 +1169,7 @@ priv fn note_new_line(mut b: Bench) needs { std.sys.Fs, std.sys.Clock } {
 }
 
 priv fn liv_slot_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("LIV-08/troisieme-session-saturee") {
         if open(mut b) is .Some(first) {
             quiet(mut b, mut first, 500)
@@ -1207,7 +1207,7 @@ priv fn liv_slot_cases(mut b: Bench)
 }
 
 priv fn liv_single_slot_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("LIV-08/une-place-rendue-apres-chaque-panne") {
         b.live_plan(Scenario { exit: .Some(1) })
         for _ in 0..3 {
@@ -1239,7 +1239,7 @@ priv fn liv_single_slot_cases(mut b: Bench)
 
 /// Raccroche sans fermeture WebSocket, puis montre la ligne de journal et l'absence de processus.
 priv fn hang_up(mut b: Bench, move w: Wire)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     b.note("! le client coupe la connexion")
     w.close()
     b.note_log("route=realtime", 1)
@@ -1247,7 +1247,7 @@ priv fn hang_up(mut b: Bench, move w: Wire)
 }
 
 priv fn liv_process_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("LIV-11/raccroche-en-pleine-prise-de-parole") {
         b.live_plan(hello())
         if open(mut b) is .Some(w) {

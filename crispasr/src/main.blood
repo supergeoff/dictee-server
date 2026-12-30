@@ -16,7 +16,9 @@ pub fn main() -> u8 needs {
     }
     let first = if args.len() > 0 { args[0].clone() } else { "" }
     match command_of(called, first) {
-        "pull-models" => provide { http.tls.Live, http.DnsLookup, std.tasks.PoolTasks } { pull_models(MODEL_DIR) },
+        "pull-models" => provide { tls.Unaudited, http.tls.Live, http.DnsLookup, std.tasks.PoolTasks } {
+            pull_models(MODEL_DIR)
+        },
         "serve" => serve(MODEL_DIR),
         _ => {
             std.sys.Stdio.eprintln("usage: crispasr-tools pull-models | serve")

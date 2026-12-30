@@ -4,11 +4,11 @@ namespace tools
 /// Tout ce que les outils d'intégration appellent.
 pub bundle RunWorld = {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
-    std.sys.Process, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks,
+    std.sys.Process, std.sys.TlsRoots, tls.Tls, http.Tls, http.HostLookup, std.tasks.Tasks,
 }
 
 /// Ce qu'un appel à dictee demande : c'est aussi ce qu'une tâche lancée à côté peut recevoir.
-pub bundle RunCall = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup }
+pub bundle RunCall = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, http.Tls, http.HostLookup }
 
 /// Un contrôle qui échoue ; le message dit pourquoi.
 pub struct RunFail {

@@ -48,7 +48,7 @@ priv fn perf_upload(bytes: [u8], name: str, kind: str, model: str) -> Req {
 }
 
 /// Envoie une requête sans rien noter.
-priv fn fire(r: Req) -> Option<Wire> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn fire(r: Req) -> Option<Wire> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let .Ok(w) = move try Wire.open(APP_PORT) else { return .None }
     let head = std.bytes.Bytes.new()
     head.push_str(head_text(r.method, r.path, r.headers, .Some(r.body.len())))
@@ -58,7 +58,7 @@ priv fn fire(r: Req) -> Option<Wire> needs { std.sys.Net, std.sys.Poll, std.sys.
 }
 
 /// Lit la réponse entière ; vrai si elle porte le statut 200.
-priv fn succeeded(move w: Wire) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn succeeded(move w: Wire) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let until = std.sys.Clock.now() + 300_000_000_000
     let .Some(reply) = w.read_head(until) else {
         w.close()
@@ -69,7 +69,7 @@ priv fn succeeded(move w: Wire) -> bool needs { std.sys.Net, std.sys.Poll, std.s
     whole && reply.status == 200
 }
 
-priv fn call(r: Req) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn call(r: Req) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     match move fire(r) {
         .Some(w) => succeeded(move w),
         .None => false,
@@ -78,7 +78,7 @@ priv fn call(r: Req) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } 
 
 /// Une session en direct : 30 s d'audio à 24 kHz envoyées par secondes, un commit, puis le texte final.
 priv fn live_session(mut b: Bench) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     let r = get("/v1/realtime?intent=transcription")
     for h in [("Authorization", "Bearer $ANNA_KEY"), ("Connection", "Upgrade"), ("Upgrade", "websocket"), ("Sec-WebSocket-Version", "13"), ("Sec-WebSocket-Key", "YmFuYy1kaWN0ZWUtMDAwMQ==")] {
         r.headers.push((h.0.clone(), h.1.clone()))
@@ -104,7 +104,7 @@ priv fn live_session(mut b: Bench) -> bool
 
 /// Joue un scénario une fois sur le programme lancé ; rend faux si une réponse n'est pas celle attendue.
 priv fn play_scenario(mut b: Bench, which: u64, sounds: Sounds) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     match which {
         0 => call(perf_upload(sounds.short, "court.wav", "audio/wav", "cohere-transcribe")),
         1 => call(perf_upload(sounds.meeting, "reunion.wav", "audio/wav", "dictee-diarize")),
@@ -164,7 +164,7 @@ priv fn median(mut values: Vec<u64>) -> u64 {
 
 /// Les cinq passages d'un scénario sur la cible du banc.
 priv fn measure(mut b: Bench, which: u64, sounds: Sounds) -> Option<Sample>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     let times: Vec<u64> = []
     let peaks: Vec<u64> = []
     for _ in 0..PASSES {
@@ -192,7 +192,7 @@ priv fn measure(mut b: Bench, which: u64, sounds: Sounds) -> Option<Sample>
 
 priv fn measure_target(state: Shared<Mutex<FakeState>>, move held: Shared<Mutex<FakeState>>, target: Target, dir: str, sounds: Sounds) -> Vec<Option<Sample>>
     needs {
-        std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio
+        std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls
     } {
     let b = Bench.new(move held, .Replay, target, [], "", "bench/records", dir)
     let _ = b.group("RUN", [])
@@ -234,7 +234,7 @@ priv fn pad(s: str, width: u64) -> str {
 /// plus de 10 % en durée ou en mémoire, ou si un scénario échoue.
 pub fn perf(move state: Shared<Mutex<FakeState>>, original: Target, target: Option<Target>, dir: str) -> u8
     needs {
-        std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio
+        std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls
     } {
     let sounds = make_sounds("$dir-sons")
     let before = measure_target(state, state.share(), original, dir, sounds)

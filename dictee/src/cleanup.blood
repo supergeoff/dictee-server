@@ -24,14 +24,14 @@ pub struct CleanResult {
 /// Fait reformuler `raw` avec les consignes `instructions`, suivies du bloc `glossary` s'il n'est pas vide.
 pub fn clean(raw: str, instructions: str, glossary: str, settings: Settings) -> CleanResult
     needs {
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Fs, http.HostLookup
     } {
     clean_within(raw, instructions, glossary, settings, LLM_TIMEOUT_S)
 }
 
 fn clean_within(raw: str, instructions: str, glossary: str, settings: Settings, timeout_s: f64) -> CleanResult
     needs {
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Fs, http.HostLookup
     } {
     let words = py_split(raw).len()
     if words < MIN_WORDS { return kept(raw, "short") }

@@ -5,7 +5,7 @@ const SITE_SECRET: str = "secret-de-session"
 
 /// Les effets d'un serveur de test : la machine réelle, la base d'un dossier temporaire et un moteur de voix absent.
 bundle SiteHost = {
-    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, tls.Unaudited,
     std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Dns.Live, http.DnsLookup, std.tasks.PoolTasks,
 }
 

@@ -2,7 +2,7 @@
 namespace bench
 
 pub fn stream_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if b.group("SSE", []) {
         sse_events(mut b)
         sse_modes(mut b)
@@ -22,7 +22,7 @@ priv fn stream_req(fields: Vec<(str, str)>, sound: Vec<u8>) -> Req {
 
 /// Un flux entier : la réponse, ce que le moteur et le LLM ont reçu, et la ligne de journal.
 priv fn streamed(mut b: Bench, fields: Vec<(str, str)>, sound: Vec<u8>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     b.http(stream_req(fields, sound))
     aftermath(mut b, 1)
 }
@@ -34,7 +34,7 @@ priv fn queue_texts(mut b: Bench, first: str, second: str, third: str) {
 
 // SSE-01 à SSE-05 : l'écriture des événements et les deltas.
 priv fn sse_events(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("SSE-01/echappements") {
         b.queue("asr", said("Été <b> & \"c\" \\ d\ne\r\tf \u{2028} \u{1} \u{7f} 😀 /", []))
         streamed(mut b, [], tone("SSE-01", 1000))
@@ -63,7 +63,7 @@ priv fn sse_events(mut b: Bench)
 
 // SSE-06 : réunion et reformulation.
 priv fn sse_modes(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("SSE-06/reunion") {
         streamed(mut b, [("model", "dictee-diarize"), ("language", "fr")], tone("SSE-06/r", 32300))
     }
@@ -86,7 +86,7 @@ priv fn sse_modes(mut b: Bench)
 
 /// Un flux de 32 s dont le moteur rend `answers` tour à tour.
 priv fn failing(mut b: Bench, name: str, move first: Answer, move second: Answer)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     b.queue("asr", move first)
     b.queue("asr", move second)
     streamed(mut b, [], tone(name, 32000))
@@ -94,7 +94,7 @@ priv fn failing(mut b: Bench, name: str, move first: Answer, move second: Answer
 
 // SSE-08 : pannes du moteur avant et après le premier delta.
 priv fn sse_failures(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     let ok = said("Une.", [])
     if b.case("SSE-08/avant-429") {
         b.queue("asr", Answer.status(429))
@@ -136,7 +136,7 @@ priv fn sse_failures(mut b: Bench)
 
 // SSE-09 : silence, et aucune tâche.
 priv fn sse_silence(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     for model in ["dictee", "dictee-clean", "dictee-diarize"] {
         if b.case("SSE-09/silence-$model") {
             b.queue("asr", silence_answer())
@@ -155,7 +155,7 @@ priv fn sse_silence(mut b: Bench)
 
 /// Lit le corps en morceaux jusqu'à ce qu'il contienne `needle` ; faux si le flux finit ou tarde avant.
 priv fn read_until(mut w: Wire, mut dec: http.ChunkedDecoder, mut out: std.bytes.Bytes, needle: str) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let until = std.sys.Clock.now() + 20_000_000_000
     let mark = std.bytes.of_str(needle)
     loop {
@@ -169,7 +169,7 @@ priv fn read_until(mut w: Wire, mut dec: http.ChunkedDecoder, mut out: std.bytes
 
 /// Lit la tête et le premier delta pendant que le moteur retient le morceau suivant, puis raccroche ou libère.
 priv fn watch_first_delta(mut b: Bench, move w: Wire, leave: bool)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     let until = std.sys.Clock.now() + 20_000_000_000
     let .Some(reply) = w.read_head(until) else {
         b.note("< aucune réponse avant la fin du moteur")
@@ -200,7 +200,7 @@ priv fn watch_first_delta(mut b: Bench, move w: Wire, leave: bool)
 
 /// Ouvre un flux de 32 s dont le deuxième morceau est retenu.
 priv fn held_stream(mut b: Bench, sound: Vec<u8>, leave: bool)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     b.queue("asr", said("Une.", []))
     b.queue("asr", Answer.held(said("Deux.", []), "suite"))
     b.queue("asr", said("Trois.", []))
@@ -211,7 +211,7 @@ priv fn held_stream(mut b: Bench, sound: Vec<u8>, leave: bool)
 }
 
 /// Raccroche pendant que le moteur n'a encore rien rendu.
-priv fn leave_early(mut b: Bench, move w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn leave_early(mut b: Bench, move w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     b.wait_seen("asr", 1)
     w.close()
     b.note("le client raccroche avant tout texte")
@@ -220,7 +220,7 @@ priv fn leave_early(mut b: Bench, move w: Wire) needs { std.sys.Net, std.sys.Pol
 
 // SSE-07 et SSE-10 : ouverture au premier texte, et client qui part.
 priv fn sse_live(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("SSE-07/ouvre-avant-la-fin") {
         held_stream(mut b, tone("SSE-07", 32600), false)
         aftermath(mut b, 1)
@@ -241,7 +241,7 @@ priv fn sse_live(mut b: Bench)
 
 /// Un flux long occupe la seule place ; un second est refusé, puis la place se libère.
 priv fn sse_long(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("SSE-10/place-longue-liberee") {
         b.queue("asr", Answer.held(said("Une.", []), "suite"))
         match move b.send(stream_req([], tone("SSE-10/longue", 6000))) {

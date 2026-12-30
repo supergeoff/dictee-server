@@ -14,7 +14,7 @@ pub enum Framed {
 }
 
 /// Le prochain message, fragments réunis et masque retiré, `Quiet` après `ms` millisecondes sans rien.
-pub fn read_frame(mut w: Wire, ms: u64) -> Framed needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn read_frame(mut w: Wire, ms: u64) -> Framed needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let until = std.sys.Clock.now() + ms * 1_000_000
     let whole = std.bytes.Bytes.new()
     let kind: u8 = 0
@@ -63,7 +63,7 @@ pub fn read_frame(mut w: Wire, ms: u64) -> Framed needs { std.sys.Net, std.sys.P
 }
 
 /// Envoie une trame de serveur, sans masque.
-pub fn send_plain(mut w: Wire, opcode: u8, payload: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn send_plain(mut w: Wire, opcode: u8, payload: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let out = std.bytes.Bytes.new()
     out.push_byte(128 | opcode)
     if payload.len < 126 {
@@ -120,7 +120,7 @@ pub fn upstream_mode(state: Shared<Mutex<FakeState>>) -> str {
 }
 
 /// Fixe le mode du faux service amont. Le premier appel du banc le fait écouter : avant, le service est absent.
-pub fn Bench.upstream(mut b: Bench, mode: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn Bench.upstream(mut b: Bench, mode: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     b.always("upstream mode", Answer.json(mode))
     for _ in 0..200 {
         match move try Wire.open(UPSTREAM_PORT) {
@@ -135,7 +135,7 @@ pub fn Bench.upstream(mut b: Bench, mode: str) needs { std.sys.Net, std.sys.Poll
 }
 
 /// Répond 101 à la demande `got`.
-priv fn accept_ws(mut w: Wire, got: Got) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn accept_ws(mut w: Wire, got: Got) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let key = got.header("sec-websocket-key")
     let sum = std.crypto.sha1(std.bytes.of_str("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
     let accept = std.enc.base64_str(sum, .Standard)
@@ -155,7 +155,7 @@ priv fn forwarded(got: Got) -> str {
 
 /// Renvoie les trames telles quelles. `ferme:CODE`, `ferme-sans-code`, `coupe-net`, `emets-clear` et `ping` jouent les
 /// fins et les messages du service.
-priv fn echo_session(mut w: Wire, state: Shared<Mutex<FakeState>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn echo_session(mut w: Wire, state: Shared<Mutex<FakeState>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     loop {
         match read_frame(mut w, 60_000) {
             .Frame { opcode, data } => {
@@ -192,7 +192,7 @@ priv fn echo_session(mut w: Wire, state: Shared<Mutex<FakeState>>) needs { std.s
 }
 
 priv fn serve_upstream_one(move fd: std.os.Fd, state: Shared<Mutex<FakeState>>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let .Ok(sock) = move try http.Socket.from_fd(move fd) else { return }
     let w = Wire { sock: move sock, rx: std.bytes.Bytes.new(), eof: false }
     let read = w.read_request(std.sys.Clock.now() + 60_000_000_000)
@@ -223,7 +223,7 @@ priv fn serve_upstream_one(move fd: std.os.Fd, state: Shared<Mutex<FakeState>>)
 
 /// Sert le faux service amont, une fois qu'un cas l'a demandé, jusqu'à l'annulation du scope.
 pub fn serve_upstream(state: Shared<Mutex<FakeState>>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
     while (Shared.with_mutex(state) { mut s => !s.fixed.contains("upstream mode") }) {
         if std.tasks.scope_cancelled() { return }
         pause(10)
@@ -296,7 +296,7 @@ pub fn gate_command(target: Target, env: Vec<str>, name: str) -> std.sys.Command
 
 /// Lance le relais avec sa clé et attend qu'il écoute, 30 s au plus. Son journal va dans `journal`.
 pub fn Bench.start_gate(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     let _ = try std.sys.Fs.make_dir_all(b.dir)
     let _ = try std.sys.Fs.remove("${b.dir}/journal")
     if b.target is .Image(_) { docker_remove("banc-gate") }

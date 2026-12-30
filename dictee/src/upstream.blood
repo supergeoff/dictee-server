@@ -99,7 +99,7 @@ pub fn dial(at: Address, connect_s: f64) -> std.os.Fd
 
 fn open_socket(at: Address, connect_s: f64) -> http.Socket
     needs {
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup
     } fails { Unreachable } {
     let deadline = after(.Some(connect_s))
     if !at.secure {
@@ -111,7 +111,8 @@ fn open_socket(at: Address, connect_s: f64) -> http.Socket
     let config = tls.ClientConfig { server_name, roots, alpn: ["http/1.1"] }
     let fd = dial(at, connect_s)?
     let seed: [u8; 32] = tls.array32(std.sys.Random.bytes(32) ?? [])
-    let shake = tls.io.Handshake.client_manual(move config, move fd, seed, std.sys.Clock.wall())
+    let opened: Option<tls.io.Handshake> = try tls.io.Handshake.client_manual(move config, move fd, seed, std.sys.Clock.wall())
+    let .Some(shake) = move opened else { fail Unreachable { connecting: true } }
     let secure: Option<http.Socket> = try http.Socket.handshake(move shake, deadline)
     move secure ?? fail Unreachable { timed_out: std.sys.Clock.now() >= deadline, connecting: true }
 }
@@ -119,7 +120,7 @@ fn open_socket(at: Address, connect_s: f64) -> http.Socket
 /// Envoie l'appel et rend la réponse entière, quel que soit son statut.
 pub fn exchange(call: Call) -> Answer
     needs {
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Fs, http.HostLookup
     } fails { Unreachable } {
     let .Some(at) = parse_address(call.url) else { fail Unreachable {} }
     let size: u64 = 0
@@ -148,7 +149,7 @@ pub fn exchange(call: Call) -> Answer
 }
 
 fn push_call(mut sock: http.Socket, head: str, call: Call)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Unreachable } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, tls.Tls } fails { Unreachable } {
     push(mut sock, std.bytes.of_str(head), call.idle_s)?
     for part in call.body {
         match part {
@@ -159,14 +160,14 @@ fn push_call(mut sock: http.Socket, head: str, call: Call)
 }
 
 fn push(mut sock: http.Socket, bytes: [u8], idle_s: Option<f64>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Unreachable } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Unreachable } {
     let deadline = after(idle_s)
     let sent: Option<()> = try sock.write_all(bytes, deadline)
     if sent is .None { fail Unreachable { timed_out: std.sys.Clock.now() >= deadline } }
 }
 
 fn push_file(mut sock: http.Socket, path: str, idle_s: Option<f64>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Unreachable } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, tls.Tls } fails { Unreachable } {
     let .Ok(file) = move try std.sys.Fs.open(path, .Read) else { fail Unreachable {} }
     defer std.sys.Fs.close_quiet(move file)
     let block = std.bytes.Bytes.new()
@@ -180,7 +181,7 @@ fn push_file(mut sock: http.Socket, path: str, idle_s: Option<f64>)
 
 /// Lit encore des octets ; rend 0 à la fin de la connexion.
 fn pull(mut sock: http.Socket, mut rx: std.bytes.Bytes, idle_s: Option<f64>) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Unreachable } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Unreachable } {
     let deadline = after(idle_s)
     let got: Option<u64> = try sock.read(mut rx, 65536, deadline)
     got ?? fail Unreachable { timed_out: std.sys.Clock.now() >= deadline }
@@ -198,7 +199,7 @@ fn status_of(head: [u8]) -> Option<u16> {
 }
 
 fn read_answer(mut sock: http.Socket, call: Call) -> Answer
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Unreachable } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Unreachable } {
     let rx = std.bytes.Bytes.new()
     let answer = Answer { status: 0, headers: [], body: [] }
     loop {

@@ -2,7 +2,7 @@
 namespace bench
 
 pub fn tts_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     tts_fields(mut b)
     tts_voices(mut b)
     tts_split(mut b)
@@ -11,7 +11,7 @@ pub fn tts_cases(mut b: Bench)
 }
 
 priv fn tts_fields(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("TTS", []) { return }
     if b.case("TTS-01/mp3-par-defaut") {
         b.http(speak_req(ANNA_KEY, "{\"model\": \"tts-1\", \"input\": \"Bonjour à tous.\", \"voice\": \"Aria\"}"))
@@ -137,7 +137,7 @@ priv fn tts_fields(mut b: Bench)
 
 /// Un groupe par réglage de compte : la voix d'Anna est `Sofia`, Bob n'en a aucune.
 priv fn tts_voices(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if b.group("TTS", []) {
         let voices = [
             ("sans-casse", ANNA_KEY, ", \"voice\": \"lUCIEN\""), ("inconnue-voix-du-compte", ANNA_KEY, ", \"voice\": \"nova\""),
@@ -192,7 +192,7 @@ priv fn tts_voices(mut b: Bench)
 }
 
 priv fn tts_split(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("TTS", []) { return }
     let words = "mot ".repeat(90)
     let clause = "une proposition assez longue, ".repeat(14)
@@ -259,7 +259,7 @@ priv fn tts_split(mut b: Bench)
 }
 
 priv fn tts_engine(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("TTS", []) { return }
     let body = "{\"input\": \"Bonjour. Au revoir. Merci.\", \"response_format\": \"pcm\"}"
     if b.case("TTS-12/avant-le-premier-son-500") {
@@ -368,7 +368,7 @@ priv fn tts_engine(mut b: Bench)
 }
 
 priv fn tts_other_settings(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if b.group("TTS", [("TTS_MAX_CONCURRENT", "2")]) {
         if b.case("TTS-15/deux-syntheses-ensemble") {
             b.http(speak_req(ANNA_KEY, "{\"input\": \"Échauffement.\", \"response_format\": \"pcm\"}"))

@@ -10,7 +10,7 @@ const GATE_APPEND: str = "{\"type\": \"input_audio_buffer.append\", \"audio\": \
 const DIALOGUE_TEXT: str = "Bonjour, je teste la transcription de Nemotron et de Sortformer ce matin. Très bien, parlons maintenant de la synthèse vocale en français."
 
 pub fn outside_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     gate_cases(mut b)
     out_cases(mut b)
 }
@@ -18,7 +18,7 @@ pub fn outside_cases(mut b: Bench)
 // ---------------------------------------------------------------- relais
 
 /// Envoie une requête HTTP au relais et note la réponse.
-priv fn gate_http(mut b: Bench, r: Req, shown: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+priv fn gate_http(mut b: Bench, r: Req, shown: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     b.note("> ${r.method} ${r.path}$shown")
     let .Ok(w) = move try Wire.open(GATE_PORT) else {
         b.note("! connexion refusée")
@@ -84,7 +84,7 @@ priv fn upgrade_headers(extra: Vec<(str, str)>) -> Vec<(str, str)> {
 
 /// Ouvre une WebSocket vers le relais ; `shown` résume les en-têtes dans l'enregistrement.
 priv fn gate_dial(mut b: Bench, path: str, extra: Vec<(str, str)>, shown: str) -> Option<Wire>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     b.note("> WS $path$shown")
     let r = get(path)
     r.headers = upgrade_headers(extra)
@@ -92,21 +92,21 @@ priv fn gate_dial(mut b: Bench, path: str, extra: Vec<(str, str)>, shown: str) -
 }
 
 priv fn gate_open(mut b: Bench, path: str) -> Option<Wire>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     gate_dial(mut b, path, [("Authorization", "Bearer $GATE_KEY")], " [avec la clé]")
 }
 
-priv fn put(mut b: Bench, mut w: Wire, opcode: u8, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn put(mut b: Bench, mut w: Wire, opcode: u8, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     b.note("» ${frame_text(opcode, data)}")
     if !w.frame(opcode, data) { b.note("! envoi impossible") }
 }
 
-priv fn put_text(mut b: Bench, mut w: Wire, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn put_text(mut b: Bench, mut w: Wire, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     put(mut b, mut w, 1, std.bytes.of_str(text))
 }
 
 /// Note le prochain message du relais ; rend faux à la fermeture, à la coupure ou au silence.
-priv fn take(mut b: Bench, mut w: Wire, ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn take(mut b: Bench, mut w: Wire, ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     match read_frame(mut w, ms) {
         .Frame { opcode, data } => {
             b.note("« ${frame_text(opcode, data)}")
@@ -128,7 +128,7 @@ priv fn take(mut b: Bench, mut w: Wire, ms: u64) -> bool needs { std.sys.Net, st
 }
 
 /// Note les messages jusqu'à l'écho du texte `fin`.
-priv fn drain(mut b: Bench, mut w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn drain(mut b: Bench, mut w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     put_text(mut b, mut w, "fin")
     loop {
         match read_frame(mut w, 20_000) {
@@ -145,7 +145,7 @@ priv fn drain(mut b: Bench, mut w: Wire) needs { std.sys.Net, std.sys.Poll, std.
 }
 
 /// Ferme par le code 1000 et note la réponse, puis ce que le service a reçu.
-priv fn gate_hang_up(mut b: Bench, move w: Wire, seen: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn gate_hang_up(mut b: Bench, move w: Wire, seen: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     put(mut b, mut w, 8, close_payload(1000, ""))
     take(mut b, mut w, 5000)
     w.close()
@@ -154,7 +154,7 @@ priv fn gate_hang_up(mut b: Bench, move w: Wire, seen: u64) needs { std.sys.Net,
 }
 
 priv fn gate_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("GAT", []) { return }
     b.manual = true
     // Le service absent se joue en premier : le faux service n'écoute qu'à partir du premier `b.upstream`.
@@ -177,7 +177,7 @@ priv fn gate_cases(mut b: Bench)
 }
 
 priv fn gate_access(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("GAT-01/sans-cle") {
         b.upstream("echo")
         for m in ["GET", "HEAD", "OPTIONS", "DELETE"] {
@@ -215,7 +215,7 @@ priv fn gate_access(mut b: Bench)
 }
 
 priv fn gate_startup(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     for pair in [("GAT-02/cle-absente", ""), ("GAT-02/cle-vide", "CONVERSATION_GATE_KEY=")] {
         if b.case(pair.0) {
             b.note("> lancement du relais avec « ${pair.1} »")
@@ -230,7 +230,7 @@ priv fn gate_startup(mut b: Bench)
 }
 
 priv fn gate_routes(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     let key = "Bearer $GATE_KEY"
     if b.case("GAT-03/pas-une-websocket") {
         b.upstream("echo")
@@ -289,7 +289,7 @@ priv fn part(head: str, body: str) -> str {
 }
 
 priv fn gate_calls(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     let form = "multipart/form-data; boundary=lim"
     let url = "application/x-www-form-urlencoded"
     let sdp = "Content-Disposition: form-data; name=\"sdp\""
@@ -361,7 +361,7 @@ priv fn pattern_bytes(size: u64) -> Vec<u8> {
 }
 
 /// Envoie une trame avec l'octet de tête `first`, pour les fragments.
-priv fn raw_frame(mut w: Wire, first: u8, payload: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn raw_frame(mut w: Wire, first: u8, payload: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let out = std.bytes.Bytes.new()
     out.push_byte(first)
     out.push_byte(128 | payload.len().to_u8())
@@ -371,7 +371,7 @@ priv fn raw_frame(mut w: Wire, first: u8, payload: str) -> bool needs { std.sys.
 }
 
 priv fn gate_frames(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("GAT-04/chemins") {
         b.upstream("echo")
         let opened: u64 = 0
@@ -460,7 +460,7 @@ priv fn gate_frames(mut b: Bench)
 }
 
 priv fn gate_clear(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("GAT-05/remplacement") {
         b.upstream("echo")
         if gate_open(mut b, "/v1/realtime") is .Some(w) {
@@ -511,7 +511,7 @@ priv fn gate_clear(mut b: Bench)
 }
 
 priv fn gate_ends(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     for pair in [("GAT-07/service-refuse", "refus"), ("GAT-07/service-coupe-avant-de-repondre", "coupe-avant")] {
         if b.case(pair.0) {
             b.upstream(pair.1)
@@ -579,7 +579,7 @@ priv fn gate_ends(mut b: Bench)
     }
 }
 
-priv fn client_close(mut b: Bench, payload: Vec<u8>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+priv fn client_close(mut b: Bench, payload: Vec<u8>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     b.upstream("echo")
     if gate_open(mut b, "/v1/realtime") is .Some(w) {
         put_text(mut b, mut w, "bonjour")
@@ -594,7 +594,7 @@ priv fn client_close(mut b: Bench, payload: Vec<u8>) needs { std.sys.Fs, std.sys
 
 /// Un relais neuf : les numéros de connexion du journal partent de 1.
 priv fn gate_logs(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     let _ = b.stop()
     b.start_gate()
     if b.case("GAT-09/journal") {
@@ -830,7 +830,7 @@ priv fn note_requests(mut b: Bench, service: str, only: str) {
 }
 
 priv fn out_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("OUT", []) { return }
     b.manual = true
     compat_cases(mut b)
@@ -874,7 +874,7 @@ priv fn note_prefixed(mut b: Bench, ran: Ran, prefixes: Vec<str>) {
 }
 
 priv fn compat_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if b.case("OUT-04/points-mal-formes") {
         let _ = tools_dir(mut b, "")
         note_ran(mut b, tool(mut b, "compat", ["--points"], []))
@@ -907,7 +907,7 @@ priv fn compat_cases(mut b: Bench)
 }
 
 priv fn compat_session_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if b.case("OUT-04/point-1-refus") {
         let _ = tools_dir(mut b, "")
         fake_voice(mut b, triangle_pcm(24000, 2000, 8000))
@@ -983,12 +983,12 @@ priv struct Turn {
     responses: u64
 }
 
-priv fn emit_event(mut w: Wire, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn emit_event(mut w: Wire, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let _ = send_plain(mut w, 1, std.bytes.of_str(text))
 }
 
 priv fn emit_transcript(mut w: Wire, mode: str, mut turn: Turn, state: Shared<Mutex<FakeState>>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     upstream_note(state, "audio de ${turn.received} octets")
     turn.items += 1
     turn.received = 0
@@ -1007,7 +1007,7 @@ priv fn emit_transcript(mut w: Wire, mode: str, mut turn: Turn, state: Shared<Mu
 /// Répond à un `response.create` : la metadata revient, avec un appel d'outil pour la première question d'une session
 /// à outils, sinon une seconde de son et son texte.
 priv fn emit_response(mut w: Wire, event: str, tools: bool, mut turn: Turn)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     turn.responses += 1
     let id = "resp_${turn.responses}"
     let metadata = match (try event.find("\"metadata\":{")).ok() {
@@ -1034,7 +1034,7 @@ priv fn emit_response(mut w: Wire, event: str, tools: bool, mut turn: Turn)
 
 /// Un faux speech-to-speech : il suit les messages du bridge et note chacun d'eux, mis en ordre. Les ajouts d'audio
 /// ne sont notés que par leur total, à la fin du tour (une seconde de silence, ou un `clear`).
-priv fn realtime_session(mut w: Wire, state: Shared<Mutex<FakeState>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn realtime_session(mut w: Wire, state: Shared<Mutex<FakeState>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let mode = upstream_mode(state)
     let tools = false
     let turn = Turn { received: 0, silent: 0, speech: false, items: 0, responses: 0 }
@@ -1084,7 +1084,7 @@ priv fn probe_env() -> Vec<str> {
 }
 
 priv fn probe_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if b.case("OUT-05/variables-manquantes") {
         let _ = tools_dir(mut b, "")
         note_ran(mut b, tool(mut b, "probe", [], []))
@@ -1132,7 +1132,7 @@ priv fn speech_answer(ms: u64) -> Answer {
 }
 
 priv fn run_cases_health(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if b.case("OUT-06/arguments") {
         let _ = tools_dir(mut b, "")
         note_ran(mut b, run_tool(mut b, "health,inconnu,autre"))
@@ -1190,7 +1190,7 @@ priv fn text_answer(text: str, language: str) -> Answer {
 }
 
 priv fn run_cases_checks(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     // 23 mots attendus : 14 en font 61 %, 13 en font 57 %.
     let just = "bonjour je teste la transcription de nemotron et de sortformer ce matin très bien"
     let under = "bonjour je teste la transcription de nemotron et de sortformer ce matin très"
@@ -1310,7 +1310,7 @@ priv fn check_tool(mut b: Bench, only: str) needs { std.sys.Fs, std.sys.Process,
 }
 
 priv fn crispasr_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     let busy = "{\"busy\": true, \"progress\": 40}"
     if b.case("OUT-16/check-reussite") {
         let _ = tools_dir(mut b, CRISPASR_ENV)
@@ -1410,7 +1410,7 @@ priv fn out_note_argv(mut b: Bench) needs { std.sys.Fs } {
 }
 
 priv fn live_words_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     let plan = Scenario { utterances: [Utterance { partials: ["mot"], final_text: "mot ".repeat(19) }] }
     if b.case("OUT-16/live-arguments") {
         let _ = tools_dir(mut b, "")

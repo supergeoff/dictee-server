@@ -111,7 +111,7 @@ layer RnFake: FileTranscriber, RnControl needs { std.tasks.Tasks } {
 }
 
 bundle RnHost = {
-    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, tls.Unaudited,
     std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Dns.Live, http.DnsLookup,
     std.tasks.PoolTasks,
 }
@@ -803,7 +803,8 @@ test "EXE-13 : l'avancement d'une réunion ne s'écrit pas avant sa période" {
 test "EXE-12 : le ménage survit à une erreur et reprend à la période suivante" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess,
-        std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, http.DnsLookup, std.tasks.PoolTasks,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, tls.Unaudited, std.sys.Dns.Live, http.DnsLookup,
+        std.tasks.PoolTasks,
         std.sys.Stdio.Capture
     } {
         let dir = std.r#test.TempDir.with_prefix("dictee-runner")?

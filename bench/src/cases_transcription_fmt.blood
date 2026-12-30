@@ -2,7 +2,7 @@
 namespace bench
 
 pub fn format_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("FMT", []) { return }
     fmt_types(mut b)
     fmt_cues(mut b)
@@ -13,7 +13,7 @@ pub fn format_cases(mut b: Bench)
 
 /// Transcrit avec la réponse `answer` du moteur, dans le format `format`. `meeting` demande les personnes.
 priv fn shown(mut b: Bench, name: str, move answer: Answer, format: str, meeting: bool)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     b.queue("asr", move answer)
     let model = if meeting { "dictee-diarize" } else { "dictee" }
     b.http(transcribe(BOB_KEY, [("model", model.clone()), ("response_format", format.clone())], tone("$name/$format/$model", 1000)))
@@ -46,7 +46,7 @@ priv fn markup() -> Answer {
 
 // FMT-01, FMT-02, FMT-05, FMT-07 et FMT-12 : types, en-têtes et mise en forme du texte et des sous-titres.
 priv fn fmt_types(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     for format in ["json", "text", "srt", "vtt"] {
         if b.case("FMT-01/$format") { shown(mut b, "FMT-01", two_turns(), format, false) }
     }
@@ -74,7 +74,7 @@ priv fn fmt_types(mut b: Bench)
 
 // FMT-03 et FMT-04 : la découpe des sous-titres.
 priv fn fmt_cues(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("FMT-03/fins-de-phrase") {
         shown(mut b, "FMT-03", timed(["Un", "deux.", "Trois?", "Quatre!", "Cinq…", "Six"]), "srt", false)
     }
@@ -119,7 +119,7 @@ priv fn fmt_cues(mut b: Bench)
 
 // FMT-06 et FMT-10 : arrondis des instants et de la durée.
 priv fn fmt_times(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     let words: Vec<str> = [
         wd("a.", "0.0005", "0.0015"), wd("b.", "0.0025", "0.0035"), wd("c.", "1.0005", "1.2346"),
         wd("d.", "1.23456", "2.0005"), wd("e.", "2.6755", "59.9995"), wd("f.", "61", "3599.9999"),
@@ -156,7 +156,7 @@ priv fn fmt_times(mut b: Bench)
 
 // FMT-08, FMT-09 et FMT-11 : les formes JSON.
 priv fn fmt_json(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("FMT-08/mots-seuls") {
         b.queue("asr", two_turns())
         b.http(transcribe(
@@ -182,7 +182,7 @@ priv fn fmt_json(mut b: Bench)
 
 // FMT-13 et FMT-14 : les noms des personnes et leurs segments.
 priv fn fmt_speakers(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     if b.case("FMT-13/ordre-d-apparition") {
         let answer = said(
             "w0 w1 w2 w3",

@@ -201,7 +201,7 @@ fn until_closed(log: std.sync.Channel<str>) -> Vec<str> {
 }
 
 test "le moteur reçoit les réglages, les termes sans doublon et l'audio ; le journal n'a aucun texte" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
         let dir = std.r#test.TempDir.with_prefix("dictee-realtime")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = "${dir.path()}/dictee.db"
@@ -300,7 +300,7 @@ const COMMIT_EVENT: str = "{\"type\":\"input_audio_buffer.commit\"}"
 const CLEAR_EVENT: str = "{\"type\":\"input_audio_buffer.clear\"}"
 
 test "server_vad suit le moteur, avec 500 ms par défaut, et semantic_vad est toujours refusé" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
         let notes = session_with(true, true, "normal", LiveLimits {}, false) { mut peer =>
             peer.update("{\"turn_detection\":{\"type\":\"semantic_vad\"}}")
             let refused = peer.hear()
@@ -323,7 +323,7 @@ test "server_vad suit le moteur, avec 500 ms par défaut, et semantic_vad est to
 }
 
 test "une session du moteur par prise de parole quand il n'accepte qu'un commit" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
         for many in [true, false] {
             let notes = session_with(false, many, "normal", LiveLimits {}, false) { mut peer =>
                 for turn in ["item_1", "item_2"] {
@@ -343,7 +343,7 @@ test "une session du moteur par prise de parole quand il n'accepte qu'un commit"
 }
 
 test "un commit et un vidage devancent le texte en retard" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
         let notes = session_with(false, true, "slow", LiveLimits {}, false) { mut peer =>
             peer.append(960)
             peer.say(COMMIT_EVENT)
@@ -365,7 +365,7 @@ test "un commit et un vidage devancent le texte en retard" {
 }
 
 test "une session inactive ou trop longue se ferme en 1000" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
         let idle = session_with(false, true, "normal", LiveLimits { idle_ns: 100_000_000 }, false) { mut peer =>
             assert peer.hear().contains("\"code\":\"idle_timeout\"")
             assert peer.hear() == "close 1000 "
@@ -389,7 +389,7 @@ test "une session inactive ou trop longue se ferme en 1000" {
 }
 
 test "une panne ou une saturation du moteur ferme en 1011 et rend la session" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
         for (script, code, status) in [("failed", "upstream_error", "upstream_error"), ("overloaded", "overloaded", "overloaded")] {
             let notes = session_with(false, true, script, LiveLimits {}, false) { mut peer =>
                 peer.append(960)
@@ -403,7 +403,7 @@ test "une panne ou une saturation du moteur ferme en 1011 et rend la session" {
 }
 
 test "un client qui raccroche pendant l'ouverture du moteur rend la session" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
         let notes = session_with(false, true, "silent", LiveLimits {}, false) { mut peer =>
             peer.append(960)
             let _ = peer.until("delta")
@@ -413,7 +413,7 @@ test "un client qui raccroche pendant l'ouverture du moteur rend la session" {
 }
 
 test "l'arrêt du programme ferme la session en 1012" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
         let notes = session_with(false, true, "normal", LiveLimits {}, true) { mut peer =>
             assert peer.hear() == "close 1012 "
         }?
@@ -422,7 +422,7 @@ test "l'arrêt du programme ferme la session en 1012" {
 }
 
 test "un client qui ne répond pas au ping est coupé, et un pong le garde" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
         let _ = session_with(false, true, "normal", LiveLimits { ping_ns: 200_000_000 }, false) { mut peer =>
             for _ in 0..2 {
                 assert peer.hear() == "ping"
@@ -436,7 +436,7 @@ test "un client qui ne répond pas au ping est coupé, et un pong le garde" {
 }
 
 test "un identifiant avec un substitut isolé ne peut pas revenir dans une erreur" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
         let notes = session_with(false, true, "normal", LiveLimits {}, false) { mut peer =>
             peer.say("{\"type\":\"input_audio_buffer.commit\",\"event_id\":\"\\ud800\"}")
             let error = peer.hear()

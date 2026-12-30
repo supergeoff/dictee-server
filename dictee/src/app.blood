@@ -3,7 +3,8 @@ namespace dictee
 
 /// Tout ce qu'une route peut appeler. Chaque service se partage entre les tâches.
 pub bundle World = {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Fs, std.sys.Process,
+    std.sys.Stdio,
     http.HostLookup, std.tasks.Tasks, Accounts, Tasks, FileTranscriber, LiveTranscriber, Synthesizer, WebCache,
 }
 

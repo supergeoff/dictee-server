@@ -18,7 +18,7 @@ priv fn multipart_req(move body: Vec<u8>, content_type: str, label: str) -> Req 
 }
 
 pub fn env_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     env_limits(mut b)
     env_forms(mut b)
     env_audio(mut b)
@@ -26,7 +26,7 @@ pub fn env_cases(mut b: Bench)
 }
 
 priv fn env_limits(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("ENV", [("MAX_UPLOAD_MB", "1")]) { return }
     let multipart = "multipart/form-data; boundary=$BOUNDARY"
     if b.case("ENV-01/content-length-annonce") {
@@ -55,7 +55,7 @@ priv fn env_limits(mut b: Bench)
 }
 
 priv fn env_forms(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("ENV", []) { return }
     let multipart = "multipart/form-data; boundary=$BOUNDARY"
     let wrong = [
@@ -196,13 +196,13 @@ priv fn wait_empty(b: Bench) needs { std.sys.Fs, std.sys.Clock } {
 
 /// Envoie un fichier en texte brut et note ce que le moteur a reçu : la taille et l'empreinte du WAV décodé.
 priv fn decoded(mut b: Bench, name: str, bytes: [u8])
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     b.http(upload(ANNA_KEY, [("response_format", "text")], name, bytes, "{file=$name}"))
     b.note_seen("asr")
 }
 
 priv fn env_audio(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("ENV", []) { return }
     let formats = [
         ("mp3", "a.mp3"), ("m4a", "a.m4a"), ("mp4", "a.mp4"), ("3gp", "a.3gp"), ("ogg", "a.ogg"), ("webm", "a.webm"),
@@ -255,7 +255,7 @@ priv fn env_audio(mut b: Bench)
 }
 
 priv fn env_long(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if b.group("ENV", []) {
         if b.case("ENV-09/7200-secondes-acceptees") {
             b.queue("asr", Answer.json(ASR_DEFAULT).held("jamais"))
