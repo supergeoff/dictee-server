@@ -1,0 +1,457 @@
+/// Le lien entre le modèle des connexions et la vraie salle d'attente avec ses travailleurs, puis les courses réelles.
+///
+/// `conform` compare la variante du code, avec `auto`, à une table jouée d'avance : chaque chemin est rejoué sur une
+/// salle d'attente (`receive_guests`), des travailleurs (`work`) et de vraies connexions neuves. Les arrivées, les
+/// requêtes et les départs sont des gestes d'un client. La prise, le compte et la réponse sont faits par le serveur. Ce
+/// qu'on observe : la réponse reçue, la fermeture et le compteur `busy`. L'ordre d'envoi, qui est une entrée, dit
+/// laquelle de deux requêtes sans réponse occupe un travailleur. L'arrêt et les réponses lentes restent hors de `conform` :
+/// la suite d'arrêt de `main` n'est pas appelable, et les réponses de ces requêtes sont trop courtes pour rester dues.
+namespace dictee
+
+const CR_HEALTH: str = "GET /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer x\r\n\r\n"
+const CR_STALL: str = "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer x\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: 1000\r\n\r\n"
+
+/// Un client : son descripteur, ce qu'il a reçu et ce qu'il a envoyé.
+struct CrClient {
+    raw: i32 = -1
+    got: std.bytes.Bytes
+    state: u8 = 0
+    stall: bool = false
+    /// Le rang d'envoi de sa requête, `0` sans requête.
+    sent: u8 = 0
+}
+
+fn cr_client() -> CrClient { CrClient { got: std.bytes.Bytes.new() } }
+
+fn cr_connect(port: u16) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    std.os.into_raw(move fd)
+}
+
+fn cr_send(raw: i32, text: str) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let _ = try std.sys.Net.send(fd, std.bytes.of_str(text))
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Lit ce qui est arrivé, sans attendre ; vrai si le serveur a fermé.
+fn cr_drain(raw: i32, mut got: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let closed = false
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut got, 65536) {
+            .Ok(n) => if n == 0 {
+                closed = true
+                break
+            },
+            .Err(e) => {
+                closed = !(e.kind is .WouldBlock)
+                break
+            },
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    closed
+}
+
+fn cr_close(raw: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+}
+
+/// Ce que le test voit des deux connexions et de `busy`.
+struct CrSeat {
+    a: CrClient
+    b: CrClient
+    order: u8 = 0
+}
+
+/// La connexion vue du client : `0` absente, `1` sans requête en attente, `2` sans réponse, `3` fermée.
+fn cr_view(mut c: CrClient) -> u8 needs { std.sys.Net } {
+    if c.state == 0 || c.state == 3 { return c.state }
+    if cr_drain(c.raw, mut c.got) { return 3 }
+    if c.state == 2 && std.bytes.find(c.got, 0, c.got.len(), b"\r\n\r\n") < c.got.len() { return 1 }
+    c.state
+}
+
+/// L'état observé, dans les termes du modèle.
+fn cr_state(mut s: CrSeat, busy: u64) -> CmState needs { std.sys.Net } {
+    s.a.state = cr_view(mut s.a)
+    s.b.state = cr_view(mut s.b)
+    let pa: CmPhase = if s.a.state == 0 { .Absent } else if s.a.state == 1 { .Idle } else if s.a.state == 3 { .Closed } else { .Ready }
+    let pb: CmPhase = if s.b.state == 0 { .Absent } else if s.b.state == 1 { .Idle } else if s.b.state == 3 { .Closed } else { .Ready }
+    // Les travailleurs occupés vont aux requêtes sans réponse, dans l'ordre d'envoi.
+    let left = busy
+    let first: u8 = if s.a.sent != 0 && (s.b.sent == 0 || s.a.sent < s.b.sent) { 0 } else { 1 }
+    for i in [first, 1 - first] {
+        let waiting = if i == 0 { pa == .Ready } else { pb == .Ready }
+        if waiting && left > 0 {
+            if i == 0 { pa = .Busy } else { pb = .Busy }
+            left -= 1
+        }
+    }
+    let waiting_both = pa == .Ready && pb == .Ready
+    let conn: fn(CmPhase, bool) -> CmConn = { phase, stall => CmConn {
+        phase, stall, closes: if phase == .Closed { 1 } else { 0 },
+    } }
+    CmState {
+        a: conn(pa, s.a.stall), b: conn(pb, s.b.stall), first: if waiting_both { first } else { 0 }, used: busy.to_u8(),
+        owed: 0, server: .Running, lost: false,
+    }
+}
+
+fn cr_do(mut s: CrSeat, port: u16, a: CmAct) needs { std.sys.Net } fails { std.sys.IoError } {
+    match a {
+        .Arrive(i) => {
+            let raw = cr_connect(port)?
+            if i == 0 {
+                s.a.raw = raw
+                s.a.state = 1
+            } else {
+                s.b.raw = raw
+                s.b.state = 1
+            }
+        },
+        .Head(i, stall) => {
+            s.order += 1
+            let text: str = if stall { CR_STALL } else { CR_HEALTH }
+            if i == 0 {
+                s.a.stall = stall
+                s.a.state = 2
+                s.a.sent = s.order
+                s.a.got.clear()
+                cr_send(s.a.raw, text)
+            } else {
+                s.b.stall = stall
+                s.b.state = 2
+                s.b.sent = s.order
+                s.b.got.clear()
+                cr_send(s.b.raw, text)
+            }
+        },
+        .Leave(i) => if i == 0 {
+            cr_close(s.a.raw)
+            s.a.state = 3
+        } else {
+            cr_close(s.b.raw)
+            s.b.state = 3
+        },
+        _ => {},
+    }
+}
+
+/// Rejoue `path` sur une salle neuve. `wanted` sont les états que le modèle prédit après chaque geste : on attend au plus
+/// une seconde qu'ils paraissent, puis encore un instant, avant de noter ce qui est là.
+fn cr_run(app: App, workers: u64, path: Vec<CmAct>, wanted: Vec<CmState>) -> CmState
+    needs { World, std.test.Asserts } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let ready = std.sync.Channel.unbounded<Guest>()
+    let back = std.sync.Channel.unbounded<Guest>()
+    let busy = std.sync.Atomic.new(0u64)
+    let owed = std.sync.Atomic.new(0u64)
+    let seat = CrSeat { a: cr_client(), b: cr_client() }
+    let seen = cm_blank()
+    scope {
+        let serving = fork { std.tasks.run_workers(workers) { _i => work(ready, back, app, busy, owed) } }
+        let lobby = fork { receive_guests(listener, ready, back, owed) }
+        let done: Option<()> = try {
+            for k in 0..path.len() {
+                cr_do(mut seat, port, path[k])?
+                for _ in 0..200 {
+                    seen = cr_state(mut seat, busy.load(.Acquire))
+                    if seen == wanted[k] { break }
+                    rn_pause(5)
+                }
+                rn_pause(15)
+                seen = cr_state(mut seat, busy.load(.Acquire))
+            }
+        }
+        // Les clients partent, donc les travailleurs bloqués sur un corps se libèrent.
+        if seat.a.state == 1 || seat.a.state == 2 { cr_close(seat.a.raw) }
+        if seat.b.state == 1 || seat.b.state == 2 { cr_close(seat.b.raw) }
+        for _ in 0..400 {
+            if busy.load(.Acquire) == 0 { break }
+            rn_pause(5)
+        }
+        assert busy.load(.Acquire) == 0 && owed.load(.Acquire) == 0
+        std.tasks.Task.cancel(move lobby)
+        std.sync.Channel.close(ready)
+        std.tasks.Task.join_ok(move serving)
+        assert done is .Some(_)
+    }
+    std.sync.Channel.close_drain(move ready) { move guest => guest.dismiss() }
+    std.sync.Channel.close_drain(move back) { move guest => guest.dismiss() }
+    let _ = std.sync.Atomic.into_inner(move busy)
+    let _ = std.sync.Atomic.into_inner(move owed)
+    seen
+}
+
+fn cr_path(path: Vec<CmAct>) -> str {
+    let name = ""
+    for a in path { name = "$name/${cm_name(a)}" }
+    name
+}
+
+struct CrSut { table: Map<str, CmState>, path: str, seen: CmState }
+
+impl verify.Sut<CmState, CmAct> for CrSut {
+    fn reset(mut sut: Self) {
+        sut.path = ""
+        if sut.table.lookup("") is .Some(s) { sut.seen = s }
+    }
+    fn apply(mut sut: Self, a: CmAct) fails { verify.Refused } {
+        sut.path = "${sut.path}/${cm_name(a)}"
+        let .Some(s) = sut.table.lookup(sut.path) else { fail verify.Refused {} }
+        sut.seen = s
+    }
+    fn observe(sut: Self) -> CmState { sut.seen }
+}
+
+fn cr_conform(app: App, m: CmModel) -> (u64, u64) needs { World, std.test.Asserts } fails { std.sys.IoError } {
+    let table = Map.new<str, CmState>()
+    let states: Vec<CmState> = [cm_blank()]
+    let paths: Vec<Vec<CmAct>> = [[]]
+    let trails: Vec<Vec<CmState>> = [[]]
+    let seen = Set.new<CmState>()
+    let _ = seen.insert(cm_blank())
+    table.insert("", cm_blank())
+    let runs: u64 = 0
+    let at: u64 = 0
+    while at < states.len() {
+        let s = states[at]
+        let offered: Vec<CmAct> = []
+        cm_acts(m, s, mut offered)
+        for a in offered {
+            let .Some(after) = cm_next(m, s, a) else { continue }
+            let longer = paths[at].clone()
+            longer.push(a)
+            let trail = trails[at].clone()
+            trail.push(after)
+            table.insert(cr_path(longer), cr_run(app, m.workers.to_u64(), longer, trail)?)
+            runs += 1
+            if seen.insert(after) {
+                states.push(after)
+                paths.push(longer.clone())
+                trails.push(trail.clone())
+            }
+        }
+        at += 1
+    }
+    let sp = verify.spec<CmModel, CmState, CmAct>(m)
+    let found = sp.try_explore(.{ name: "conform" })
+    assert found.verdict is .Proved { .. }
+    let sut = CrSut { table, path: "", seen: cm_blank() }
+    sp.conform(found.space, mut sut, .{ name: "conform" })
+    (found.space.states_len(), runs)
+}
+
+/// La variante du code telle qu'elle s'observe : sans arrêt, sans réponse lente, et sans vérifier les règles que ce
+/// chemin enfreint.
+fn cr_model(workers: u8) -> CmModel {
+    CmModel { workers, body_in_lobby: false, stop: false, slow: false, auto: true, safety: false }
+}
+
+test "connexions : la vraie salle d'attente et un travailleur suivent la variante du code" {
+    provide { TrHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-salle")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide {
+            Store.File(settings.db_path), RnFake, WebCache.Memory,
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+        } {
+            let app = App.new(settings, dir.path(), rn_tuning())
+            defer app.close()
+            let (states, runs) = cr_conform(app, cr_model(1))?
+            assert states == 28 && runs == 56
+        }
+    }
+}
+
+test "connexions : la vraie salle d'attente et deux travailleurs suivent la variante du code" {
+    provide { TrHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-salle")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide {
+            Store.File(settings.db_path), RnFake, WebCache.Memory,
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+        } {
+            let app = App.new(settings, dir.path(), rn_tuning())
+            defer app.close()
+            let (states, runs) = cr_conform(app, cr_model(2))?
+            assert states == 25 && runs == 50
+        }
+    }
+}
+
+/// Attend au plus `ms` une réponse entière. Vrai si elle est là.
+fn cr_answered(raw: i32, mut got: std.bytes.Bytes, ms: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    loop {
+        let closed = cr_drain(raw, mut got)
+        if std.bytes.find(got, 0, got.len(), b"\r\n\r\n") < got.len() { return true }
+        if closed || std.sys.Clock.now() >= until { return false }
+        rn_pause(5)
+    }
+}
+
+// Un corps jamais fini garde son travailleur une heure (`PAUSE_NS`) : autant d'envois muets que de travailleurs
+// bloquent tout le monde. Une fois corrigé, inverser : la requête complète doit recevoir sa réponse.
+test "DÉFAUT : autant de corps jamais finis que de travailleurs bloquent les autres requêtes" {
+    provide { TrHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-salle")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide {
+            Store.File(settings.db_path), RnFake, WebCache.Memory,
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+        } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 8 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let app = App.new(settings, dir.path(), rn_tuning())
+            defer app.close()
+            let ready = std.sync.Channel.unbounded<Guest>()
+            let back = std.sync.Channel.unbounded<Guest>()
+            let busy = std.sync.Atomic.new(0u64)
+            let owed = std.sync.Atomic.new(0u64)
+            scope {
+                let serving = fork { std.tasks.run_workers(2) { _i => work(ready, back, app, busy, owed) } }
+                let lobby = fork { receive_guests(listener, ready, back, owed) }
+                let done: Option<()> = try {
+                    let slow0 = cr_connect(port)?
+                    let slow1 = cr_connect(port)?
+                    cr_send(slow0, CR_STALL)
+                    cr_send(slow1, CR_STALL)
+                    for _ in 0..400 {
+                        if busy.load(.Acquire) == 2 { break }
+                        rn_pause(5)
+                    }
+                    assert busy.load(.Acquire) == 2
+                    let other = cr_connect(port)?
+                    let got = std.bytes.Bytes.new()
+                    cr_send(other, CR_HEALTH)
+                    assert !cr_answered(other, mut got, 600)
+                    // Un des envois muets part : la requête est servie.
+                    cr_close(slow0)
+                    assert cr_answered(other, mut got, 3000)
+                    cr_close(slow1)
+                    cr_close(other)
+                }
+                for _ in 0..400 {
+                    if busy.load(.Acquire) == 0 { break }
+                    rn_pause(5)
+                }
+                assert done is .Some(_) && busy.load(.Acquire) == 0
+                std.tasks.Task.cancel(move lobby)
+                std.sync.Channel.close(ready)
+                std.tasks.Task.join_ok(move serving)
+            }
+            std.sync.Channel.close_drain(move ready) { move guest => guest.dismiss() }
+            std.sync.Channel.close_drain(move back) { move guest => guest.dismiss() }
+            let _ = std.sync.Atomic.into_inner(move busy)
+            let _ = std.sync.Atomic.into_inner(move owed)
+        }
+    }
+}
+
+test "concurrence : des connexions muettes ou à moitié envoyées ne prennent aucun travailleur, et owed revient à zéro" {
+    provide { TrHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-salle")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide {
+            Store.File(settings.db_path), RnFake, WebCache.Memory,
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+        } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 64 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let app = App.new(settings, dir.path(), rn_tuning())
+            defer app.close()
+            // Une tâche dont la réponse dépasse les tampons du noyau : un client qui ne la lit pas la laisse due.
+            let user = Accounts.upsert_user("sub-a", "a@example.com", "A")?
+            let key = Accounts.create_key(user, "cle")?
+            let _ = Tasks.create(sample("gros", .Some(user), .Raw), now_unix())?
+            let text = "a".repeat(8_000_000)
+            let _ = Tasks.complete("gros", TaskResult {
+                text, words: [], segments: .None, duration: 1.0, language: "fr",
+            }, now_unix(), now_unix() + 3600)?
+            let big = "GET /v1/audio/transcriptions/gros HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer $key\r\n\r\n"
+            let ready = std.sync.Channel.unbounded<Guest>()
+            let back = std.sync.Channel.unbounded<Guest>()
+            let busy = std.sync.Atomic.new(0u64)
+            let owed = std.sync.Atomic.new(0u64)
+            scope {
+                let serving = fork { std.tasks.run_workers(2) { _i => work(ready, back, app, busy, owed) } }
+                let lobby = fork { receive_guests(listener, ready, back, owed) }
+                let done: Option<()> = try {
+                    let held: Vec<i32> = []
+                    for k in 0..12u64 {
+                        let raw = cr_connect(port)?
+                        if k % 2 == 1 { cr_send(raw, "GET /v1/models HTTP/1.1\r\nHo") }
+                        held.push(raw)
+                    }
+                    let readers: Vec<i32> = []
+                    for _ in 0..4 {
+                        let raw = cr_connect(port)?
+                        cr_send(raw, big)
+                        readers.push(raw)
+                    }
+                    for _ in 0..600 {
+                        if owed.load(.Acquire) == 4 && busy.load(.Acquire) == 0 { break }
+                        rn_pause(5)
+                    }
+                    assert owed.load(.Acquire) == 4 && busy.load(.Acquire) == 0
+                    // Les travailleurs restent libres : huit requêtes à la fois sont toutes servies.
+                    let quick: Vec<i32> = []
+                    for _ in 0..8 {
+                        let raw = cr_connect(port)?
+                        cr_send(raw, CR_HEALTH)
+                        quick.push(raw)
+                    }
+                    for raw in quick {
+                        let got = std.bytes.Bytes.new()
+                        assert cr_answered(raw, mut got, 3000)
+                        cr_close(raw)
+                    }
+                    // La moitié des lecteurs lents lit tout, l'autre part.
+                    for k in 0..readers.len() {
+                        if k % 2 == 0 {
+                            cr_close(readers[k])
+                        } else {
+                            let got = std.bytes.Bytes.new()
+                            for _ in 0..2000 {
+                                let _ = cr_drain(readers[k], mut got)
+                                if got.len() > 8_000_000 { break }
+                                rn_pause(1)
+                            }
+                            assert got.len() > 8_000_000
+                            cr_close(readers[k])
+                        }
+                    }
+                    for raw in held { cr_close(raw) }
+                }
+                for _ in 0..600 {
+                    if owed.load(.Acquire) == 0 && busy.load(.Acquire) == 0 { break }
+                    rn_pause(5)
+                }
+                assert done is .Some(_) && owed.load(.Acquire) == 0 && busy.load(.Acquire) == 0
+                std.tasks.Task.cancel(move lobby)
+                std.sync.Channel.close(ready)
+                std.tasks.Task.join_ok(move serving)
+            }
+            std.sync.Channel.close_drain(move ready) { move guest => guest.dismiss() }
+            std.sync.Channel.close_drain(move back) { move guest => guest.dismiss() }
+            let _ = std.sync.Atomic.into_inner(move busy)
+            let _ = std.sync.Atomic.into_inner(move owed)
+        }
+    }
+}

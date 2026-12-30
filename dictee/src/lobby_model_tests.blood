@@ -1,0 +1,322 @@
+/// Le modèle des connexions : la règle, pas le code. Il est exploré en entier, puis cassé à dessein.
+///
+/// Deux connexions et `workers` travailleurs. Une connexion arrive, envoie une requête (complète, ou dont le corps ne
+/// finit jamais), un travailleur la prend, la compte dans `busy`, puis répond ; la réponse est lue tout de suite ou
+/// lentement (`Owed`). Le client peut partir et le serveur s'arrêter. `used` sont les travailleurs occupés, `owed` le
+/// compteur des réponses pas lues, `closes` un fantôme qui compte les fermetures et `lost` un fantôme qui note une requête
+/// coupée par un arrêt avant le délai. Avec `auto`, les étapes internes se font d'elles-mêmes après chaque geste d'un
+/// client, ce que le vrai serveur permet d'observer.
+namespace dictee
+
+@derive(Eq, Hash, Copy)
+enum CmPhase { Absent, Idle, Ready, Taken, Busy, Reading, Owed, Closed }
+
+@derive(Eq, Hash, Copy)
+struct CmConn { phase: CmPhase, stall: bool, closes: u8 }
+
+@derive(Eq, Hash, Copy)
+enum CmServer { Running, Stopping, Stopped }
+
+/// `first` dit laquelle des deux requêtes prêtes est arrivée la première.
+@derive(Eq, Hash, Copy)
+struct CmState { a: CmConn, b: CmConn, first: u8, used: u8, owed: i8, server: CmServer, lost: bool }
+
+@derive(Eq, Hash, Copy)
+enum CmAct { Arrive(u8), Head(u8, bool), Take(u8), Count(u8), Answer(u8, bool), Read(u8), Leave(u8), Stop, Finish(bool) }
+
+@derive(Eq, Copy)
+enum CmBug { None, DoubleClose, DoubleDec, NoDec, IdleTakes }
+
+@derive(Copy)
+struct CmModel {
+    workers: u8 = 1
+    bug: CmBug = .None
+    /// La règle lit le corps dans la salle d'attente : une requête jamais finie ne prend pas de travailleur.
+    body_in_lobby: bool = true
+    /// La règle n'arrête pas le serveur tant qu'une requête reçue n'est pas finie.
+    stop_counts_ready: bool = true
+    stop: bool = true
+    slow: bool = true
+    auto: bool = false
+    safety: bool = true
+}
+
+fn cm_get(s: CmState, i: u8) -> CmConn { if i == 0 { s.a } else { s.b } }
+
+fn cm_put(mut s: CmState, i: u8, c: CmConn) {
+    if i == 0 { s.a = c } else { s.b = c }
+}
+
+fn cm_blank_conn() -> CmConn { CmConn { phase: .Absent, stall: false, closes: 0 } }
+
+fn cm_blank() -> CmState {
+    CmState { a: cm_blank_conn(), b: cm_blank_conn(), first: 0, used: 0, owed: 0, server: .Running, lost: false }
+}
+
+fn cm_close(m: CmModel, mut s: CmState, i: u8) {
+    let c = cm_get(s, i)
+    s.first = 0
+    if c.phase == .Taken || c.phase == .Busy { s.used -= 1 }
+    if c.phase == .Owed && m.bug != .NoDec { s.owed -= 1 }
+    if c.phase == .Owed && m.bug == .DoubleDec { s.owed -= 1 }
+    let times: u8 = if m.bug == .DoubleClose { 2 } else { 1 }
+    cm_put(mut s, i, CmConn { phase: .Closed, stall: c.stall, closes: c.closes + times })
+}
+
+fn cm_phase(mut s: CmState, i: u8, p: CmPhase) {
+    let c = cm_get(s, i)
+    cm_put(mut s, i, CmConn { phase: p, stall: c.stall, closes: c.closes })
+}
+
+fn cm_waiting(c: CmConn) -> bool { c.phase == .Ready || c.phase == .Taken }
+
+fn cm_busy_count(s: CmState) -> u8 {
+    (if s.a.phase == .Busy { 1u8 } else { 0 }) + (if s.b.phase == .Busy { 1u8 } else { 0 })
+}
+
+fn cm_step(m: CmModel, s: CmState, a: CmAct) -> Option<CmState> {
+    let n = cm_blank()
+    n = s
+    match a {
+        .Arrive(i) => {
+            if s.server != .Running || cm_get(s, i).phase != .Absent { return .None }
+            cm_phase(mut n, i, .Idle)
+            if m.bug == .IdleTakes { n.used += 1 }
+        },
+        .Head(i, stall) => {
+            if s.server != .Running || cm_get(s, i).phase != .Idle { return .None }
+            let phase: CmPhase = if stall && m.body_in_lobby { .Reading } else { .Ready }
+            cm_put(mut n, i, CmConn { phase, stall, closes: cm_get(s, i).closes })
+            // `first` ne compte que tant que les deux attendent : c'est alors la première arrivée.
+            if phase == .Ready && cm_get(s, 1 - i).phase == .Ready { n.first = 1 - i }
+        },
+        .Take(i) => {
+            if s.server == .Stopped || cm_get(s, i).phase != .Ready || s.used >= m.workers { return .None }
+            let other = cm_get(s, 1 - i)
+            if other.phase == .Ready && s.first != i { return .None }
+            cm_phase(mut n, i, .Taken)
+            n.used += 1
+            n.first = 0
+        },
+        .Count(i) => {
+            if s.server == .Stopped || cm_get(s, i).phase != .Taken { return .None }
+            cm_phase(mut n, i, .Busy)
+        },
+        .Answer(i, slow) => {
+            let c = cm_get(s, i)
+            if s.server == .Stopped || c.phase != .Busy || c.stall || (slow && !m.slow) { return .None }
+            n.used -= 1
+            if slow {
+                cm_phase(mut n, i, .Owed)
+                n.owed += 1
+            } else if s.server == .Stopping {
+                cm_phase(mut n, i, .Idle)
+                cm_close(m, mut n, i)
+            } else {
+                cm_phase(mut n, i, .Idle)
+            }
+        },
+        .Read(i) => {
+            if s.server == .Stopped || cm_get(s, i).phase != .Owed { return .None }
+            if s.server == .Stopping {
+                cm_close(m, mut n, i)
+            } else {
+                cm_phase(mut n, i, .Idle)
+                n.owed -= 1
+            }
+        },
+        .Leave(i) => {
+            let p = cm_get(s, i).phase
+            if s.server == .Stopped || p == .Absent || p == .Closed || p == .Taken { return .None }
+            // Un travailleur ne voit le départ qu'en lisant un corps.
+            if p == .Busy && !cm_get(s, i).stall { return .None }
+            cm_close(m, mut n, i)
+        },
+        .Stop => {
+            if !m.stop || s.server != .Running { return .None }
+            n.server = .Stopping
+            for i in 0u8..2u8 {
+                let p = cm_get(n, i).phase
+                if p == .Idle || p == .Reading { cm_close(m, mut n, i) }
+            }
+        },
+        .Finish(late) => {
+            if s.server != .Stopping { return .None }
+            let waits = cm_waiting(s.a) || cm_waiting(s.b)
+            if !late && (cm_busy_count(s) > 0 || s.owed > 0 || (m.stop_counts_ready && waits)) { return .None }
+            if !late && waits { n.lost = true }
+            n.server = .Stopped
+            for i in 0u8..2u8 {
+                let p = cm_get(n, i).phase
+                if p != .Absent && p != .Closed { cm_close(m, mut n, i) }
+            }
+        },
+    }
+    .Some(n)
+}
+
+/// Les étapes que le serveur fait de lui-même : prendre, compter, puis répondre à une requête complète.
+fn cm_settle(m: CmModel, mut s: CmState) {
+    for _ in 0..4 {
+        for i in 0u8..2u8 {
+            if cm_step(m, s, .Take(i)) is .Some(next) { s = next }
+            if cm_step(m, s, .Count(i)) is .Some(next) { s = next }
+            if cm_step(m, s, .Answer(i, false)) is .Some(next) { s = next }
+        }
+    }
+}
+
+fn cm_next(m: CmModel, s: CmState, a: CmAct) -> Option<CmState> {
+    if m.auto && (a is .Take(_) || a is .Count(_) || a is .Answer(_, _) || a is .Read(_)) { return .None }
+    let .Some(n) = cm_step(m, s, a) else { return .None }
+    if m.auto {
+        let settled = cm_blank()
+        settled = n
+        cm_settle(m, mut settled)
+        return .Some(settled)
+    }
+    .Some(n)
+}
+
+fn cm_acts(m: CmModel, s: CmState, mut out: Vec<CmAct>) {
+    for i in 0u8..2u8 {
+        for a in [
+            CmAct.Arrive(i), .Head(i, false), .Head(i, true), .Take(i), .Count(i), .Answer(i, false), .Answer(i, true),
+            .Read(i), .Leave(i),
+        ] {
+            if cm_next(m, s, a) is .Some(_) { out.push(a) }
+        }
+    }
+    for a in [CmAct.Stop, .Finish(false), .Finish(true)] {
+        if cm_next(m, s, a) is .Some(_) { out.push(a) }
+    }
+}
+
+fn cm_broke(mut broken: Vec<verify.FailureId>, op: str, what: str) {
+    broken.push(verify.FailureId.invariant(op, verify.FailureKind.Custom(what.clone())))
+}
+
+impl verify.Model<CmState, CmAct> for CmModel {
+    fn init(_m: Self, mut out: Vec<CmState>) { out.push(cm_blank()) }
+    fn actions(m: Self, s: CmState, mut out: Vec<CmAct>) { cm_acts(m, s, mut out) }
+    fn step(m: Self, s: CmState, a: CmAct) -> Option<CmState> {
+        // Une variante fautive qui compte trop est arrêtée au premier excès.
+        if s.used > 2 || s.owed < -1 || s.a.closes > 1 || s.b.closes > 1 { return .None }
+        cm_next(m, s, a)
+    }
+    fn check(m: Self, s: CmState, mut broken: Vec<verify.FailureId>) {
+        if !m.safety { return }
+        let owed: i8 = 0
+        let held: u8 = 0
+        for i in 0u8..2u8 {
+            let c = cm_get(s, i)
+            if c.phase == .Owed { owed += 1 }
+            if c.phase == .Taken || c.phase == .Busy { held += 1 }
+            if c.closes > 1 || (c.phase == .Closed && c.closes != 1) || (c.phase != .Closed && c.closes != 0) {
+                cm_broke(mut broken, "fermeture", "pas-une-fois")
+            }
+        }
+        if s.owed < 0 { cm_broke(mut broken, "owed", "sous-zero") }
+        if s.owed >= 0 && s.owed != owed { cm_broke(mut broken, "owed", "faux") }
+        if s.used != held { cm_broke(mut broken, "travailleur", "pris-sans-requete") }
+        // Un client lent : tous les travailleurs tiennent un corps jamais fini et une requête complète attend.
+        let stalled = (if s.a.phase == .Busy && s.a.stall { 1u8 } else { 0 }) + (if s.b.phase == .Busy && s.b.stall { 1u8 } else { 0 })
+        let waiting = (s.a.phase == .Ready && !s.a.stall) || (s.b.phase == .Ready && !s.b.stall)
+        if stalled >= m.workers && waiting { cm_broke(mut broken, "lent", "bloque-les-autres") }
+        if s.lost { cm_broke(mut broken, "arret", "requete-coupee") }
+    }
+}
+
+fn cm_name(a: CmAct) -> str {
+    match a {
+        .Arrive(i) => "arrive-$i",
+        .Head(i, stall) => if stall { "corps-sans-fin-$i" } else { "requete-$i" },
+        .Take(i) => "prend-$i",
+        .Count(i) => "compte-$i",
+        .Answer(i, slow) => if slow { "repond-lentement-$i" } else { "repond-$i" },
+        .Read(i) => "lit-$i",
+        .Leave(i) => "part-$i",
+        .Stop => "arret",
+        .Finish(late) => if late { "delai-echu" } else { "fin-arret" },
+    }
+}
+
+impl verify.Named<CmAct> for CmModel {
+    fn action_name(_m: Self, a: CmAct) -> str { cm_name(a) }
+}
+
+fn cm_proof(m: CmModel) -> verify.Proof<CmAct> {
+    verify.spec<CmModel, CmState, CmAct>(m).try_explore(.{ name: "salle" }).verdict
+}
+
+fn cm_trace(m: CmModel) -> str {
+    match cm_proof(m) {
+        verify.Proof.Violated { witness: .Trace { steps, .. }, .. } => {
+            let out = ""
+            for s in steps { out.push("/${cm_name(s)}") }
+            out
+        },
+        _ => "-",
+    }
+}
+
+test "le modèle des connexions est prouvé avec un travailleur" {
+    match cm_proof(CmModel {}) {
+        verify.Proof.Proved { stats: .Graph { states, edges, depth, .. } } => {
+            assert states == 133 && edges == 419 && depth == 12
+        },
+        _ => assert false,
+    }
+}
+
+test "le modèle des connexions est prouvé avec deux travailleurs" {
+    match cm_proof(CmModel { workers: 2 }) {
+        verify.Proof.Proved { stats: .Graph { states, edges, depth, .. } } => {
+            assert states == 141 && edges == 459 && depth == 12
+        },
+        _ => assert false,
+    }
+}
+
+fn cm_broken(bug: CmBug, name: str, op: str, what: str) -> verify.BreakVerdict {
+    verify.breaks(name, cm_proof(CmModel { bug }), op: .Some(op.clone()), kind: .Some(verify.FailureKind.Custom(what.clone())))
+}
+
+test "chaque règle des connexions a une variante fautive détectée" {
+    verify.assert_all_break([
+        cm_broken(.DoubleClose, "une connexion fermée deux fois", "fermeture", "pas-une-fois"),
+        cm_broken(.DoubleDec, "owed décompté deux fois", "owed", "sous-zero"),
+        cm_broken(.NoDec, "owed jamais décompté", "owed", "faux"),
+        cm_broken(.IdleTakes, "une connexion muette prend un travailleur", "travailleur", "pris-sans-requete"),
+    ])
+}
+
+// Les deux écarts du code, avec leur plus courte suite d'actions. La lecture du corps se fait dans un travailleur, avec
+// une attente d'une heure entre deux morceaux (`PAUSE_NS`). À l'arrêt, `main` attend `busy` et `owed`, pas les requêtes
+// reçues que les travailleurs n'ont pas encore comptées : ce second écart n'est que lu dans le code, et la course est
+// trop étroite pour être reproduite de façon fiable.
+test "les écarts du code : un corps sans fin bloque les autres, et l'arrêt peut couper une requête reçue" {
+    assert cm_trace(CmModel { body_in_lobby: false }) == "/arrive-0/corps-sans-fin-0/prend-0/compte-0/arrive-1/requete-1"
+    assert cm_trace(CmModel { stop_counts_ready: false }) == "/arrive-0/requete-0/arret/fin-arret"
+}
+
+test "les situations importantes des connexions sont atteintes" {
+    let m = CmModel { workers: 1 }
+    let rt = verify.ReachTracker.new()
+    let names = ["requête en attente d'un travailleur", "réponse lente pendant l'arrêt", "départ d'une réponse lente", "délai d'arrêt échu"]
+    for name in names { rt.expect(.Sometimes, name) }
+    let found = verify.spec<CmModel, CmState, CmAct>(m).try_explore(.{ name: "salle" })
+    let acts: Vec<CmAct> = []
+    for i in 0..found.space.states_len() {
+        let .Some(s) = found.space.get_cloned(i) else { continue }
+        acts.clear()
+        cm_acts(m, s, mut acts)
+        for a in acts {
+            let _ = rt.sometimes("requête en attente d'un travailleur", a is .Head(0, false) && s.used == 1)
+            let _ = rt.sometimes("réponse lente pendant l'arrêt", a is .Read(_) && s.server == .Stopping)
+            let _ = rt.sometimes("départ d'une réponse lente", a is .Leave(0) && s.a.phase == .Owed)
+            let _ = rt.sometimes("délai d'arrêt échu", a is .Finish(true) && s.used > 0)
+        }
+    }
+    rt.assert_all()
+}

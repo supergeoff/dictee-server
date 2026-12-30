@@ -1,0 +1,275 @@
+/// Le lien entre le modèle des parts et la vraie `Lane`, puis le calcul des parts et les courses réelles.
+///
+/// `conform` compare le modèle à une table jouée d'avance, chaque chemin sur deux `Lane` neuves. La prise d'un fil est
+/// `Lane.take`, l'étape que `Lane.wait` répète, et le rendu `Lane.give`. Le client parti et l'annulation passent par le
+/// vrai `Lane.wait`, avec une vraie connexion.
+namespace dictee
+
+/// Un `Tasks` dont le plafond de fils est donné ; tout le reste est celui du dessous.
+priv layer PmLimit(limit: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn carrier_limit() -> u64 { limit }
+    ..
+}
+
+/// La somme de toutes les parts pour ce plafond.
+fn pm_total(limit: u64) -> u64 needs { std.tasks.Tasks } {
+    let total: u64 = 0
+    provide { PmLimit(limit) } {
+        let lanes = Lanes.new()
+        total = request_workers() + short_task_workers() * THREADS_PER_TASK + OWN_THREADS
+            + (lanes.live.free.with { mut n => n }) + (lanes.sessions.free.with { mut n => n })
+            + (lanes.streams.free.with { mut n => n })
+        lanes.close()
+    }
+    total
+}
+
+test "la somme des parts tient dans le plafond des fils, de 44 à 5000" {
+    provide { std.tasks.PoolTasks } {
+        for limit in 44u64..5001u64 { assert pm_total(limit) <= limit }
+    }
+}
+
+// Sous 44, les minimums de chaque part dépassent le plafond : au démarrage, rien ne le dit. Une fois corrigé, inverser.
+test "DÉFAUT : sous 44 fils de plafond, la somme des parts le dépasse" {
+    provide { std.tasks.PoolTasks } {
+        for limit in 0u64..44u64 { assert pm_total(limit) > limit }
+        assert pm_total(0) == 25 && pm_total(43) == 44
+    }
+}
+
+fn pm_listening() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 4 })?
+}
+
+/// Joue `Lane.wait` pour un client qui attend `count` fils, puis le fait partir ou annule l'attente. La part ne change pas.
+fn pm_give_up(lane: Lane, count: u64, leaves: bool) -> bool
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let listener = pm_listening()?
+    defer std.sys.Net.close_quiet(move listener)
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+    let .Some(fd) = move accepted else {
+        std.sys.Net.close_quiet(move client)
+        return false
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let before = lane.free.with { mut n => n }
+    let got = true
+    scope {
+        let waiting = fork { lane.wait(count, fd) }
+        rn_pause(25)
+        if leaves {
+            std.sys.Net.close_quiet(move client)
+            got = std.tasks.Task.join_ok(move waiting)
+        } else {
+            std.tasks.Task.cancel(move waiting)
+            got = false
+            std.sys.Net.close_quiet(move client)
+        }
+    }
+    !got && (lane.free.with { mut n => n }) == before
+}
+
+@derive(Copy)
+struct PmHand { a: PmPhase = .Idle, b: PmPhase = .Idle, c: PmPhase = .Idle }
+
+fn pm_do(l0: Lane, l1: Lane, m: PmModel, mut h: PmHand, a: PmAct)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.test.Asserts } fails { std.sys.IoError } {
+    let set: fn(u8) -> u8 = { x => x }
+    let i: u8 = match a {
+        .Ask(k) | .Get(k) | .Leave(k) | .Cancel(k) | .Release(k) => set(k),
+    }
+    let lane = pm_lane(m, i)
+    let count = pm_count(m, i).to_u64()
+    let next: PmPhase = match a {
+        .Ask(_) => .Waiting,
+        .Get(_) => {
+            assert if lane == 0 { l0.take(count) } else { l1.take(count) }
+            .Holding
+        },
+        .Leave(_) | .Cancel(_) => {
+            assert if lane == 0 { pm_give_up(l0, count, a is .Leave(_))? } else { pm_give_up(l1, count, a is .Leave(_))? }
+            .Idle
+        },
+        .Release(_) => {
+            if lane == 0 { l0.give(count) } else { l1.give(count) }
+            .Idle
+        },
+    }
+    if i == 0 { h.a = next } else if i == 1 { h.b = next } else { h.c = next }
+}
+
+fn pm_run(m: PmModel, path: Vec<PmAct>) -> PmState
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.test.Asserts } fails { std.sys.IoError } {
+    let l0 = Lane { free: std.sync.Mutex.new(m.cap.to_u64()) }
+    defer l0.close()
+    let l1 = Lane { free: std.sync.Mutex.new(m.cap.to_u64()) }
+    defer l1.close()
+    let h = PmHand {}
+    for a in path { pm_do(l0, l1, m, mut h, a)? }
+    PmState {
+        a: h.a, b: h.b, c: h.c, free0: (l0.free.with { mut n => n }).to_u8(), free1: (l1.free.with { mut n => n }).to_u8(),
+    }
+}
+
+fn pm_path(path: Vec<PmAct>) -> str {
+    let name = ""
+    for a in path { name = "$name/${pm_name(a)}" }
+    name
+}
+
+struct PmSut { table: Map<str, PmState>, path: str, seen: PmState }
+
+impl verify.Sut<PmState, PmAct> for PmSut {
+    fn reset(mut sut: Self) {
+        sut.path = ""
+        if sut.table.lookup("") is .Some(s) { sut.seen = s }
+    }
+    fn apply(mut sut: Self, a: PmAct) fails { verify.Refused } {
+        sut.path = "${sut.path}/${pm_name(a)}"
+        let .Some(s) = sut.table.lookup(sut.path) else { fail verify.Refused {} }
+        sut.seen = s
+    }
+    fn observe(sut: Self) -> PmState { sut.seen }
+}
+
+test "la vraie Lane suit le modèle des parts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let m = PmModel {}
+        let table = Map.new<str, PmState>()
+        let states: Vec<PmState> = [pm_blank(m)]
+        let paths: Vec<Vec<PmAct>> = [[]]
+        let seen = Set.new<PmState>()
+        let _ = seen.insert(pm_blank(m))
+        table.insert("", pm_run(m, [])?)
+        let runs: u64 = 1
+        let at: u64 = 0
+        while at < states.len() {
+            let s = states[at]
+            let offered: Vec<PmAct> = []
+            pm_acts(m, s, mut offered)
+            for a in offered {
+                let longer = paths[at].clone()
+                longer.push(a)
+                table.insert(pm_path(longer), pm_run(m, longer)?)
+                runs += 1
+                if pm_next(m, s, a) is .Some(after) {
+                    if seen.insert(after) {
+                        states.push(after)
+                        paths.push(longer.clone())
+                    }
+                }
+            }
+            at += 1
+        }
+        let sp = verify.spec<PmModel, PmState, PmAct>(m)
+        let found = sp.try_explore(.{ name: "conform" })
+        assert found.verdict is .Proved { .. }
+        let sut = PmSut { table, path: "", seen: pm_blank(m) }
+        sp.conform(found.space, mut sut, .{ name: "conform" })
+        assert found.space.states_len() == 24 && runs == 79
+    }
+}
+
+test "concurrence : un flux de petites demandes relayées retarde sans fin une demande plus grande sur la vraie Lane" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = pm_listening()?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        // La part des synthèses et des flux, réduite à six : une synthèse en prend quatre, un flux trois.
+        let lane = Lane { free: std.sync.Mutex.new(6u64) }
+        defer lane.close()
+        assert lane.take(STREAM_THREADS) && lane.take(STREAM_THREADS)
+        let done = std.sync.Atomic.new(false)
+        scope {
+            let waiting = fork {
+                let got = lane.wait(SPEECH_THREADS, fd)
+                done.store(got, .Release)
+                got
+            }
+            // Chaque relais rend un flux puis en reprend un : jamais plus de trois fils libres.
+            for _ in 0..50 {
+                lane.give(STREAM_THREADS)
+                rn_pause(5)
+                assert lane.take(STREAM_THREADS)
+                rn_pause(5)
+            }
+            assert !done.load(.Acquire)
+            lane.give(STREAM_THREADS)
+            lane.give(STREAM_THREADS)
+            assert std.tasks.Task.join_ok(move waiting)
+        }
+        lane.give(SPEECH_THREADS)
+        assert lane.take(6)
+        let _ = std.sync.Atomic.into_inner(move done)
+    }
+}
+
+/// Un preneur : il prend, garde un instant puis rend. Selon son rang, son client est déjà parti ou son attente est
+/// annulée.
+fn pm_taker(lane: Lane, rank: u64, port: u16, listener: std.os.Fd, served: std.sync.Atomic<u64>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll } {
+    let count = 1 + rank % 4
+    for round in 0..6u64 {
+        if (rank + round) % 5 == 4 {
+            // L'attente est annulée ; si les fils sont déjà pris, ils sont rendus.
+            let taken = race {
+                { lane.take(count) },
+                {
+                    let _ = try std.tasks.sleep(std.time.millis(200))
+                    false
+                },
+            }
+            if taken { lane.give(count) }
+            continue
+        }
+        let opened: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+        let .Some(client) = move opened else { return }
+        let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+        let .Some(fd) = move accepted else {
+            std.sys.Net.close_quiet(move client)
+            return
+        }
+        if (rank + round) % 3 == 0 {
+            std.sys.Net.close_quiet(move client)
+            if lane.wait(count, fd) {
+                lane.give(count)
+                let _ = served.fetch_add(1, .AcqRel)
+            }
+        } else {
+            if lane.wait(count, fd) {
+                rn_pause(2)
+                lane.give(count)
+                let _ = served.fetch_add(1, .AcqRel)
+            }
+            std.sys.Net.close_quiet(move client)
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+test "concurrence : après des prises, des clients partis et des annulations, la part est entière" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 64 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let lane = Lane { free: std.sync.Mutex.new(6u64) }
+        defer lane.close()
+        let served = std.sync.Atomic.new(0u64)
+        let _ = std.tasks.run_workers(8) { rank => pm_taker(lane, rank, port, listener, served) }
+        assert served.load(.Acquire) > 0
+        assert lane.take(6) && !lane.take(1)
+        lane.give(6)
+        // Une attente annulée pendant que la part est vide ne prend rien.
+        assert lane.take(6)
+        assert pm_give_up(lane, 1, false)?
+        assert pm_give_up(lane, 1, true)?
+        lane.give(6)
+        assert lane.take(6) && !lane.take(1)
+        let _ = std.sync.Atomic.into_inner(move served)
+    }
+}
