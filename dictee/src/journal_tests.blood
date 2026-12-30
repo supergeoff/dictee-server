@@ -1,0 +1,183 @@
+/// Le journal sous des transcriptions complètes : ce qui vient du contenu ou du client ne doit pas y paraître (LOG-06 et
+/// LOG-09). Chaque donnée porte un marqueur unique, puis tout ce que dictee écrit sur Stdio est relu.
+namespace dictee
+
+/// La graine commune aux propriétés de ce fichier.
+const GP_LOG_SEED: u64 = 20_270_101
+
+/// Les marqueurs cherchés dans le journal, en minuscules. Le dernier est le base64 des octets audio.
+const GP_MARKS: [str; 8] = [
+    "gptexte7q", "gpnom7q", "gpprompt7q", "gpgloss7q", "gpentete7q", "gpmail7q", "gpaudio7", "r1bbvurjtz",
+]
+
+/// Un envoi dont le nom de fichier, les en-têtes de partie, le `prompt` et les octets audio portent un marqueur. `salt`
+/// change l'audio : un envoi identique rejoindrait la tâche précédente.
+fn gp_upload(fields: Vec<(str, str)>, salt: u8) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    let all = fields.clone()
+    all.push(("prompt", "GPPROMPT7Q"))
+    for f in all { body.push_str("--b\r\ncontent-disposition: form-data; name=\"${f.0}\"\r\n\r\n${f.1}\r\n") }
+    body.push_str("--b\r\ncontent-disposition: form-data; name=\"file\"; filename=\"GPNOM7Q.wav\"\r\n")
+    body.push_str("x-gp-partie: GPENTETE7Q\r\n\r\n")
+    body.push_bytes(wav_header(32000).view_of())
+    body.push_byte(salt)
+    for _ in 0..3999 { body.push_str("GPAUDIO7") }
+    body.push_str("GPAUDIO")
+    body.push_str("\r\n--b--\r\n")
+    std.bytes.Bytes.into_vec(move body)
+}
+
+fn gp_headers() -> Vec<(str, str)> {
+    [
+        ("authorization", "Bearer x"), ("content-type", "multipart/form-data; boundary=b"),
+        ("x-openwebui-user-email", "gpmail7q@exemple.test"), ("x-gp-entete", "GPENTETE7Q"),
+        ("user-agent", "GPENTETE7Q"),
+    ]
+}
+
+fn gp_post(listener: std.os.Fd, app: App, fields: Vec<(str, str)>, salt: u8) -> str needs { World } {
+    let got = app_ask(listener, app, "POST", "/v1/audio/transcriptions", gp_headers(), gp_upload(fields, salt))
+    "${got.status} ${app_text(got)}"
+}
+
+/// Attend, deux secondes au plus, que le journal contienne `part`.
+fn gp_until_written(part: str) needs { std.sys.Stdio.CaptureControl, std.tasks.Tasks } {
+    for _ in 0..400 {
+        let written = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
+        if written.contains(part) { return }
+        let _ = try std.tasks.sleep(std.time.millis(5))
+    }
+}
+
+/// La première ligne du journal qui contient un marqueur, ou rien.
+fn gp_leak(journal: str) -> str {
+    for line in journal.lines() {
+        let low = std.text.lower(line)
+        for mark in GP_MARKS {
+            if low.contains(mark) { return line.clone() }
+        }
+    }
+    ""
+}
+
+test "gp : LOG-09 une transcription réussie, échouée, annulée ou en flux n'écrit aucun contenu dans le journal" {
+    provide { AppHost, std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-journal")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path(), 16)?
+        provide {
+            Store.File(settings.db_path), RnFake, WebCache.Memory,
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+        } {
+            let user = Accounts.upsert_user("gp", "gpmail7q@exemple.test", "Gp")?
+            Accounts.save_settings(user, .Some("GPGLOSS7Q (souvent entendu : gpgloss7q bis)"), .Some("GPGLOSS7Q"), .None)?
+            let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let app = App.new(settings, dir.path(), rn_tuning())
+            defer app.close()
+            scope {
+                let working = fork { app.runner.serve() }
+                RnControl.says(["GPTEXTE7Q"])
+                let cases: Vec<(Vec<(str, str)>, u8)> = [
+                    ([("model", "dictee")], 1u8), ([("model", "dictee-clean")], 2), ([("model", "dictee-diarize")], 3),
+                    ([("stream", "true")], 4), ([("model", "dictee-clean"), ("stream", "true")], 5),
+                    ([("response_format", "verbose_json")], 6),
+                ]
+                for case in cases {
+                    let answer = gp_post(listener, app, case.0, case.1)
+                    assert answer.starts_with("200 ") && answer.contains("GPTEXTE7Q")
+                }
+                // Une requête refusée après la lecture de ses champs.
+                assert gp_post(listener, app, [("language", "GPPROMPT7Q")], 7).starts_with("400 ")
+
+                RnControl.says(["!failed"])
+                let broken: Vec<(Vec<(str, str)>, u8)> = [([("model", "dictee")], 8u8), ([("stream", "true")], 9)]
+                for case in broken {
+                    let answer = gp_post(listener, app, case.0, case.1)
+                    assert !answer.starts_with("200 ")
+                }
+
+                RnControl.says(["GPTEXTE7Q"])
+                RnControl.hold(true)
+                let calls = RnControl.calls()
+                let queued = gp_post(listener, app, [("background", "true")], 10)
+                assert queued.starts_with("200 ")
+                let from = queued.find("\"id\":\"") ?? queued.len()
+                let rest: str = queued[from + 6..].clone()
+                let id: str = rest[0..rest.find("\"") ?? rest.len()].clone()
+                rn_until_calls(calls + 1)
+                let stopped = app_ask(listener, app, "POST", "/v1/audio/transcriptions/$id/cancel", gp_headers(), [])
+                assert stopped.status == 200 && app_text(stopped).contains("cancelled")
+                RnControl.hold(false)
+                // La tâche annulée écrit sa ligne avant que le lanceur s'arrête.
+                gp_until_written("task=$id user=$user")
+                app.runner.stop()
+                std.tasks.Task.cancel(move working)
+            }
+            let journal = std.sys.Stdio.CaptureControl.stderr_text()?
+            assert journal.contains("status=completed") && journal.contains("status=failed")
+            assert journal.contains("status=cancelled") && journal.contains("route=transcriptions")
+            assert gp_leak(journal) == ""
+        }
+    }
+}
+
+// LIMITE : le champ `model` vient du client et passe dans le journal, filtré et coupé à 64 caractères. C'est conforme à
+// LOG-06, mais en tension avec LOG-09 : un client peut y faire écrire un texte de son choix, sans espace.
+test "LIMITE : le champ model fait paraître dans le journal jusqu'à 64 caractères filtrés du client" {
+    provide { AppHost, std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-journal")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide {
+            Store.File(settings.db_path), RnFake, WebCache.Memory,
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+        } {
+            let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let app = App.new(settings, dir.path(), rn_tuning())
+            defer app.close()
+            let sent = "mot.de.passe:${"a".repeat(60)} fin"
+            let answer = gp_post(listener, app, [("model", sent.clone()), ("language", "xx-nope")], 1)
+            assert answer.starts_with("400 ")
+            let journal = std.sys.Stdio.CaptureControl.stderr_text()?
+            assert journal.contains("model=mot.de.passe:${"a".repeat(51)} mode=")
+        }
+    }
+}
+
+test "gp : les lignes de tâche et de requête tiennent sur une ligne et ne reprennent aucun contenu" {
+    let rt = verify.ReachTracker.new()
+    for name in ["avec erreur", "compte par défaut", "nombres absents"] { rt.expect(.Sometimes, name) }
+    verify.property(seed: GP_LOG_SEED, trials: 2000) { mut t =>
+        let secret = "GPTEXTE7Q ${t.utf8(20)}"
+        let failed = t.bool()
+        let result = TaskResult { text: secret.clone(), words: [], segments: .None, duration: 1.0, language: "fr" }
+        let task = Task {
+            id: "t1", owner: if t.bool() { .Some(t.int_span(1, 1000)) } else { .None }, model: secret.clone(),
+            params: TaskParams {
+                language: secret.clone(), mode: .Clean, glossary: [], instructions: .Some(secret.clone()),
+            },
+            response_format: secret.clone(), granularities: [secret.clone()], upload_sha256: secret.clone(),
+            status: .Failed, error_code: if failed { .Some("failed") } else { .None },
+            error_message: .Some(secret.clone()), duration: t.pick(100_000).to_f64() / 7.0, progress: 0.5,
+            cuts: .None, result: .Some(result), attempts: t.int_span(0, 5), created_at: 1, started_at: .None,
+            completed_at: .None, expires_at: .None,
+        }
+        let _ = rt.sometimes("avec erreur", failed)
+        let _ = rt.sometimes("compte par défaut", task.owner is .None)
+        let absent = t.bool()
+        let _ = rt.sometimes("nombres absents", absent)
+        let stats = RunStats {
+            chunks: if absent { .None } else { .Some(3) }, llm_ms: if absent { .None } else { .Some(5) },
+            retries: 0, engine_ms: 1,
+        }
+        let line = task_line(task, stats)
+        let value = t.utf8(100)
+        let request = trace_line(Trace { model: loggable(value), task: "t1" })
+        !line.contains("\n") && !line.contains("GPTEXTE7Q") && !request.contains("\n") && !request.contains("\r")
+    }
+    rt.assert_all()
+}

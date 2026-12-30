@@ -1,0 +1,582 @@
+/// Données générées sur les lecteurs de données du client : formulaires, en-têtes, cookies, trames et JSON.
+///
+/// Chaque propriété tire soit des octets quelconques, soit une entrée valide qui a été abîmée, pour que les premiers
+/// contrôles soient franchis. Un arrêt du programme ferait échouer toute la suite ; les compteurs d'atteinte montrent
+/// que des entrées acceptées et des entrées refusées sont réellement jouées.
+namespace dictee
+
+/// La graine commune aux propriétés de ce fichier.
+const GP_SEED: u64 = 20_261_230
+
+// Générateurs.
+
+/// Des morceaux qui comptent pour les lecteurs visés.
+const GP_WORDS: [str; 40] = [
+    "\r\n", "\r", "\n", "--", "--b", "\r\n--b", "\r\n--b--", ": ", ":", ";", "=", "\"", "\\", "%", "%C3", "&", " ", "é",
+    "{", "}", "[", "]", ",", "\\ud800", "1e999", "NaN", "Infinity", "-", "0", "99999999999999999999", "null", "true",
+    "filename=", "name=", "Content-Disposition", "bytes=", "boundary=", "\0", "*", "+",
+]
+
+/// Un texte d'entrée : l'un des modèles, abîmé de zéro à quatre fois, ou des octets quelconques.
+fn gp_mutate(mut t: std.Tape, models: Vec<str>) -> Vec<u8> {
+    if t.pick(8) == 0 { return t.bytes(48) }
+    let out: Vec<u8> = std.bytes.of_str(models[t.pick(models.len())])
+    let turns = t.pick(5)
+    for _ in 0..turns {
+        let n = out.len()
+        let at = t.pick(n + 1)
+        let span = t.pick(9)
+        let end = std.num.min(at + span, n)
+        let next: Vec<u8> = []
+        let kind = t.pick(6)
+        next.push_bytes(out.view_of()[0..at])
+        match kind {
+            // Retire un morceau.
+            0 => next.push_bytes(out.view_of()[end..n]),
+            // Insère un morceau connu.
+            1 => {
+                next.push_bytes(std.bytes.of_str(GP_WORDS[t.pick(GP_WORDS.len())]))
+                next.push_bytes(out.view_of()[at..n])
+            },
+            // Insère des octets quelconques.
+            2 => {
+                let noise = t.bytes(6)
+                next.push_bytes(noise.view_of())
+                next.push_bytes(out.view_of()[at..n])
+            },
+            // Répète un morceau.
+            3 => {
+                next.push_bytes(out.view_of()[at..end])
+                next.push_bytes(out.view_of()[at..n])
+            },
+            // Coupe la fin.
+            4 => {},
+            // Change un octet.
+            _ => {
+                next.push(t.pick(256).to_u8())
+                if at < n { next.push_bytes(out.view_of()[at + 1..n]) }
+            },
+        }
+        out = move next
+    }
+    out
+}
+
+fn gp_text(mut t: std.Tape, models: Vec<str>) -> str {
+    std.text.from_utf8_lossy(gp_mutate(mut t, models))
+}
+
+// Multipart.
+
+const GP_FORM: str = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x.wav\"\r\nContent-Type: audio/wav\r\n\r\nzz\r\n--b--\r\n"
+
+/// Ce que le découpage rend d'un corps donné par blocs de `size` octets : le résumé des parties, et le nombre d'octets
+/// de données. Les octets d'une partie sont mis bout à bout avant d'être lus comme un texte.
+fn gp_pieces(raw: [u8], size: u64) -> (str, u64, bool) {
+    let m = Multipart.new("b")
+    let out = ""
+    let data: Vec<u8> = []
+    let total: u64 = 0
+    let at: u64 = 0
+    let turns: u64 = 0
+    loop {
+        turns += 1
+        assert turns < 100_000
+        match move try m.next() {
+            .Err(_) => { return ("${out}illisible", total, false) },
+            .Ok(piece) => match move piece {
+                .More => {
+                    if at >= raw.len { break }
+                    let to = std.num.min(at + size, raw.len)
+                    m.rx.push_bytes(raw[at..to])
+                    at = to
+                },
+                .Part { name, is_file } => out.push("[$name,$is_file:"),
+                .Data(d) => {
+                    total += d.len()
+                    data.append_move(d.clone())
+                },
+                .PartEnd => {
+                    out.push("${std.text.from_utf8_lossy(data)}]")
+                    data = []
+                },
+                .NextPart => out.push("+"),
+            },
+        }
+    }
+    ("$out|${std.text.from_utf8_lossy(data)}", total, true)
+}
+
+test "gp : un multipart abîmé est découpé ou refusé, sans rendre plus d'octets qu'il n'en a reçus" {
+    let rt = verify.ReachTracker.new()
+    for name in ["accepté", "refusé", "une partie finie"] { rt.expect(.Sometimes, name) }
+    verify.property(seed: GP_SEED, trials: 1500) { mut t =>
+        let raw = gp_mutate(mut t, [GP_FORM, "\r\n$GP_FORM", "--b--", ""])
+        let size = 1 + t.pick(64)
+        let (seen, total, ok) = gp_pieces(raw.view_of(), size)
+        let _ = rt.sometimes("accepté", ok && seen.contains("["))
+        let _ = rt.sometimes("refusé", !ok)
+        let _ = rt.sometimes("une partie finie", seen.contains("]"))
+        total <= raw.len()
+    }
+    rt.assert_all()
+}
+
+test "gp : un formulaire qui commence par sa frontière se découpe pareil quelle que soit la taille des blocs" {
+    let rt = verify.ReachTracker.new()
+    for name in ["accepté", "refusé"] { rt.expect(.Sometimes, name) }
+    verify.property(seed: GP_SEED, trials: 800) { mut t =>
+        // Seule la suite du corps est abîmée : le préambule vide est le cas où la règle tient.
+        let raw: Vec<u8> = std.bytes.of_str("--b")
+        let tail = gp_mutate(mut t, [GP_FORM[3..].clone(), "--\r\n", "\r\n\r\nx\r\n--b--"])
+        raw.push_bytes(tail.view_of())
+        let whole = gp_pieces(raw.view_of(), 100_000)
+        let _ = rt.sometimes("accepté", whole.2)
+        let _ = rt.sometimes("refusé", !whole.2)
+        let same = true
+        for size in [1u64, 2, 3, 5, 7, 16] {
+            let got = gp_pieces(raw.view_of(), size)
+            if got.0 != whole.0 || got.2 != whole.2 { same = false }
+        }
+        same
+    }
+    rt.assert_all()
+}
+
+// DÉFAUT : la règle « le résultat ne dépend pas du découpage réseau » est cassée quand le corps commence par une fin de
+// ligne. `Multipart.start` saute alors les octets jusqu'au premier tiret du bloc reçu : si le bloc s'arrête après la
+// fin de ligne, les octets suivants qui précèdent le tiret ne sont plus sautés et le corps est refusé. Ce test constate
+// le défaut avec la plus petite entrée trouvée ; il échouera quand le défaut sera corrigé.
+test "DÉFAUT : un préambule « \\rx » est accepté en un bloc et refusé si le bloc s'arrête après le retour chariot" {
+    let raw = std.bytes.of_str("\rx--b--")
+    assert gp_pieces(raw, 100).2
+    assert !gp_pieces(raw, 1).2
+    // La même chose avec la fin de ligne complète.
+    let line = std.bytes.of_str("\r\nx--b--")
+    assert gp_pieces(line, 100).2 && !gp_pieces(line, 2).2
+}
+
+test "gp : la frontière, les champs de formulaire, les en-têtes et le décodage en pour cent" {
+    provide { std.sys.Host } {
+        let rt = verify.ReachTracker.new()
+        for name in ["frontière lue", "frontière absente", "formulaire lu", "formulaire illisible"] {
+            rt.expect(.Sometimes, name)
+        }
+        let kinds: Vec<str> = [
+            "multipart/form-data; boundary=b", "application/x-www-form-urlencoded", "text/plain",
+            "multipart/form-data; boundary=\"b\"; charset=utf-8",
+        ]
+        verify.property(seed: GP_SEED, trials: 1500) { mut t =>
+            let kind = gp_text(mut t, kinds)
+            let boundary = form_boundary(kind)
+            let _ = rt.sometimes("frontière lue", boundary is .Some(_))
+            let _ = rt.sometimes("frontière absente", boundary is .None)
+            let body = gp_mutate(mut t, [GP_FORM, "a=1&b=%C3%A9&a=+&=&c", ""])
+            let fields = form_fields(if t.bool() { kind.clone() } else { kinds[t.pick(kinds.len())].clone() }, body)
+            let _ = rt.sometimes("formulaire lu", fields is .Some(_))
+            let _ = rt.sometimes("formulaire illisible", fields is .None)
+
+            let lines = header_lines(gp_text(mut t, ["Host: x\r\nA-B:  c \r\nsans deux points\r\n: vide\r\n"]))
+            let named = true
+            for h in lines {
+                if h.0 != h.0.lower() || h.0.contains("\r\n") || h.1.contains("\r\n") { named = false }
+            }
+
+            let raw = gp_text(mut t, ["%41%C3%A9+%2B%zz", "%", "a%4"])
+            let plus = t.bool()
+            let decoded = decode_percent(raw, plus)
+            // Un octet illisible devient un caractère de remplacement de trois octets.
+            let bounded = decoded.len() <= 3 * raw.len()
+            let untouched = raw.contains("%") || plus || decoded == raw
+            let some = match boundary {
+                .Some(b) => !b.is_empty(),
+                .None => true,
+            }
+            named && bounded && untouched && some
+        }
+        rt.assert_all()
+    }
+}
+
+// Trames WebSocket.
+
+fn gp_frame(mut t: std.Tape) -> Vec<u8> {
+    let key: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let out = std.bytes.Bytes.new()
+    for _ in 0..1 + t.pick(3) {
+        let opcodes = [0u8, 1u8, 2u8, 8u8, 9u8, 10u8]
+        let payload = t.bytes(140)
+        http.ws_encode_frame_into(mut out, t.pick(4) != 0, opcodes[t.pick(6)], payload, .Some(key))
+    }
+    let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    match t.pick(5) {
+        0 => bytes,
+        1 => {
+            bytes[t.pick(bytes.len())] = t.pick(256).to_u8()
+            bytes
+        },
+        2 => {
+            let cut = t.pick(bytes.len() + 1)
+            bytes.view_of()[0..cut].to_vec()
+        },
+        3 => {
+            // Une longueur annoncée sur huit octets, jusqu'à la plus grande.
+            let big: Vec<u8> = [0x80u8 | t.pick(16).to_u8(), 0xffu8]
+            let length = if t.bool() { std.u64.MAX - t.pick(20) } else { t.pick(40_000_000) }
+            for i in 0..8 { big.push((length >> (56 - 8 * i.to_u32())).to_u8()) }
+            let noise = t.bytes(12)
+            big.push_bytes(noise.view_of())
+            big
+        },
+        _ => t.bytes(64),
+    }
+}
+
+test "gp : une trame ne consomme jamais plus que ce qui est reçu et son refus tient dans une trame de fermeture" {
+    let rt = verify.ReachTracker.new()
+    for name in ["trame", "refus", "incomplète", "trop grande", "au revoir", "pas d'au revoir"] {
+        rt.expect(.Sometimes, name)
+    }
+    verify.property(seed: GP_SEED, trials: 4000) { mut t =>
+        let v = gp_frame(mut t)
+        let fragments: Option<u64> = match t.pick(3) {
+            0 => .None,
+            1 => .Some(t.pick(100)),
+            _ => .Some(16_777_216 - t.pick(5)),
+        }
+        let good = match read_frame(v.view_of(), fragments) {
+            .Frame { opcode, payload, consumed, .. } => {
+                let _ = rt.sometimes("trame", true)
+                consumed <= v.len() && payload.len() <= consumed && (opcode <= 2 || opcode >= 8 && opcode <= 10)
+            },
+            .Refused { code, reason } => {
+                let _ = rt.sometimes("refus", true)
+                let _ = rt.sometimes("trop grande", code == 1009)
+                reason.len() <= 123 && (code == 1002 || code == 1009)
+            },
+            .Incomplete => {
+                let _ = rt.sometimes("incomplète", true)
+                true
+            },
+        }
+        let rx = std.bytes.Bytes.new()
+        rx.push_bytes(v)
+        let before = rx.len()
+        let ended = said_goodbye(mut rx)
+        let _ = rt.sometimes("au revoir", ended)
+        let _ = rt.sometimes("pas d'au revoir", !ended)
+        good && rx.len() <= before
+    }
+    rt.assert_all()
+}
+
+// Cookies de session.
+
+test "gp : seul un cookie signé par la bonne clé et non modifié rend des champs, qui sont ceux signés" {
+    let rt = verify.ReachTracker.new()
+    for name in ["relu", "autre clé", "modifié", "trop vieux", "daté du futur", "en-tête quelconque"] {
+        rt.expect(.Sometimes, name)
+    }
+    verify.property(seed: GP_SEED, trials: 1500) { mut t =>
+        let fields: Vec<(str, J)> = []
+        for i in 0..1 + t.pick(4) {
+            let value = if t.bool() { J.Str(t.utf8(24)) } else { J.Int(t.int_span(-1000, 1000)) }
+            fields.push(("k$i", move value))
+        }
+        let at: i64 = 1_700_000_000 + t.int_span(0, 1000)
+        let value = sign(dump(.Obj(fields.clone()), .SpacedAscii), "bonne", at)
+        let good = false
+        match t.pick(5) {
+            0 => {
+                let s = Session.read("a=1; session=$value", "bonne", at + t.int_span(0, SESSION_SECONDS))
+                let _ = rt.sometimes("relu", true)
+                good = dump(.Obj(s.fields.clone()), .SpacedAscii) == dump(.Obj(fields), .SpacedAscii)
+            },
+            1 => {
+                let other = t.ascii(12)
+                let s = Session.read("session=$value", other, at)
+                let _ = rt.sometimes("autre clé", other != "bonne")
+                good = other == "bonne" || s.fields.is_empty()
+            },
+            2 => {
+                let changed = gp_text(mut t, [value.clone()])
+                let s = Session.read("session=$changed", "bonne", at)
+                // L'en-tête se découpe sur les points-virgules et ses guillemets sont retirés : seule une valeur
+                // réellement différente de l'original doit être refusée.
+                let same = match session_cookie("session=$changed") {
+                    .Some(found) => found == value,
+                    .None => false,
+                }
+                let _ = rt.sometimes("modifié", !same)
+                good = same || s.fields.is_empty()
+            },
+            3 => {
+                let late = t.int_span(1, 100_000)
+                let future = t.bool()
+                let now = if future { at - late } else { at + SESSION_SECONDS + late }
+                let s = Session.read("session=$value", "bonne", now)
+                let _ = rt.sometimes("trop vieux", !future)
+                let _ = rt.sometimes("daté du futur", future)
+                good = s.fields.is_empty()
+            },
+            _ => {
+                let header = gp_text(mut t, ["session=abc.def.ghi", "session=\"\"; session=.", "=;=;session"])
+                let s = Session.read(header, "bonne", at)
+                let _ = rt.sometimes("en-tête quelconque", true)
+                good = s.fields.is_empty()
+            },
+        }
+        good
+    }
+    rt.assert_all()
+}
+
+// JSON, base64 et paramètres de la voix.
+
+const GP_SPEECH: str = "{\"model\":\"tts-1\",\"input\":\"Bonjour à tous.\",\"voice\":\"alloy\",\"response_format\":\"mp3\",\"speed\":1.5}"
+
+/// Le même texte en UTF-16, avec ou sans marque d'ordre.
+priv fn gp_utf16(text: str, big: bool, mark: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if mark { out.push_bytes(if big { [0xFEu8, 0xFFu8] } else { [0xFFu8, 0xFEu8] }) }
+    for c: u32 in text.chars() {
+        let unit = std.num.min(c, 0xFFFF)
+        let high = (unit >> 8).to_u8()
+        let low = (unit & 255).to_u8()
+        out.push(if big { high } else { low })
+        out.push(if big { low } else { high })
+    }
+    out
+}
+
+test "gp : un JSON, un texte encodé ou un base64 quelconques sont lus ou refusés sans arrêt" {
+    let rt = verify.ReachTracker.new()
+    for name in ["JSON lu", "JSON refusé", "corps lu", "corps illisible", "base64 lu", "base64 refusé"] {
+        rt.expect(.Sometimes, name)
+    }
+    verify.property(seed: GP_SEED, trials: 3000) { mut t =>
+        let text = gp_text(mut t, [GP_SPEECH, "[1,[2,{\"a\":null}],\"\\ud800\\udc00\",-1.5e3,true]", "{}", "1"])
+        let parsed: bool = match move try py_json(text) {
+            .Ok(v) => {
+                let _ = v.clone()
+                true
+            },
+            .Err(_) => false,
+        }
+        let _ = rt.sometimes("JSON lu", parsed)
+        let _ = rt.sometimes("JSON refusé", !parsed)
+
+        let body: Vec<u8> = match t.pick(3) {
+            0 => gp_utf16(text, t.bool(), t.bool()),
+            1 => gp_mutate(mut t, [GP_SPEECH]),
+            _ => t.bytes(32),
+        }
+        let read = body_text(body.view_of())
+        let _ = rt.sometimes("corps lu", read is .Some(_))
+        let _ = rt.sometimes("corps illisible", read is .None)
+
+        let raw = t.bytes(40)
+        let coded = std.enc.base64_str(raw, .Standard)
+        let exact = match py_b64decode(coded) {
+            .Some(back) => back == raw,
+            .None => false,
+        }
+        let damaged = gp_text(mut t, [coded, "AAAA", "AA==", "A==="])
+        let decoded = py_b64decode(damaged)
+        let _ = rt.sometimes("base64 lu", decoded is .Some(_))
+        let _ = rt.sometimes("base64 refusé", decoded is .None)
+        let sized = match decoded {
+            .Some(b) => b.len() <= damaged.len() / 4 * 3,
+            .None => true,
+        }
+        exact && sized
+    }
+    rt.assert_all()
+}
+
+test "gp : les paramètres de la voix acceptés ont une vitesse de 0,25 à 4 et un texte à dire" {
+    let rt = verify.ReachTracker.new()
+    for name in ["accepté", "refusé", "vitesse refusée"] { rt.expect(.Sometimes, name) }
+    verify.property(seed: GP_SEED, trials: 3000) { mut t =>
+        let body: Vec<u8> = if t.bool() {
+            gp_mutate(mut t, [GP_SPEECH])
+        } else {
+            let speeds: Vec<str> = [
+                "0.25", "4", "4.0000001", "0.2499999", "0", "-1", "1e999", "NaN", "Infinity", "true", "\"2\"", "null",
+                "99999999999999999999",
+            ]
+            std.bytes.of_str("{\"input\":\"ok\",\"speed\":${speeds[t.pick(speeds.len())]}}")
+        }
+        let trace = SpeechTrace { started: 0 }
+        match move try speech_params(body.view_of(), mut trace) {
+            .Ok(p) => {
+                let _ = rt.sometimes("accepté", true)
+                p.speed >= MIN_SPEED && p.speed <= MAX_SPEED && has_speech(p.text)
+                    && speech_content_type(p.format) is .Some(_) && trace.model.len() <= 256
+            },
+            .Err(e) => {
+                let _ = rt.sometimes("refusé", true)
+                let _ = rt.sometimes("vitesse refusée", e.param == .Some("speed"))
+                e.status == 400
+            },
+        }
+    }
+    rt.assert_all()
+}
+
+// Phrases, plages et journal.
+
+/// Les caractères de `text` qui ne sont pas des espaces, dans l'ordre.
+fn gp_marks(text: str) -> str {
+    let out = ""
+    for c: u32 in text.chars() {
+        if !is_py_space(c) { out.push_scalar(c) }
+    }
+    out
+}
+
+test "gp : les phrases ne sont jamais vides et ne perdent ni ne déplacent aucun caractère" {
+    let rt = verify.ReachTracker.new()
+    for name in ["plusieurs morceaux", "un seul morceau", "aucun morceau"] { rt.expect(.Sometimes, name) }
+    verify.property(seed: GP_SEED, trials: 2000) { mut t =>
+        let text = gp_text(mut t, [
+            "Bonjour. Il est 3.14 ! « Oui » ? … fin", "motsansaucuneespacetreslongtreslong, puis, des, virgules.",
+            "...\n\n !! \n a", "",
+        ])
+        let max = 1 + t.pick(40)
+        let pieces = split_sentences(text, max)
+        let _ = rt.sometimes("plusieurs morceaux", pieces.len() > 1)
+        let _ = rt.sometimes("un seul morceau", pieces.len() == 1)
+        let _ = rt.sometimes("aucun morceau", pieces.is_empty())
+        let full = true
+        let joined = ""
+        for p in pieces {
+            if p.is_empty() { full = false }
+            joined.push(p)
+        }
+        full && gp_marks(joined) == gp_marks(text)
+    }
+    rt.assert_all()
+}
+
+test "gp : un Range quelconque donne 200, 206 ou 416, avec une plage qui est dans le mp3" {
+    let rt = verify.ReachTracker.new()
+    for name in ["200", "206", "416"] { rt.expect(.Sometimes, name) }
+    verify.property(seed: GP_SEED, trials: 3000) { mut t =>
+        let mp3: Vec<u8> = []
+        for i in 0..t.pick(20) { mp3.push(i.to_u8()) }
+        let range: str = if t.bool() {
+            let first = if t.bool() { "${t.pick(25)}" } else { "" }
+            let last = if t.bool() { "${t.pick(25)}" } else { "" }
+            "bytes=$first-$last"
+        } else {
+            gp_text(mut t, ["bytes=0-", "bytes=-999999999999999", "bytes=999999999999999-", " BYTES = 1 - 2 ", "bytes"])
+        }
+        let size = mp3.len()
+        let reply = mp3_reply(mp3, range)
+        let _ = rt.sometimes("200", reply.status == 200)
+        let _ = rt.sometimes("206", reply.status == 206)
+        let _ = rt.sometimes("416", reply.status == 416)
+        match reply.status {
+            200 => reply.body == mp3,
+            206 => {
+                let n = reply.body.len()
+                if n == 0 || n > size { false } else {
+                    let start = reply.body[0].to_u64()
+                    reply.body == mp3[start..start + n].to_vec()
+                        && reply.headers.any { h => h.0 == "content-range" && h.1 == "bytes $start-${start + n - 1}/$size" }
+                }
+            },
+            416 => reply.body.is_empty(),
+            _ => false,
+        }
+    }
+    rt.assert_all()
+}
+
+test "gp : LOG-06 une valeur du client tient sur 64 caractères de l'alphabet permis" {
+    let rt = verify.ReachTracker.new()
+    for name in ["coupée", "vide", "remplacée"] { rt.expect(.Sometimes, name) }
+    verify.property(seed: GP_SEED, trials: 3000) { mut t =>
+        let value: str = if t.bool() { t.utf8(200) } else { gp_text(mut t, ["dictee-clean", "a\r\nb c", ""]) }
+        let out = loggable(value)
+        let alnum = Alnum.load()
+        let count: u64 = 0
+        let known = true
+        for c: u32 in out.chars() {
+            count += 1
+            if !(alnum.has(c) || c == '_' || c == '.' || c == ':' || c == '/' || c == '-' || c == '?') { known = false }
+        }
+        let _ = rt.sometimes("coupée", count == 64)
+        let _ = rt.sometimes("vide", out == "-")
+        let _ = rt.sometimes("remplacée", out.contains("?"))
+        known && count >= 1 && count <= 64
+    }
+    rt.assert_all()
+}
+
+// Événements Realtime.
+
+const GP_UPDATE: str = "{\"type\":\"session.update\",\"session\":{\"type\":\"transcription\",\"audio\":{\"input\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":16000},\"transcription\":{\"model\":\"dictee\",\"language\":\"fr\",\"keywords\":[\"a\"],\"prompt\":\"b\"},\"turn_detection\":{\"type\":\"server_vad\",\"silence_duration_ms\":300}}}}}"
+
+test "gp : les réglages d'un session.update abîmé sont refusés ou restent dans leurs bornes" {
+    let rt = verify.ReachTracker.new()
+    for name in ["accepté", "refusé"] { rt.expect(.Sometimes, name) }
+    verify.property(seed: GP_SEED, trials: 3000) { mut t =>
+        let text = gp_text(mut t, [GP_UPDATE])
+        let server_vad = t.bool()
+        match move try py_json(text) {
+            .Err(_) => true,
+            .Ok(event) => match move try read_session(event.get("session"), LiveSettings {}, server_vad) {
+                .Ok(config) => {
+                    let _ = rt.sometimes("accepté", true)
+                    config.rate >= MIN_RATE.to_u64() && config.rate <= MAX_RATE.to_u64() && (config.silence_ms ?? 1) > 0
+                },
+                .Err(e) => {
+                    let _ = rt.sometimes("refusé", true)
+                    e.status == 400
+                },
+            },
+        }
+    }
+    rt.assert_all()
+}
+
+// Chaque essai ouvre une vraie connexion : peu d'essais, beaucoup d'événements par essai.
+test "gp : une connexion Realtime reçoit des événements abîmés et finit par sa ligne de journal" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
+        let rt = verify.ReachTracker.new()
+        for name in ["réglages acceptés", "erreur rendue"] { rt.expect(.Sometimes, name) }
+        verify.property(seed: GP_SEED, trials: 40, shrink_replays: 8) { mut t =>
+            let models: Vec<str> = [
+                "{\"type\":\"session.update\",\"session\":{\"audio\":{\"input\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":16000}}}}}",
+                GP_UPDATE, "{\"type\":\"input_audio_buffer.append\",\"audio\":\"AAAAAAAA\",\"event_id\":\"e\"}",
+                COMMIT_EVENT, CLEAR_EVENT,
+            ]
+            // Le premier événement, valide, assure que des réglages sont acceptés.
+            let events: Vec<str> = [models[0].clone()]
+            for _ in 0..4 + t.pick(12) {
+                events.push(if t.bool() { models[t.pick(models.len())].clone() } else { gp_text(mut t, models) })
+            }
+            let heard = std.sync.Channel.unbounded<str>()
+            defer std.sync.Channel.release(move heard)
+            let notes: Option<str> = try session_with(false, true, "normal", LiveLimits {}, false) { mut peer =>
+                for event in events { peer.say(event) }
+                peer.say("{\"type\":\"gp\",\"event_id\":\"gp_fin\"}")
+                let _ = heard.send(peer.until("gp_fin"))
+            }
+            std.sync.Channel.close(heard)
+            let seen: str = match move try heard.recv() {
+                .Ok(line) => line,
+                .Err(_) => "",
+            }
+            let _ = rt.sometimes("réglages acceptés", seen.contains("session.updated"))
+            let _ = rt.sometimes("erreur rendue", seen.contains("\"type\":\"error\""))
+            match move notes {
+                .Some(journal) => journal.contains("route=realtime user=default"),
+                .None => false,
+            }
+        }
+        rt.assert_all()
+    }
+}

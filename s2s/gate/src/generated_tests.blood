@@ -1,0 +1,214 @@
+/// Données générées sur ce que le relais lit d'un client : requêtes, offres SDP, événements et trames WebSocket.
+namespace gate
+
+/// La graine commune aux propriétés de ce fichier.
+const GG_SEED: u64 = 20_270_103
+
+/// Des morceaux qui comptent pour les lecteurs visés.
+const GG_WORDS: [str; 34] = [
+    "\r\n", "\r", "\n", "--", "--b", "\r\n--b", ":", ";", "=", "\"", "\\", " ", "é", "{", "}", ",", "m=", "m=audio ",
+    "a=mid:", "a=rtpmap:", "&", "%", "%C3", "+", "NaN", "Infinity", "-", "name=", "sdp", "type", "Bearer ", "k",
+    "boundary=", "\0",
+]
+
+/// Un des modèles, abîmé de zéro à quatre fois, ou des octets quelconques.
+fn gg_mutate(mut t: std.Tape, models: Vec<str>) -> Vec<u8> {
+    if t.pick(8) == 0 { return t.bytes(48) }
+    let out: Vec<u8> = std.bytes.of_str(models[t.pick(models.len())])
+    let turns = t.pick(5)
+    for _ in 0..turns {
+        let n = out.len()
+        let at = t.pick(n + 1)
+        let end = std.num.min(at + t.pick(9), n)
+        let next: Vec<u8> = []
+        let kind = t.pick(5)
+        next.push_bytes(out.view_of()[0..at])
+        match kind {
+            0 => next.push_bytes(out.view_of()[end..n]),
+            1 => {
+                next.push_bytes(std.bytes.of_str(GG_WORDS[t.pick(GG_WORDS.len())]))
+                next.push_bytes(out.view_of()[at..n])
+            },
+            2 => {
+                next.push_bytes(out.view_of()[at..end])
+                next.push_bytes(out.view_of()[at..n])
+            },
+            3 => {},
+            _ => {
+                next.push(t.pick(256).to_u8())
+                if at < n { next.push_bytes(out.view_of()[at + 1..n]) }
+            },
+        }
+        out = move next
+    }
+    out
+}
+
+fn gg_text(mut t: std.Tape, models: Vec<str>) -> str {
+    std.text.from_utf8_lossy(gg_mutate(mut t, models))
+}
+
+/// Le nombre de lignes `m=` d'un texte SDP.
+fn gg_media(sdp: str) -> u64 {
+    let count: u64 = 0
+    for line in sdp.replace("\r\n", "\n").split("\n") {
+        if line.starts_with("m=") { count += 1 }
+    }
+    count
+}
+
+const GG_OFFER: str = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=rtpmap:111 opus/48000/2\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:1\r\n"
+
+test "gg : la réponse SDP a autant de sections média que l'offre" {
+    provide { std.sys.Host } {
+        let rt = verify.ReachTracker.new()
+        for name in ["répondue", "refusée", "plusieurs sections"] { rt.expect(.Sometimes, name) }
+        verify.property(seed: GG_SEED, trials: 2000) { mut t =>
+            let offer = gg_text(mut t, [GG_OFFER, "m=", "m=\nm=audio\n", "v=0\r\n"])
+            let wanted = gg_media(offer)
+            match sdp_answer(offer) {
+                .Some(answer) => {
+                    let _ = rt.sometimes("répondue", true)
+                    let _ = rt.sometimes("plusieurs sections", wanted > 1)
+                    gg_media(answer) == wanted
+                },
+                .None => {
+                    let _ = rt.sometimes("refusée", true)
+                    wanted == 0
+                },
+            }
+        }
+        rt.assert_all()
+    }
+}
+
+// DÉFAUT : la réponse SDP n'a pas de borne sur le nombre de sections. Chaque ligne « m= » de trois octets donne une
+// section de plusieurs centaines d'octets, donc une offre dans la limite de taille fait une réponse bien plus grosse.
+test "DÉFAUT : la réponse SDP est plus de trente fois plus grande qu'une offre de mille lignes m=" {
+    provide { std.sys.Host } {
+        let offer = "m=\n".repeat(1000)
+        let answer = sdp_answer(offer) ?? ""
+        assert answer.len() > 30 * offer.len()
+    }
+}
+
+test "gg : une offre de formulaire abîmée est lue ou refusée sans arrêt" {
+    let rt = verify.ReachTracker.new()
+    for name in ["offre lue", "offre refusée"] { rt.expect(.Sometimes, name) }
+    verify.property(seed: GG_SEED, trials: 3000) { mut t =>
+        let kind = gg_text(mut t, [
+            "multipart/form-data; boundary=b", "application/x-www-form-urlencoded", "multipart/form-data; boundary=\"b\"",
+            "application/sdp",
+        ])
+        let body = gg_mutate(mut t, [
+            "--b\r\nContent-Disposition: form-data; name=\"sdp\"\r\n\r\nv=0\r\nm=audio 9\r\n\r\n--b--\r\n",
+            "sdp=v%3D0%0Am%3Daudio&x=%C3%A9", "",
+        ])
+        let got = offer_of(kind, body.view_of())
+        let _ = rt.sometimes("offre lue", got is .Some(_))
+        let _ = rt.sometimes("offre refusée", got is .None)
+        match got {
+            .Some(sdp) => sdp.len() <= 3 * body.len(),
+            .None => true,
+        }
+    }
+    rt.assert_all()
+}
+
+test "gg : sans la clé exacte, toute requête reçoit 401" {
+    let rt = verify.ReachTracker.new()
+    for name in ["refusée", "acceptée", "cible abîmée"] { rt.expect(.Sometimes, name) }
+    verify.property(seed: GG_SEED, trials: 3000) { mut t =>
+        let target = gg_text(mut t, ["/v1/realtime?model=x", "*", "", "v1"])
+        let rest = "upgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-version: 13\r\nsec-websocket-key: AAAAAAAAAAAAAAAAAAAAAA=="
+        // Une valeur qui n'est pas exactement la clé, à des espaces de bord près.
+        let value = gg_text(mut t, ["Bearer K", "bearer k", "Bearer kk", "Bearer ", "Basic k", "Bearer  k", "Bearer k"])
+        let exact = std.text.trim(value) == "Bearer k" || value.contains("\r") || value.contains("\n")
+        let other = judge("$rest\r\nauthorization: $value", target, "k")
+        let _ = rt.sometimes("refusée", !exact && other == 401)
+        let good = judge("Authorization: Bearer k\r\n$rest", target, "k")
+        let _ = rt.sometimes("acceptée", good == 101)
+        let _ = rt.sometimes("cible abîmée", good == 400 || good == 404)
+        let noise = gg_text(mut t, ["authorization: Bearer k", "authorization:", ":\r\n:"])
+        let bare = judge(noise, target, "k")
+        (exact || other == 401) && good != 401 && (noise.contains("Bearer k") || bare == 401)
+    }
+    rt.assert_all()
+}
+
+test "gg : seul un événement qui contient le type clear est pris pour un clear" {
+    let rt = verify.ReachTracker.new()
+    for name in ["clear", "autre", "zéros"] { rt.expect(.Sometimes, name) }
+    verify.property(seed: GG_SEED, trials: 3000) { mut t =>
+        let text = gg_text(mut t, [
+            "{\"type\":\"input_audio_buffer.clear\"}", "{\"type\":\"input_audio_buffer.clear\",\"x\":NaN}",
+            "{\"type\":\"input_audio_buffer.append\",\"audio\":\"NaN\"}", "[\"input_audio_buffer.clear\"]",
+            "{\"a\":\"\\\"\",\"b\":-Infinity}",
+        ])
+        let clear = is_clear(text)
+        let _ = rt.sometimes("clear", clear)
+        let _ = rt.sometimes("autre", !clear)
+        let zeroed = finite(text)
+        let _ = rt.sometimes("zéros", zeroed != text)
+        let untouched = text.contains("NaN") || text.contains("Infinity") || zeroed == text
+        (!clear || text.contains(CLEAR_TYPE)) && untouched && zeroed.len() <= text.len()
+    }
+    rt.assert_all()
+}
+
+/// Des trames du client, masquées, avec des clear, puis abîmées.
+fn gg_frames(mut t: std.Tape) -> Vec<u8> {
+    let key: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let out = std.bytes.Bytes.new()
+    for _ in 0..1 + t.pick(4) {
+        let opcodes = [0u8, 1u8, 2u8, 8u8, 9u8, 10u8]
+        let opcode = opcodes[t.pick(6)]
+        let payload: Vec<u8> = if opcode == 8 && t.bool() {
+            // Une fermeture ordinaire, de code 1000.
+            [3u8, 232u8]
+        } else if t.bool() {
+            std.bytes.of_str("{\"type\":\"input_audio_buffer.clear\"}")
+        } else {
+            t.bytes(40)
+        }
+        http.ws_encode_frame_into(mut out, t.pick(4) != 0, opcode, payload, .Some(key))
+    }
+    let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    match t.pick(4) {
+        0 => {
+            bytes[t.pick(bytes.len())] = t.pick(256).to_u8()
+            bytes
+        },
+        1 => {
+            let cut = t.pick(bytes.len() + 1)
+            bytes.view_of()[0..cut].to_vec()
+        },
+        2 => t.bytes(40),
+        _ => bytes,
+    }
+}
+
+test "gg : des trames abîmées sont relayées ou ferment les deux côtés sans arrêt" {
+    provide { std.sys.Host } {
+        let rt = verify.ReachTracker.new()
+        for name in ["relayée", "clear remplacé", "refus du protocole", "fermeture", "en attente"] {
+            rt.expect(.Sometimes, name)
+        }
+        verify.property(seed: GG_SEED, trials: 1500) { mut t =>
+            let from = Side.new(false)
+            let to = Side.new(true)
+            let raw = gg_frames(mut t)
+            from.rx.push_bytes(raw)
+            let replaced: u64 = 0
+            let ended = transfer(mut from, mut to, "{}", mut replaced)
+            let _ = rt.sometimes("relayée", ended is .None && !to.tx.is_empty())
+            let _ = rt.sometimes("clear remplacé", replaced > 0)
+            let _ = rt.sometimes("refus du protocole", ended == .Some(1011))
+            let _ = rt.sometimes("fermeture", ended is .Some(_) && ended != .Some(1011))
+            let _ = rt.sometimes("en attente", ended is .None)
+            // Un code rendu dit que le côté lu est fini.
+            (ended is .None || from.ended) && replaced <= 4
+        }
+        rt.assert_all()
+    }
+}
