@@ -134,7 +134,7 @@ test "les redirections ne quittent pas le site" {
             let icon = ask_site("GET", "/icon.svg", [("cookie", "session=x")], "")?
             assert icon.status == 200 && icon.header("vary") is .None && icon.header("set-cookie") is .None
             let slash = ask_site("GET", "/login/?a=1", [], "")?
-            assert slash.status == 307 && (slash.header("location") ?? "").ends_with("/login?a=1")
+            assert slash.status == 307 && (slash.header("location") ?? "") == "/login?a=1"
             // Une erreur du fournisseur d'identité ne renvoie nulle part ailleurs.
             let failed = ask_site("GET", "/auth/callback?error=x&error_uri=http://autre.exemple.test", [], "")?
             assert failed.status == 400 && failed.header("location") is .None

@@ -1,4 +1,4 @@
 > GET /health/
 < 307
 < content-length: 0
-< location: http://banc.test/health
+< location: /health
