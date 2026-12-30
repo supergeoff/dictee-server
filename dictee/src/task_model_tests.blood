@@ -371,6 +371,24 @@ test "une tâche acceptée finit ou reste pour le redémarrage" {
     assert live is .Proved { .. }
 }
 
+// `try_liveness` ne compte que les cycles : un état bloqué, où plus rien n'avance, lui échappe. Tant que quelqu'un attend,
+// une étape garantie par l'équité doit donc rester possible.
+test "une tâche acceptée n'est jamais bloquée" {
+    let m = TmModel { longs: 2, short: false, flux: true, crashes: 1, pannes: 1, bug: .None }
+    let found = verify.spec<TmModel, TmState, TmAct>(m).try_explore(.{ name: "bloque" })
+    assert found.verdict is .Proved { .. }
+    let waited = false
+    for i in 0..found.space.states_len() {
+        let .Some(s) = found.space.get_cloned(i) else { continue }
+        if !(s.server && (s.a.status == .Queued || s.a.status == .Running)) { continue }
+        waited = true
+        let acts: Vec<TmAct> = []
+        verify.Model.actions(m, s, mut acts)
+        assert acts.any { a => verify.Temporal.law(m, a) is .Some(_) }
+    }
+    assert waited
+}
+
 test "sans retour de la base, une tâche acceptée peut attendre sans fin" {
     let m = TmModel { longs: 2, short: false, flux: true, crashes: 1, pannes: 1, bug: .None }
     let sp = verify.spec<TmModel, TmState, TmAct>(m)

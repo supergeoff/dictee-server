@@ -253,6 +253,24 @@ test "le flux finit par être servi si les demandes passent dans l'ordre" {
     assert sp.try_liveness(found.space, .{ name: "famine" }) is .Proved { .. }
 }
 
+// `try_liveness` ne compte que les cycles : un état bloqué, où plus rien n'avance, lui échappe. Tant que quelqu'un attend,
+// une étape garantie par l'équité doit donc rester possible.
+test "un flux qui attend n'est jamais bloqué" {
+    let m = pm_hungry(true)
+    let found = verify.spec<PmModel, PmState, PmAct>(m).try_explore(.{ name: "bloque" })
+    assert found.verdict is .Proved { .. }
+    let waited = false
+    for i in 0..found.space.states_len() {
+        let .Some(s) = found.space.get_cloned(i) else { continue }
+        if !(s.c == .Waiting) { continue }
+        waited = true
+        let acts: Vec<PmAct> = []
+        verify.Model.actions(m, s, mut acts)
+        assert acts.any { a => verify.Temporal.law(m, a) is .Some(_) }
+    }
+    assert waited
+}
+
 test "sans ordre, des petites demandes relayées retardent sans fin le flux" {
     let sp = verify.spec<PmModel, PmState, PmAct>(pm_hungry(false))
     let found = sp.try_explore(.{ name: "famine" })
