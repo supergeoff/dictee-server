@@ -34,7 +34,7 @@ test "l'empreinte d'un fichier se calcule, et celle d'un fichier absent non" {
 }
 
 /// Répond `answers[i]` à la i-ième connexion reçue.
-fn answer(listener: std.os.Fd, answers: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn answer(listener: std.os.Fd, answers: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     for reply in answers {
         let .Ok(fd) = move try std.sys.Net.accept(listener) else { return }
         let opened: Option<http.Socket> = try http.Socket.from_fd(move fd)
@@ -56,7 +56,8 @@ fn ok(body: str) -> str {
 
 test "un modèle n'est installé qu'une fois vérifié" {
     let address: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(2130706433), port: 0 }
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        tls.Unaudited } {
     let listener = std.sys.Net.listen(address, .{ backlog: 8 })?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
@@ -95,7 +96,7 @@ test "CPL-08 : un fichier conforme n'est pas retéléchargé" {
     provide {
         std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Net.Live,
         std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, http.LiteralLookup,
-        http.tls.Live, std.tasks.PoolTasks
+        tls.Unaudited, http.tls.Live, std.tasks.PoolTasks
     } {
         let dir = std.test.TempDir.new_in("/tmp", "pull")?
         defer std.test.TempDir.close_quiet(move dir)

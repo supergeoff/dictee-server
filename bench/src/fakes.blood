@@ -165,7 +165,7 @@ priv fn describe(service: str, got: Got) -> str {
 
 /// Attend la barrière et le délai d'une réponse ; rend faux si le client raccroche avant.
 priv fn hold(a: Answer, mut w: Wire, state: Shared<Mutex<FakeState>>) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let started = std.sys.Clock.now()
     loop {
         let waited = std.sys.Clock.now() - started
@@ -182,7 +182,7 @@ priv fn queue_key(service: str, path: str) -> str {
 }
 
 priv fn serve_one(service: str, move fd: std.os.Fd, state: Shared<Mutex<FakeState>>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let .Ok(sock) = move try http.Socket.from_fd(move fd) else { return }
     let w = Wire { sock: move sock, rx: std.bytes.Bytes.new(), eof: false }
     loop {
@@ -231,7 +231,7 @@ priv fn serve_one(service: str, move fd: std.os.Fd, state: Shared<Mutex<FakeStat
 
 /// Sert `service` sur `port` jusqu'à l'annulation du scope.
 pub fn serve_fake(service: str, port: u16, state: Shared<Mutex<FakeState>>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
     let options = std.sys.ListenOptions { backlog: 512 }
     let made = try std.sys.Net.listen(std.sys.SocketAddr.unspecified(port), options)
     let .Ok(listener) = move made else {
@@ -264,7 +264,7 @@ priv fn accept_all(listener: std.os.Fd, queue: std.sync.Channel<std.os.Fd>) need
 }
 
 priv fn serve_queue(service: str, queue: std.sync.Channel<std.os.Fd>, state: Shared<Mutex<FakeState>>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     loop {
         match move try queue.recv() {
             .Ok(fd) => serve_one(service, move fd, state),

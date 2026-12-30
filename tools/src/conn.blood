@@ -36,7 +36,7 @@ pub fn after_s(seconds: u64) -> u64 needs { std.sys.Clock } {
 }
 
 pub fn Conn.send(mut conn: Conn, event: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Stop } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Stop } {
     let deadline = std.sys.Clock.now() + SEND_NS
     if (try conn.ws.send_text(event, deadline)) is .Err(_) {
         fail .Broken("ConnectionClosedError ${conn.closed ?? "connexion fermée"}")
@@ -45,7 +45,7 @@ pub fn Conn.send(mut conn: Conn, event: str)
 
 /// Lit un message avant `deadline` ; rend faux quand rien n'est arrivé.
 fn Conn.pump(mut conn: Conn, deadline: u64) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     match read_message(mut conn.ws, deadline) {
         .Text(text) => {
             match parse_json(text) {
@@ -64,7 +64,7 @@ fn Conn.pump(mut conn: Conn, deadline: u64) -> bool
 
 /// Attend jusqu'à `until` en lisant ce qui arrive.
 pub fn Conn.idle(mut conn: Conn, until: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Stop } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { Stop } {
     let end = if until < conn.limit { until } else { conn.limit }
     while std.sys.Clock.now() < end {
         if conn.closed is .None {
@@ -92,7 +92,7 @@ pub fn Conn.assert_healthy(conn: Conn, start: u64) fails { Stop } {
 /// L'indice du premier événement, à partir de `start`, qui vérifie `wanted`. Un événement `error` ou une fermeture
 /// font échouer.
 pub fn Conn.wait_for(mut conn: Conn, wanted: |std.json.Value| -> bool, seconds: u64, start: u64) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Stop } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Stop } {
     let own = after_s(seconds)
     let deadline = if own < conn.limit { own } else { conn.limit }
     let i = start
@@ -115,7 +115,7 @@ pub fn Conn.wait_for(mut conn: Conn, wanted: |std.json.Value| -> bool, seconds: 
 
 /// Le premier événement d'un des types `kind`.
 pub fn Conn.wait_kind(mut conn: Conn, kind: str, seconds: u64, start: u64) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Stop } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Stop } {
     conn.wait_for({ e => kind_of(e) == kind }, seconds, start)?
 }
 
@@ -131,14 +131,14 @@ pub fn Conn.seen(conn: Conn, start: u64) -> str {
     "[${std.text.join(kinds, ", ")}]"
 }
 
-pub fn Conn.close(move conn: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn Conn.close(move conn: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let Conn { ws, .. } = move conn
     ws.close(http.WsClose.normal(), 1000)
 }
 
 /// Envoie le PCM à peu près en temps réel, en morceaux de 50 ms, et rend l'instant du dernier.
 pub fn Conn.stream_pcm(mut conn: Conn, pcm: [u8]) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Stop } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { Stop } {
     let .Ok(size) = try chunk_size(CHUNK_MS) else { fail .Script("ValueError morceaux de 20 à 100 ms") }
     let start = std.sys.Clock.now()
     let sent: u64 = 0

@@ -59,18 +59,18 @@ pub fn Wire.open(port: u16) -> Wire needs { std.sys.Net, std.sys.Poll } fails { 
     Wire { sock: http.Socket.from_fd(move fd)?, rx: std.bytes.Bytes.new(), eof: false }
 }
 
-pub fn Wire.close(move w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn Wire.close(move w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     w.sock.close()
 }
 
-pub fn Wire.send(mut w: Wire, bytes: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn Wire.send(mut w: Wire, bytes: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let until = std.sys.Clock.now() + 60_000_000_000
     let sent: Option<()> = try w.sock.write_all(bytes, until)
     sent.is_some()
 }
 
 /// Lit encore des octets, au plus jusqu'à `until` ; rend faux si le délai est passé sans rien.
-pub fn Wire.fill(mut w: Wire, until: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn Wire.fill(mut w: Wire, until: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     if w.eof { return true }
     let got: Option<u64> = try w.sock.read(mut w.rx, 65536, until)
     if got is .None && std.sys.Clock.now() >= until { return false }
@@ -126,7 +126,7 @@ pub fn lower(s: str) -> str {
 }
 
 /// Lit la tête d'une réponse ; `None` si le serveur a fermé ou si `until` est passé.
-pub fn Wire.read_head(mut w: Wire, until: u64) -> Option<Reply> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn Wire.read_head(mut w: Wire, until: u64) -> Option<Reply> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     loop {
         if find_bytes(w.rx, b"\r\n\r\n", 0) is .Some(end) {
             let text = std.text.from_utf8_lossy(w.rx.view_range(0, end))
@@ -142,7 +142,7 @@ pub fn Wire.read_head(mut w: Wire, until: u64) -> Option<Reply> needs { std.sys.
 
 /// Lit le corps annoncé par la tête `r`. Rend faux si le flux est coupé avant sa fin.
 pub fn Wire.read_body(mut w: Wire, mut r: Reply, head_only: bool, until: u64) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     if head_only || r.status == 204 || r.status == 304 { return true }
     let out = std.bytes.Bytes.new()
     let whole = false
@@ -194,7 +194,7 @@ pub fn Got.header(g: Got, name: str) -> str {
 }
 
 /// Lit une requête entière, corps compris ; `None` si le client part avant sa fin.
-pub fn Wire.read_request(mut w: Wire, until: u64) -> Option<Got> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn Wire.read_request(mut w: Wire, until: u64) -> Option<Got> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let end = 0
     loop {
         if find_bytes(w.rx, b"\r\n\r\n", 0) is .Some(at) {

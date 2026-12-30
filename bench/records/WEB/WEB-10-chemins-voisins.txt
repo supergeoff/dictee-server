@@ -11,7 +11,7 @@
 > GET /icon.svg/
 < 307
 < content-length: 0
-< location: http://banc.test/icon.svg
+< location: /icon.svg
 > GET /favicon.ico
 < 404
 < content-length: 89

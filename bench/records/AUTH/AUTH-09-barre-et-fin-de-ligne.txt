@@ -1,4 +1,4 @@
 > GET /v1/audio/transcriptions/a%0d%0aSet-Cookie:%20session=x%0d%0aX:%20/
 < 307
 < content-length: 0
-< location: http://banc.test/v1/audio/transcriptions/a%0D%0ASet-Cookie:%20session=x%0D%0AX:%20
+< location: /v1/audio/transcriptions/a%0D%0ASet-Cookie:%20session=x%0D%0AX:%20

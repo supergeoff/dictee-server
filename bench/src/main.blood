@@ -63,7 +63,7 @@ priv fn pick_target(name: str) -> Target needs { std.sys.Env } {
 
 /// Sert les faux services jusqu'à l'annulation.
 priv fn serve_all(state: Shared<Mutex<FakeState>>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
     let _ = std.tasks.run_workers(8) { i =>
         match i {
             0 => serve_fake("asr", ASR_PORT, state),
@@ -81,7 +81,7 @@ priv fn serve_all(state: Shared<Mutex<FakeState>>)
 /// Mesure l'original et, sauf `--target python`, la cible, devant les faux services.
 priv fn perf_main(name: str, original: Target, target: Target) -> u8
     needs {
-        std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks
+        std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, tls.Tls
     } {
     let dir = std.sys.Env.var("BENCH_DIR") ?? "/tmp/banc-dictee"
     let state = Shared.new_mutex(FakeState.new())
@@ -99,7 +99,7 @@ priv fn perf_main(name: str, original: Target, target: Target) -> u8
 /// Joue toutes les familles demandées et rend le nombre de cas et la liste des échecs.
 priv fn play(move fakes: Shared<Mutex<FakeState>>, mode: Mode, target: Target, only: Vec<str>, case_filter: str) -> (u64, Vec<str>, Vec<str>)
     needs {
-        std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio
+        std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls
     } {
     let dir = std.sys.Env.var("BENCH_DIR") ?? "/tmp/banc-dictee"
     let records = std.sys.Env.var("BENCH_RECORDS") ?? "bench/records"
@@ -115,7 +115,7 @@ pub fn main() -> u8
     let o = parse(args)
     if o.command == "perf" {
         let status: u8 = 1
-        provide { std.tasks.PoolTasks } {
+        provide { std.tasks.PoolTasks, tls.Unaudited } {
             status = perf_main(o.target, pick_target("python"), pick_target(o.target))
         }
         return status
@@ -133,7 +133,7 @@ pub fn main() -> u8
     let ran: u64 = 0
     let failed: Vec<str> = []
     let missing: Vec<str> = []
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, tls.Unaudited } {
         scope {
             let fakes = fork { serve_all(state) }
             let result = play(state.share(), mode, target, o.only, o.case_filter)

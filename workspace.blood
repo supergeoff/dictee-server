@@ -1,7 +1,7 @@
 Workspace {
     members: ["dictee", "s2s/gate", "crispasr", "tools", "bench"]
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
     ]
 }

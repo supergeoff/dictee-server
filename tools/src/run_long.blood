@@ -85,7 +85,8 @@ fn run_raw(key: str, fields: [(str, str)], wav: [u8]) -> RunRaw needs { RunWorld
 }
 
 /// Lit jusqu'à voir `marker` ; rend faux si l'échéance passe ou si dictee ferme avant.
-fn run_read_until(mut raw: RunRaw, marker: str, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn run_read_until(mut raw: RunRaw, marker: str, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     loop {
         if run_has(raw.seen.view_of(), marker) { return true }
         if std.sys.Clock.now() >= deadline { return false }

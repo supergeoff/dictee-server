@@ -3,7 +3,7 @@
 namespace bench
 
 pub fn speech_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     tts_cases(mut b)
     cln_cases(mut b)
     glo_cases(mut b)

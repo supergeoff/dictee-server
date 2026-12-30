@@ -11,7 +11,7 @@ priv const DAY: i64 = 86400
 priv const FORM_LIMIT: u64 = 262144
 
 pub fn web_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     web_login_cases(mut b)
     web_callback_cases(mut b)
     web_token_cases(mut b)
@@ -30,13 +30,13 @@ pub fn web_cases(mut b: Bench)
 
 /// Ouvre un programme neuf sur une base neuve pour le cas suivant.
 priv fn fresh(mut b: Bench, id: str) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     b.group("WEB", []) && b.case(id)
 }
 
 /// Comme `fresh`, avec des réglages propres ou une base complétée.
 priv fn fresh_with(mut b: Bench, id: str, env: Vec<(str, str)>, seed: str) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("WEB", env) { return false }
     b.seed = seed.clone()
     b.case(id)
@@ -227,7 +227,7 @@ priv fn state_fields(bytes: [u8], key: str) -> str {
 
 /// Envoie une requête, note la réponse par `web_note` et la rend.
 priv fn web(mut b: Bench, r: Req) -> Reply
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     let head_only = r.method == "HEAD"
     let empty = Reply { status: 0, headers: [], body: [] }
     let .Some(w) = b.send(r) else { return empty }
@@ -246,14 +246,14 @@ priv fn web(mut b: Bench, r: Req) -> Reply
 
 /// Une requête GET avec un cookie, et une ligne qui dit de qui il est.
 priv fn page(mut b: Bench, path: str, cookie: str, who: str) -> Reply
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     b.note("cookie envoyé : $who")
     web(mut b, with_cookie(get(path), cookie))
 }
 
 /// Un `POST` de formulaire avec la session d'Anna et son jeton.
 priv fn submit(mut b: Bench, path: str, fields: Vec<(str, str)>, label: str) -> Reply
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     let all: Vec<(str, str)> = [("csrf", CSRF)]
     for f in fields { all.push((f.0.clone(), f.1.clone())) }
     let cookie = anna()
@@ -275,7 +275,7 @@ priv struct Flow {
 
 /// Demande `/login` avec `cookie` et rend ce que la redirection et le cookie portent.
 priv fn start_login(mut b: Bench, cookie: str) -> Flow
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     let r = web(mut b, with_cookie(get("/login"), cookie))
     let target = r.header("location")
     Flow {
@@ -434,7 +434,7 @@ priv fn note_exchanges(mut b: Bench, flow: Flow) {
 
 /// Le retour du fournisseur d'identité avec la requête donnée, puis les échanges et le journal.
 priv fn come_back(mut b: Bench, flow: Flow, query: str) -> Reply
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     b.note("cookie envoyé : celui de /login")
     let shown = query.replace("state=${flow.state}", "state=<state>")
     b.note("retour : $shown")
@@ -446,7 +446,7 @@ priv fn come_back(mut b: Bench, flow: Flow, query: str) -> Reply
 
 /// Comme un GET, mais sans noter la ligne de requête, qui porte des valeurs aléatoires.
 priv fn silent_get(mut b: Bench, path: str, cookie: str) -> Reply
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let empty = Reply { status: 0, headers: [], body: [] }
     let .Ok(w) = move try Wire.open(APP_PORT) else { return empty }
     let headers: Vec<(str, str)> = []
@@ -475,7 +475,7 @@ priv fn note_web_journal(mut b: Bench) needs { std.sys.Fs, std.sys.Clock } {
 
 /// Une connexion complète dont le jeton d'identité suit `changes`, signé selon `how`.
 priv fn login_with(mut b: Bench, how: str, changes: Vec<(str, str)>) -> Reply
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     jwks(mut b)
     let flow = start_login(mut b, "")
     let token = jwt_of(b, how, claims(flow.nonce, changes))
@@ -486,7 +486,7 @@ priv fn login_with(mut b: Bench, how: str, changes: Vec<(str, str)>) -> Reply
 }
 
 priv fn web_login_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if fresh(mut b, "WEB-01/sans-session") {
         let _ = web(mut b, get("/"))
         let _ = web(mut b, get("/?saved=1"))
@@ -529,7 +529,7 @@ priv fn web_login_cases(mut b: Bench)
 }
 
 priv fn web_callback_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if fresh(mut b, "WEB-03/es256") {
         let r = login_with(mut b, "es", [])
         check(mut b, "une seule ligne de journal", b.case_log().len() == 1)
@@ -624,7 +624,7 @@ priv fn web_callback_cases(mut b: Bench)
 
 /// Une connexion de plus dans le même cas, sur les mêmes clés.
 priv fn login_again(mut b: Bench, changes: Vec<(str, str)>) -> Reply
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     let flow = start_login(mut b, "")
     let token = jwt_of(b, "es", claims(flow.nonce, changes))
     token_answer(mut b, token)
@@ -635,14 +635,14 @@ priv fn login_again(mut b: Bench, changes: Vec<(str, str)>) -> Reply
 
 /// Un jeton refusé ou accepté : un programme neuf, une connexion complète.
 priv fn token_case(mut b: Bench, id: str, how: str, changes: Vec<(str, str)>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if b.case(id) {
         let _ = login_with(mut b, how, changes)
     }
 }
 
 priv fn web_token_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("WEB", []) { return }
     let now = unix_now()
     token_case(mut b, "WEB-04/jeton-nonce-faux", "es", [("nonce", "\"autre-nonce\"")])
@@ -679,7 +679,7 @@ priv fn userinfo_answer(mut b: Bench, body: str) {
 
 /// Une connexion dont le jeton suit `changes` et dont `userinfo` répond `body`.
 priv fn userinfo_case(mut b: Bench, id: str, changes: Vec<(str, str)>, body: str)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if b.case(id) {
         userinfo_answer(mut b, body)
         jwks(mut b)
@@ -691,7 +691,7 @@ priv fn userinfo_case(mut b: Bench, id: str, changes: Vec<(str, str)>, body: str
 }
 
 priv fn web_userinfo_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("WEB", []) { return }
     let whole = "{\"sub\": \"sub-anna\", \"email\": \"anna@exemple.test\", \"name\": \"Anna\"}"
     let no_email: Vec<(str, str)> = [("email", "<absent>")]
@@ -725,7 +725,7 @@ priv fn web_userinfo_cases(mut b: Bench)
 
 /// Un échec de `/token` : la réponse donnée remplace celle du jeton.
 priv fn bad_token_case(mut b: Bench, id: str, move answer: Answer)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if b.case(id) {
         jwks(mut b)
         let flow = start_login(mut b, "")
@@ -736,7 +736,7 @@ priv fn bad_token_case(mut b: Bench, id: str, move answer: Answer)
 }
 
 priv fn web_oidc_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if b.group("WEB", []) {
         bad_token_case(mut b, "WEB-04/token-refuse", Answer { status: 400, body: std.bytes.of_str("{\"error\": \"invalid_grant\", \"error_description\": \"detail-a-ne-pas-citer\"}") })
         bad_token_case(mut b, "WEB-04/token-500", Answer.status(500))
@@ -791,7 +791,7 @@ priv fn count_seen(b: Bench, path: str) -> u64 {
 
 /// Les trois gardes de session : la page, un `POST` et l'aperçu.
 priv fn probe_session(mut b: Bench, cookie: str, who: str)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     let _ = page(mut b, "/", cookie, who)
     let _ = web(mut b, with_cookie(post("/settings").urlencoded([("csrf", CSRF)], "{csrf}"), cookie))
     let _ = page(mut b, "/voice/preview?voice=Lucien", cookie, who)
@@ -799,7 +799,7 @@ priv fn probe_session(mut b: Bench, cookie: str, who: str)
 
 /// Une session refusée : la base ne change pas, le groupe est partagé.
 priv fn session_case(mut b: Bench, id: str, payload: str, age: i64, secret: str, who: str)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if b.case(id) {
         let cookie = mint(payload, age, secret)
         probe_session(mut b, cookie, who)
@@ -807,7 +807,7 @@ priv fn session_case(mut b: Bench, id: str, payload: str, age: i64, secret: str,
 }
 
 priv fn web_session_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("WEB", []) { return }
     session_case(mut b, "WEB-06/compte-disparu", "{\"user_id\": 99, \"sub\": \"sub-anna\", \"csrf\": \"jeton-csrf-du-banc\"}", 0, SESSION_SECRET, "compte disparu")
     session_case(mut b, "WEB-06/numero-repris", "{\"user_id\": 1, \"sub\": \"sub-ancien\", \"csrf\": \"jeton-csrf-du-banc\"}", 0, SESSION_SECRET, "autre sub")
@@ -850,7 +850,7 @@ priv fn web_session_cases(mut b: Bench)
 // --- Page, en-têtes et fichiers fixes ---
 
 priv fn web_page_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if fresh(mut b, "WEB-07/page-d-anna") {
         // WEB-08 et WEB-09 : la page entière, voix du compte cochée, style résumé par son empreinte.
         let r = page(mut b, "/", anna(), "session d'Anna")
@@ -898,7 +898,7 @@ priv fn web_page_cases(mut b: Bench)
 }
 
 priv fn web_static_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("WEB", []) { return }
     for name in ["icon.svg", "apple-touch-icon.png", "fonts/Figtree-Variable.ttf"] {
         let file = name.replace("fonts/", "")
@@ -929,7 +929,7 @@ priv fn web_static_cases(mut b: Bench)
 // --- Gardes des POST ---
 
 priv fn web_guard_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("WEB", []) { return }
     let routes: Vec<(str, str)> = [
         ("keys", "/keys"), ("revoke", "/keys/1/revoke"), ("settings", "/settings"),
@@ -967,7 +967,7 @@ priv fn web_guard_cases(mut b: Bench)
 
 /// Envoie des octets bruts sur `/settings` et note la réponse : en-têtes choisis, corps en morceaux ou absent.
 priv fn raw_post(mut b: Bench, label: str, headers: Vec<(str, str)>, body: [u8])
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     b.note("> POST /settings $label")
     let .Ok(w) = move try Wire.open(APP_PORT) else { return }
     let sent = std.bytes.Bytes.new()
@@ -1008,7 +1008,7 @@ priv fn padded(start: str, len: u64) -> str {
 }
 
 priv fn web_limit_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("WEB", []) { return }
     let form = "application/x-www-form-urlencoded"
     if b.case("WEB-11/corps-non-lu-sans-session") {
@@ -1050,7 +1050,7 @@ priv fn web_limit_cases(mut b: Bench)
 // --- Clés ---
 
 priv fn web_key_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if fresh(mut b, "WEB-13/creation-usage-revocation") {
         let r = submit(mut b, "/keys", [("label", " Android ")], "{label=« Android » entre espaces}")
         let key = full_key(r.text())
@@ -1103,7 +1103,7 @@ priv fn web_key_cases(mut b: Bench)
 }
 
 /// Le statut de `/v1/models` avec une clé, sans rien noter.
-priv fn models(mut b: Bench, key: str) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn models(mut b: Bench, key: str) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let .Ok(w) = move try Wire.open(APP_PORT) else { return 0 }
     w.send(std.bytes.of_str(head_text("GET", "/v1/models", [("Authorization", "Bearer $key")], .None)))
     let reply = w.read_head(std.sys.Clock.now() + 10_000_000_000)
@@ -1115,7 +1115,7 @@ priv fn models(mut b: Bench, key: str) -> u64 needs { std.sys.Fs, std.sys.Net, s
 // --- Réglages et déconnexion ---
 
 priv fn web_settings_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if fresh(mut b, "WEB-14/champs-recus-seulement") {
         let _ = submit(mut b, "/settings", [("glossary", " \u{a0} Nemotron\r\nSortformer  (souvent entendu : sort former)\r\rfin \r\n\r\n")], "{glossary avec CRLF et bords}")
         let _ = page(mut b, "/", anna(), "après le glossaire")
@@ -1176,7 +1176,7 @@ priv fn web_settings_cases(mut b: Bench)
 // --- Voix ---
 
 priv fn web_voice_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     let odd = "{\"voices\": [\"Straße\", \"Élodie\", \"a b/c&d?e=f+g%h#i\", \"<\\\"'>\", \"x~y_z.-\"]}"
     if fresh(mut b, "WEB-08/noms-de-voix") {
         b.always("tts /v1/audio/voices", Answer.json(odd))
@@ -1196,14 +1196,14 @@ priv fn web_voice_cases(mut b: Bench)
 
 /// L'aperçu d'une voix avec la session d'Anna.
 priv fn preview(mut b: Bench, query: str) -> Reply
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     let cookie = anna()
     web(mut b, with_cookie(get("/voice/preview$query"), cookie))
 }
 
 /// Demande une plage et la compare au fichier entier.
 priv fn range(mut b: Bench, whole: [u8], value: str, label: str)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let .Ok(w) = move try Wire.open(APP_PORT) else { return }
     let headers: Vec<(str, str)> = [("Cookie", "session=${anna()}"), ("Range", value.clone())]
     w.send(std.bytes.of_str(head_text("GET", "/voice/preview?voice=Sofia", headers, .None)))
@@ -1231,7 +1231,7 @@ priv fn range(mut b: Bench, whole: [u8], value: str, label: str)
 }
 
 priv fn web_preview_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if fresh(mut b, "WEB-17/mp3-garde-par-voix") {
         let first = preview(mut b, "?voice=Lucien")
         let again = silent_get(mut b, "/voice/preview?voice=lUCIEN", anna())

@@ -19,13 +19,13 @@ priv fn note_journal(mut b: Bench, needle: str, count: u64) needs { std.sys.Fs, 
 }
 
 pub fn log_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     log_requests(mut b)
     log_live(mut b)
 }
 
 priv fn log_requests(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("LOG", []) { return }
     if b.case("LOG-01/transcription-synchrone") {
         b.http(tone_req(ANNA_KEY, [("model", "whisper-1")], 3000))
@@ -116,7 +116,7 @@ priv fn log_requests(mut b: Bench)
 }
 
 priv fn log_live(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("LOG", []) { return }
     let path = "/v1/realtime?intent=transcription"
     if b.case("LOG-05/session-fermee-par-le-client") {
@@ -156,7 +156,7 @@ priv fn log_live(mut b: Bench)
 }
 
 pub fn run_group_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("RUN", []) { return }
     if b.case("RUN-01/requete-en-cours-finie-avant-l-arret") {
         b.queue("tts", Answer.pcm(triangle_pcm(24000, 500, 8000)).delayed(2000))

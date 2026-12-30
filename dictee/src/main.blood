@@ -12,7 +12,9 @@ pub fn main() -> u8 needs {
 } {
     let args = std.os.args()
     if args.len() > 0 && args[0] == "healthcheck" {
-        return provide { http.DnsLookup } { if healthy("http://127.0.0.1:$PORT/health") { 0u8 } else { 1u8 } }
+        return provide { tls.Unaudited, http.DnsLookup } {
+            if healthy("http://127.0.0.1:$PORT/health") { 0u8 } else { 1u8 }
+        }
     }
     let env = Map.new<str, str>()
     for name in SETTING_NAMES { env.insert(name.clone(), std.os.env(name) ?? "") }
@@ -34,6 +36,7 @@ pub fn main() -> u8 needs {
     let rate: u64 = if settings.tts_sample_rate > 0 { settings.tts_sample_rate.to_u64() } else { 0 }
     provide {
         std.tasks.PoolTasks,
+        tls.Unaudited,
         http.DnsLookup,
         Store.File(settings.db_path),
         Crispasr(settings.crispasr_url, settings.crispasr_api_key, settings.diar_method),
@@ -60,7 +63,7 @@ pub fn main() -> u8 needs {
 /// Vrai si le serveur local répond 200.
 pub fn healthy(url: str) -> bool
     needs {
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Fs, http.HostLookup
     } {
     let answer: Option<Answer> = try exchange(Call { method: "GET", url: url.clone(), idle_s: .Some(5.0) })
     match answer {

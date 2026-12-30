@@ -16,7 +16,8 @@ pub struct SpeechRetry {
 /// synthèses partent ensemble, les suivantes attendent leur tour.
 pub layer OpenaiSpeech(url: str, sample_rate: u64, max_concurrent: u64, retry: SpeechRetry): Synthesizer
     needs {
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup,
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Fs,
+        http.HostLookup,
         std.tasks.Tasks
     } {
     let slots: std.sync.Semaphore = std.sync.Semaphore.new(max_concurrent)

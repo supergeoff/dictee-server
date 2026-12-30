@@ -1,4 +1,4 @@
 > GET /v1/models/
 < 307
 < content-length: 0
-< location: http://banc.test/v1/models
+< location: /v1/models

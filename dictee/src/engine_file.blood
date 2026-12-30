@@ -18,7 +18,7 @@ const WAV_SECOND_BYTES: f64 = 32000.0
 /// Le serveur CrispASR à l'adresse `url`, avec sa clé et la méthode qui sépare les personnes.
 pub layer Crispasr(url: str, api_key: str, diar_method: str): FileTranscriber
     needs {
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Fs, http.HostLookup
     } {
     fn marks_speakers() -> bool {
         true
@@ -118,7 +118,7 @@ fn text_part(text: str) -> Part {
 /// indisponible, un 429 saturé, tout autre statut d'erreur en échec.
 fn send_engine(call: Call) -> Answer
     needs {
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Fs, http.HostLookup
     } fails { EngineError } {
     let got: Option<Answer> = try exchange(call)
     let answer = move got ?? fail EngineError.Unavailable

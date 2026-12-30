@@ -23,7 +23,8 @@ const MAX_SIGNATURE: u64 = 1024
 
 /// Les effets d'un appel au fournisseur d'identité.
 pub bundle OidcCalls = {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup, WebCache,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Fs, http.HostLookup,
+    WebCache,
 }
 
 /// Prépare une connexion : range dans la session le `state`, le `nonce` et le secret PKCE, et rend l'adresse de

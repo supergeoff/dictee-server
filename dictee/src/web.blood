@@ -19,7 +19,7 @@ const LOGIN_FAILED: str = "La connexion avec le fournisseur d'identité a échou
 
 /// Tout ce qu'une page peut appeler, en plus des comptes.
 pub bundle WebCalls = {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Fs, std.sys.Process,
     std.sys.Stdio, http.HostLookup, std.tasks.Tasks, Accounts, Synthesizer, WebCache,
 }
 

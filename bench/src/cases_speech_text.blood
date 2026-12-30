@@ -4,7 +4,7 @@ namespace bench
 /// Envoie un son en `dictee-clean` progressif, avec le texte que le moteur entend et la réponse du LLM ; la ligne de
 /// journal porte la décision.
 priv fn cleaned(mut b: Bench, ms: u64, heard: str, move llm: Answer)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     b.queue("asr", asr_text(heard))
     b.queue("llm", move llm)
     b.http(tone_req(BOB_KEY, [("model", "dictee-clean"), ("stream", "true")], ms))
@@ -13,7 +13,7 @@ priv fn cleaned(mut b: Bench, ms: u64, heard: str, move llm: Answer)
 }
 
 pub fn cln_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if b.group("CLN", [("LITELLM_URL", "http://127.0.0.1:$LLM_PORT/")]) {
         let raw4 = "un deux trois quatre"
         if b.case("CLN-01/requete-au-llm") {
@@ -100,7 +100,7 @@ const GLOSSARY_SQL: str = "update settings set glossary = '# un commentaire (sou
 
 /// Envoie un son dont le moteur rend ces mots, et note le texte et les mots corrigés.
 priv fn corrected(mut b: Bench, ms: u64, words: Vec<str>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     let text = std.text.join(words, " ")
     b.queue("asr", asr_words(text, words))
     b.note("moteur : [${std.text.join(words, "] [")}]")
@@ -112,7 +112,7 @@ priv fn corrected(mut b: Bench, ms: u64, words: Vec<str>)
 }
 
 pub fn glo_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if b.group("GLO", []) {
         b.seed = GLOSSARY_SQL
         if b.case("GLO-01/lecture-du-glossaire") {

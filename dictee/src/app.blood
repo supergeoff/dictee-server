@@ -3,7 +3,8 @@ namespace dictee
 
 /// Tout ce qu'une route peut appeler. Chaque service se partage entre les tâches.
 pub bundle World = {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Fs, std.sys.Process,
+    std.sys.Stdio,
     http.HostLookup, std.tasks.Tasks, Accounts, Tasks, FileTranscriber, LiveTranscriber, Synthesizer, WebCache,
 }
 
@@ -124,10 +125,11 @@ fn dispatch(mut c: Conn, r: Request, app: App) -> Option<Reply> needs { World } 
     }
 }
 
-/// Le renvoi vers la même adresse, avec ou sans barre finale.
+/// Le renvoi vers la même adresse, avec ou sans barre finale. Il est relatif : derrière le proxy, dictee ne sait pas que
+/// le client est en HTTPS, et une adresse en `http://` ferait partir sa clé en clair.
 fn slash_redirect(r: Request, path: str) -> Reply {
     let query = if r.query.is_empty() { "" } else { "?${r.query}" }
-    Reply { status: 307, headers: [("location", quote_url("http://${r.header("host") ?? ""}$path$query"))] }
+    Reply { status: 307, headers: [("location", quote_url("$path$query"))] }
 }
 
 /// Une adresse dont tout caractère qu'une adresse ne porte pas tel quel est écrit `%XX`.
