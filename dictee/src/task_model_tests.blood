@@ -26,8 +26,6 @@ struct TmState {
     flux: TmFlux
     server: bool
     base: bool
-    /// Une panne de base a eu lieu depuis le dernier démarrage.
-    broken: bool
     crashes: u8
     pannes: u8
 }
@@ -39,10 +37,13 @@ enum TmAct {
     DbUp,
 }
 
-/// Les variantes fautives, une au moins par règle. `CurrentCode` est la reprise et le ménage du code actuel, qui
-/// oublient l'audio d'une tâche finie avant l'arrêt.
+/// Les variantes fautives, une au moins par règle. `KeepFinished` est un ménage qui oublie l'audio d'une tâche finie
+/// avant l'arrêt, et `GiveUpOnOutage` un travailleur qui lâche sa tâche quand la base tombe.
 @derive(Eq, Copy)
-enum TmBug { None, Overwrite, DoubleSubmit, NoResume, NoLimit, EarlyInterrupt, CurrentCode, EraseArriving, IgnoreLine }
+enum TmBug {
+    None, Overwrite, DoubleSubmit, NoResume, NoLimit, EarlyInterrupt, KeepFinished, GiveUpOnOutage, EraseArriving,
+    IgnoreLine,
+}
 
 @derive(Copy)
 struct TmModel {
@@ -52,12 +53,10 @@ struct TmModel {
     crashes: u8
     pannes: u8
     bug: TmBug
-    /// La règle 4 est vérifiée ; `conform` la désactive, car le vrai code la viole.
-    rule4: bool
 }
 
 fn tm_full(bug: TmBug) -> TmModel {
-    TmModel { longs: 2, short: true, flux: true, crashes: 3, pannes: 1, bug, rule4: true }
+    TmModel { longs: 2, short: true, flux: true, crashes: 3, pannes: 1, bug }
 }
 
 fn tm_final(s: TmStatus) -> bool {
@@ -74,11 +73,11 @@ fn tm_get(s: TmState, i: u8) -> TmTask {
 
 fn tm_set(s: TmState, i: u8, t: TmTask) -> TmState {
     if i == 0 {
-        TmState { a: t, b: s.b, c: s.c, flux: s.flux, server: s.server, base: s.base, broken: s.broken, crashes: s.crashes, pannes: s.pannes }
+        TmState { a: t, b: s.b, c: s.c, flux: s.flux, server: s.server, base: s.base, crashes: s.crashes, pannes: s.pannes }
     } else if i == 1 {
-        TmState { a: s.a, b: t, c: s.c, flux: s.flux, server: s.server, base: s.base, broken: s.broken, crashes: s.crashes, pannes: s.pannes }
+        TmState { a: s.a, b: t, c: s.c, flux: s.flux, server: s.server, base: s.base, crashes: s.crashes, pannes: s.pannes }
     } else {
-        TmState { a: s.a, b: s.b, c: t, flux: s.flux, server: s.server, base: s.base, broken: s.broken, crashes: s.crashes, pannes: s.pannes }
+        TmState { a: s.a, b: s.b, c: t, flux: s.flux, server: s.server, base: s.base, crashes: s.crashes, pannes: s.pannes }
     }
 }
 
@@ -112,7 +111,6 @@ fn tm_resumed(m: TmModel, t: TmTask) -> TmTask {
         if m.bug == .NoResume && t.status == .Running { return t }
         return tm_hold(t, .Waiting, 0)
     }
-    if tm_final(t.status) && t.audio && m.bug != .CurrentCode { return tm_hold(t, .Closer, 0) }
     t
 }
 
@@ -122,7 +120,9 @@ fn tm_crashed(t: TmTask) -> TmTask {
 }
 
 fn tm_cleaned(m: TmModel, t: TmTask) -> TmTask {
-    let orphan = t.status == .Absent || (m.bug == .EraseArriving && t.status == .Arriving)
+    // Le ménage efface aussi le reste d'une tâche finie que personne ne tient.
+    let finished = tm_final(t.status) && t.held == .No && m.bug != .KeepFinished
+    let orphan = t.status == .Absent || finished || (m.bug == .EraseArriving && t.status == .Arriving)
     if !orphan { return t }
     TmTask { status: t.status, first: t.first, held: t.held, starts: t.starts, passes: t.passes, audio: false }
 }
@@ -151,7 +151,7 @@ fn tm_task_step(m: TmModel, s: TmState, i: u8, a: TmAct) -> Option<TmState> {
         .Erase(_) => if (t.held == .Worker || t.held == .Closer) && tm_final(t.status) {
             .Some(tm_set(s, i, TmTask { status: t.status, first: t.first, held: .No, starts: t.starts, passes: 0, audio: false }))
         } else { .None },
-        .GiveUp(_) => if !ok && t.held == .Worker && t.status == .Running { .Some(tm_set(s, i, tm_hold(t, .No, 0))) } else { .None },
+        .GiveUp(_) => if m.bug == .GiveUpOnOutage && !ok && t.held == .Worker && t.status == .Running { .Some(tm_set(s, i, tm_hold(t, .No, 0))) } else { .None },
         .LateEnd(_) => if ok && tm_final(t.status) {
             if m.bug == .Overwrite && t.status != .Done {
                 .Some(tm_set(s, i, TmTask { status: .Done, first: t.first, held: t.held, starts: 0, passes: t.passes, audio: t.audio }))
@@ -171,7 +171,7 @@ fn tm_task_step(m: TmModel, s: TmState, i: u8, a: TmAct) -> Option<TmState> {
 }
 
 fn tm_next(m: TmModel, s: TmState, a: TmAct) -> Option<TmState> {
-    let with = TmState { a: s.a, b: s.b, c: s.c, flux: s.flux, server: s.server, base: s.base, broken: s.broken, crashes: s.crashes, pannes: s.pannes }
+    let with = TmState { a: s.a, b: s.b, c: s.c, flux: s.flux, server: s.server, base: s.base, crashes: s.crashes, pannes: s.pannes }
     match a {
         .Arrive(i) | .Register(i) | .Start(i) | .Finish(i) | .Fail(i) | .Cancel(i) | .Erase(i) | .GiveUp(i) => tm_task_step(m, s, i, a),
         .LateEnd(i) | .LateCancel(i) | .Resubmit(i) | .Expire(i) => tm_task_step(m, s, i, a),
@@ -198,7 +198,6 @@ fn tm_next(m: TmModel, s: TmState, a: TmAct) -> Option<TmState> {
         } else { .None },
         .Restart => if !s.server && s.base {
             with.server = true
-            with.broken = false
             with.a = tm_resumed(m, s.a)
             with.b = tm_resumed(m, s.b)
             with.c = tm_resumed(m, s.c)
@@ -212,7 +211,6 @@ fn tm_next(m: TmModel, s: TmState, a: TmAct) -> Option<TmState> {
         } else { .None },
         .DbDown => if s.server && s.base && s.pannes < m.pannes {
             with.base = false
-            with.broken = true
             with.pannes = s.pannes + 1
             .Some(with)
         } else { .None },
@@ -230,11 +228,15 @@ fn tm_broke(mut broken: Vec<verify.FailureId>, op: str, what: str) {
 fn tm_check_task(m: TmModel, s: TmState, t: TmTask, mut broken: Vec<verify.FailureId>) {
     if tm_final(t.status) && t.status != t.first { tm_broke(mut broken, "premiere-fin", "reecrite") }
     if t.passes > 1 { tm_broke(mut broken, "un-passage", "deux-passages") }
-    if s.server && !s.broken && (t.status == .Queued || t.status == .Running) && t.held == .No {
+    if s.server && (t.status == .Queued || t.status == .Running) && t.held == .No {
         tm_broke(mut broken, "tenue", "abandonnee")
     }
     if t.starts > 3 || (t.status == .Interrupted && t.starts != 3) { tm_broke(mut broken, "trois-demarrages", "borne") }
-    if m.rule4 && s.server && tm_final(t.status) && t.held == .No && t.audio { tm_broke(mut broken, "audio-efface", "reste") }
+    // Sans arrêt brutal, l'audio est effacé dès que la tâche finie n'est plus tenue. Après un arrêt, aucun audio de
+    // tâche finie ne reste après un ménage.
+    if s.server && tm_final(t.status) && t.held == .No && ((s.crashes == 0 && t.audio) || tm_cleaned(m, t).audio) {
+        tm_broke(mut broken, "audio-efface", "reste")
+    }
     if (t.status == .Arriving || t.status == .Queued || t.status == .Running) && !t.audio {
         tm_broke(mut broken, "audio-present", "perdu")
     }
@@ -243,7 +245,7 @@ fn tm_check_task(m: TmModel, s: TmState, t: TmTask, mut broken: Vec<verify.Failu
 impl verify.Model<TmState, TmAct> for TmModel {
     fn init(_m: Self, mut out: Vec<TmState>) {
         out.push(TmState {
-            a: tm_blank(), b: tm_blank(), c: tm_blank(), flux: .Absent, server: true, base: true, broken: false,
+            a: tm_blank(), b: tm_blank(), c: tm_blank(), flux: .Absent, server: true, base: true,
             crashes: 0, pannes: 0,
         })
     }
@@ -311,7 +313,7 @@ test "le modèle de la règle est prouvé avec deux longues, une courte et un fl
     let found = verify.spec<TmModel, TmState, TmAct>(tm_full(.None)).try_explore(.{ name: "tache" })
     match found.verdict {
         verify.Proof.Proved { stats: .Graph { states, edges, depth, .. } } => {
-            assert states == 214737 && edges == 1714050 && depth == 28
+            assert states == 156468 && edges == 1236540 && depth == 28
         },
         other => {
             assert false
@@ -329,8 +331,8 @@ impl verify.Temporal<TmState, TmAct, TmPred, TmLaw> for TmModel {
     fn holds(_m: Self, p: TmPred, s: TmState) -> bool {
         match p {
             .Accepted => s.server && (s.a.status == .Queued || s.a.status == .Running) && s.a.held != .No,
-            // Finie, ou laissée pour le redémarrage : serveur arrêté, ou lâchée après une panne de base.
-            .Settled => tm_final(s.a.status) || !s.server || (s.broken && s.a.held == .No),
+            // Finie, ou laissée pour le redémarrage par l'arrêt du serveur.
+            .Settled => tm_final(s.a.status) || !s.server,
         }
     }
     fn law(_m: Self, a: TmAct) -> Option<TmLaw> {
@@ -361,7 +363,7 @@ impl verify.Temporal<TmState, TmAct, TmPred, TmLaw> for TmModel {
 }
 
 test "une tâche acceptée finit ou reste pour le redémarrage" {
-    let m = TmModel { longs: 2, short: false, flux: true, crashes: 1, pannes: 1, bug: .None, rule4: true }
+    let m = TmModel { longs: 2, short: false, flux: true, crashes: 1, pannes: 1, bug: .None }
     let sp = verify.spec<TmModel, TmState, TmAct>(m)
     let found = sp.try_explore(.{ name: "vivacite" })
     assert found.verdict is .Proved { .. }
@@ -370,7 +372,7 @@ test "une tâche acceptée finit ou reste pour le redémarrage" {
 }
 
 test "sans retour de la base, une tâche acceptée peut attendre sans fin" {
-    let m = TmModel { longs: 2, short: false, flux: true, crashes: 1, pannes: 1, bug: .None, rule4: true }
+    let m = TmModel { longs: 2, short: false, flux: true, crashes: 1, pannes: 1, bug: .None }
     let sp = verify.spec<TmModel, TmState, TmAct>(m)
     let found = sp.try_explore(.{ name: "vivacite" })
     let props: Vec<verify.Property<TmPred>> = []
@@ -393,14 +395,15 @@ test "chaque règle a une variante fautive détectée" {
         tm_broken(.NoResume, "la reprise oublie les tâches en cours", "tenue", "abandonnee"),
         tm_broken(.NoLimit, "la reprise ignore la borne", "trois-demarrages", "borne"),
         tm_broken(.EarlyInterrupt, "la reprise abandonne après deux démarrages", "trois-demarrages", "borne"),
-        tm_broken(.CurrentCode, "le code actuel oublie l'audio", "audio-efface", "reste"),
+        tm_broken(.KeepFinished, "le ménage oublie l'audio d'une tâche finie", "audio-efface", "reste"),
+        tm_broken(.GiveUpOnOutage, "le travailleur lâche sa tâche quand la base tombe", "tenue", "abandonnee"),
         tm_broken(.EraseArriving, "le ménage efface une arrivée", "audio-present", "perdu"),
         tm_broken(.IgnoreLine, "la file des longues est ignorée", "un-seul-long", "deux-longs"),
     ])
 }
 
-test "le code actuel laisse l'audio après une annulation suivie d'un arrêt, en cinq actions" {
-    match tm_proof(tm_full(.CurrentCode)) {
+test "un ménage qui oublie les tâches finies laisse l'audio après une annulation suivie d'un arrêt, en cinq actions" {
+    match tm_proof(tm_full(.KeepFinished)) {
         verify.Proof.Violated { witness: .Trace { steps, .. }, .. } => {
             let names: Vec<str> = []
             for a in steps { names.push(tm_name(a)) }
@@ -423,7 +426,8 @@ fn tm_reach(mut rt: verify.ReachTracker, s: TmState, a: TmAct, n: TmState) {
     let _ = rt.sometimes("reprise", a is .Restart && s.a.status == .Running && n.a.held == .Waiting)
     let _ = rt.sometimes("interrompue", a is .Restart && n.a.status == .Interrupted)
     let _ = rt.sometimes("arrêt entre fin et effacement", a is .Crash && tm_final(s.a.status) && s.a.audio)
-    let _ = rt.sometimes("panne pendant une fin", a is .GiveUp(_))
+    let _ = rt.sometimes("panne pendant une fin", a is .DbDown && s.a.held == .Worker && s.a.status == .Running)
+    let _ = rt.sometimes("ménage d'un reste", a is .Cleanup && tm_final(s.a.status) && s.a.audio && !n.a.audio)
     let _ = rt.sometimes("flux entre deux longues", a is .StreamStart && tm_final(s.a.status) && s.b.held == .Waiting)
 }
 
@@ -432,7 +436,7 @@ test "les situations importantes sont atteintes" {
     let rt = verify.ReachTracker.new()
     for name in [
         "annulation en file", "annulation pendant le moteur", "fin tardive refusée", "reprise", "interrompue",
-        "arrêt entre fin et effacement", "panne pendant une fin", "flux entre deux longues",
+        "arrêt entre fin et effacement", "panne pendant une fin", "ménage d'un reste", "flux entre deux longues",
     ] { rt.expect(.Sometimes, name) }
     let found = verify.spec<TmModel, TmState, TmAct>(m).try_explore(.{ name: "tache" })
     let acts: Vec<TmAct> = []

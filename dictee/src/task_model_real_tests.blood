@@ -2,7 +2,7 @@
 ///
 /// `conform` compare le modèle à une table jouée d'avance : pour chaque état de l'espace, le plus court chemin puis
 /// chaque action offerte sont rejoués sur une base remise à zéro. La distribution est d'une tâche longue, avec un arrêt
-/// brutal et sans panne de base, et la variante `CurrentCode`, qui suit le code actuel.
+/// brutal et sans panne de base, selon la règle elle-même.
 ///
 /// Passent par le vrai chemin public : la soumission et la seconde soumission (`Runner.submit`), la reprise
 /// (`Runner.resume`), le ménage (`Runner.cleanup`) et l'arrêt brutal (un nouveau `Runner` sur la même base). Sont jouées
@@ -17,7 +17,7 @@ namespace dictee
 struct RcHand { arriving: bool, crashes: u8, server: bool }
 
 fn rc_model(bug: TmBug) -> TmModel {
-    TmModel { longs: 1, short: false, flux: false, crashes: 1, pannes: 0, bug, rule4: false }
+    TmModel { longs: 1, short: false, flux: false, crashes: 1, pannes: 0, bug }
 }
 
 fn rc_result() -> TaskResult {
@@ -73,7 +73,7 @@ fn rc_look(r: Runner, hand: RcHand) -> TmState needs { Tasks, std.sys.Fs } fails
         passes: if held == .Worker { 1 } else { 0 }, audio: rn_audio_left(r, "t1"),
     }
     TmState {
-        a, b: tm_blank(), c: tm_blank(), flux: .Absent, server: hand.server, base: true, broken: false,
+        a, b: tm_blank(), c: tm_blank(), flux: .Absent, server: hand.server, base: true,
         crashes: hand.crashes, pannes: 0,
     }
 }
@@ -132,9 +132,10 @@ fn rc_do(r: Runner, a: TmAct, mut hand: RcHand) needs { TaskWorld } fails { Stor
         .Expire(_) => { let _ = Tasks.delete_expired(4000000000)? },
         .Cleanup => {
             // L'âge d'un dossier vaut « pas encore » pendant une arrivée, et « expiré » pour un reste.
-            // Le ménage ne lit ni le tableau ni les files : un lanceur réglé à part suffit.
+            // Un lanceur réglé à part, qui tient la tâche quand le vrai la tient : le ménage ne lit du tableau que cela.
             let cleaner = Runner.new(r.settings, Tuning { orphan_age_s: if hand.arriving { 3600.0 } else { -1.0 } })
             defer cleaner.close()
+            if has_job(r, "t1") { let _ = claim(cleaner, "t1") }
             cleaner.cleanup()?
         },
         .Restart => {
@@ -222,32 +223,20 @@ impl verify.Sut<TmState, TmAct> for RcSut {
     fn observe(sut: Self) -> TmState { sut.seen }
 }
 
-test "le vrai lanceur suit la variante du code actuel et non la règle" {
+test "le vrai lanceur suit la règle" {
     provide { RnHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-conform")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let settings = rn_prepare(dir.path())?
         provide { Store.File(settings.db_path), RnFake } {
-            let actual = rc_model(.CurrentCode)
+            let ideal = rc_model(.None)
             let table = Map.new<str, TmState>()
-            let runs = rc_record(settings, actual, mut table)?
-            let sp = verify.spec<TmModel, TmState, TmAct>(actual)
+            let runs = rc_record(settings, ideal, mut table)?
+            let sp = verify.spec<TmModel, TmState, TmAct>(ideal)
             let found = sp.try_explore(.{ name: "conform" })
             assert found.verdict is .Proved { .. }
-            let sut = RcSut { table: table.clone(), path: "", seen: tm_blank_state() }
+            let sut = RcSut { table, path: "", seen: tm_blank_state() }
             sp.conform(found.space, mut sut, .{ name: "conform" })
-
-            let ideal = verify.spec<TmModel, TmState, TmAct>(rc_model(.None))
-            let wanted = ideal.try_explore(.{ name: "conform" })
-            let other = RcSut { table, path: "", seen: tm_blank_state() }
-            let verdict = ideal.try_conform(wanted.space, mut other, .{ name: "conform" })
-            // L'écart se voit au redémarrage qui suit une fin non effacée, et nulle part avant.
-            match verdict {
-                verify.Proof.Violated { witness: .Edge { steps, .. }, .. } => {
-                    assert rc_name(steps) == "/arrivee-0/enregistre-0/annulation-0/arret-brutal/redemarrage"
-                },
-                _ => assert false,
-            }
             assert runs == 126 && found.space.states_len() == 38
         }
     }
@@ -255,7 +244,7 @@ test "le vrai lanceur suit la variante du code actuel et non la règle" {
 
 fn tm_blank_state() -> TmState {
     TmState {
-        a: tm_blank(), b: tm_blank(), c: tm_blank(), flux: .Absent, server: true, base: true, broken: false,
+        a: tm_blank(), b: tm_blank(), c: tm_blank(), flux: .Absent, server: true, base: true,
         crashes: 0, pannes: 0,
     }
 }
@@ -448,11 +437,7 @@ fn rc_audio_after_restart(settings: Settings) -> bool needs { TaskWorld } fails 
     rn_audio_left(after, "t1")
 }
 
-// Chaque test « DÉFAUT » passe aujourd'hui en constatant le défaut. Le cas d'une base en panne juste après
-// `Tasks.complete`, avant la lecture qui décide de l'effacement, n'est pas reproduit : aucun point du vrai code ne
-// permet d'y couper la base de façon fiable.
-
-test "DÉFAUT : un arrêt entre la fin et l'effacement laisse l'audio d'une tâche finie" {
+test "le ménage efface l'audio laissé par un arrêt entre la fin et l'effacement" {
     provide { RnHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-defaut")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -464,14 +449,13 @@ test "DÉFAUT : un arrêt entre la fin et l'effacement laisse l'audio d'une tâc
             let now = now_unix()
             let _ = Tasks.start("t1", now)?
             let _ = Tasks.complete("t1", rc_result(), now, now + 86400)?
-            // Une fois corrigé, inverser en `assert !...`.
-            assert rc_audio_after_restart(settings)?
+            assert !rc_audio_after_restart(settings)?
             assert rn_status("t1")? == "completed:-"
         }
     }
 }
 
-test "DÉFAUT : un arrêt entre l'annulation et l'effacement laisse l'audio" {
+test "le ménage efface l'audio laissé par un arrêt entre l'annulation et l'effacement" {
     provide { RnHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-defaut")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -482,14 +466,13 @@ test "DÉFAUT : un arrêt entre l'annulation et l'effacement laisse l'audio" {
             let _ = rn_task(before, "t1", 1.0)?
             let now = now_unix()
             let _ = Tasks.cancel("t1", now, now + 86400)?
-            // Une fois corrigé, inverser en `assert !...`.
-            assert rc_audio_after_restart(settings)?
+            assert !rc_audio_after_restart(settings)?
             assert rn_status("t1")? == "cancelled:-"
         }
     }
 }
 
-test "DÉFAUT : un arrêt entre l'échec interrupted et l'effacement laisse l'audio" {
+test "le ménage efface l'audio laissé par un arrêt entre l'échec interrupted et l'effacement" {
     provide { RnHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-defaut")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -502,8 +485,7 @@ test "DÉFAUT : un arrêt entre l'échec interrupted et l'effacement laisse l'au
             for _ in 0..3 { let _ = Tasks.start("t1", now)? }
             // La reprise écrit cet échec puis s'arrête avant `conclude`.
             let _ = Tasks.mark_failed("t1", "interrupted", INTERRUPTED_MESSAGE, now, now + 86400)?
-            // Une fois corrigé, inverser en `assert !...`.
-            assert rc_audio_after_restart(settings)?
+            assert !rc_audio_after_restart(settings)?
             assert rn_status("t1")? == "failed:interrupted"
         }
     }
@@ -527,15 +509,38 @@ test "le ménage efface l'audio d'une tâche dont l'expiration est atteinte" {
     }
 }
 
-test "DÉFAUT : une panne de base à la fin laisse la tâche en cours, et un envoi identique la rejoint sans fin" {
-    provide { RnHost } {
-        let dir = std.r#test.TempDir.with_prefix("dictee-defaut")?
+/// Met un dossier à la place de la base : chaque accès échoue jusqu'à `rc_base_up`.
+fn rc_base_down(settings: Settings) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.rename(settings.db_path, "${settings.db_path}.away")
+    let _ = try std.sys.Fs.make_dir_all(settings.db_path)
+}
+
+fn rc_base_up(settings: Settings) needs { std.sys.Fs } {
+    remove_folder(settings.db_path)
+    let _ = try std.sys.Fs.rename("${settings.db_path}.away", settings.db_path)
+}
+
+/// Les réglages courts, sans ménage périodique : il journaliserait lui aussi la panne.
+fn rc_quiet_tuning() -> Tuning {
+    let tuning = rn_tuning()
+    tuning.cleanup_every_ms = 600000
+    tuning
+}
+
+bundle RcLogged = {
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, tls.Unaudited,
+    std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Dns.Live, http.DnsLookup,
+    std.tasks.PoolTasks,
+}
+
+test "concurrence : une base en panne à la fin ne perd pas le résultat, et un envoi identique reçoit la fin" {
+    provide { RcLogged } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-panne")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let settings = rn_prepare(dir.path())?
         provide { Store.File(settings.db_path), RnFake } {
-            let r = Runner.new(settings, rn_tuning())
+            let r = Runner.new(settings, rc_quiet_tuning())
             defer r.close()
-            let away = "${settings.db_path}.away"
             scope {
                 let serving = fork { r.serve() }
                 let body: Option<()> = try {
@@ -543,27 +548,161 @@ test "DÉFAUT : une panne de base à la fin laisse la tâche en cours, et un env
                     let task = rn_task(r, "t1", 1.0)?
                     r.submit(task, .None)
                     rn_until_calls(1)
-                    // La base disparaît sous le moteur : un dossier prend sa place.
-                    std.sys.Fs.rename(settings.db_path, away)?
-                    std.sys.Fs.make_dir_all(settings.db_path)?
+                    rn_pause(100)
+                    rc_base_down(settings)
                     RnControl.hold(false)
-                    for _ in 0..2000 {
-                        if !has_job(r, "t1") { break }
-                        rn_pause(5)
-                    }
-                    assert !has_job(r, "t1")
-                    remove_folder(settings.db_path)
-                    std.sys.Fs.rename(away, settings.db_path)?
-                    rn_pause(300)
-                    // Une fois corrigé, la tâche devra finir sans redémarrage : inverser les trois assertions.
-                    assert rn_status("t1")? == "in_progress:-"
-                    assert r.identical(.Some(1), "ab", task.params)? is .Some(_)
-                    assert RnControl.calls() == 1 && !has_job(r, "t1")
+                    // Plusieurs essais échouent : la tâche reste tenue.
+                    rn_pause(1300)
+                    assert has_job(r, "t1")
+                    rc_base_up(settings)
+                    let same = r.identical(.Some(1), "ab", task.params)?
+                    assert same is .Some(_)
+                    assert rn_end(r, "t1") == "completed:-"
+                    assert RnControl.calls() == 1 && !has_job(r, "t1") && !rn_audio_left(r, "t1")
+                    let journal = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
+                    assert std.text.split(journal, "unexpected error class=OperationalError").len() == 2
                 }
                 assert body is .Some(_)
                 r.stop()
                 std.tasks.Task.cancel(move serving)
             }
+        }
+    }
+}
+
+test "concurrence : une base en panne au départ écrit l'échec à son retour, sans appeler le moteur" {
+    provide { RcLogged } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-panne")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let r = Runner.new(settings, rc_quiet_tuning())
+            defer r.close()
+            let task = rn_task(r, "t1", 1.0)?
+            scope {
+                let serving = fork { r.serve() }
+                {
+                    // Le ménage du démarrage passe avant la panne : lui aussi la journaliserait.
+                    rn_pause(100)
+                    rc_base_down(settings)
+                    r.submit(task, .None)
+                    rn_pause(1300)
+                    assert has_job(r, "t1")
+                    rc_base_up(settings)
+                    assert rn_end(r, "t1") == "failed:server_error"
+                    assert RnControl.calls() == 0 && !rn_audio_left(r, "t1")
+                    let journal = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
+                    assert std.text.split(journal, "unexpected error class=OperationalError").len() == 2
+                }
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "concurrence : annuler après le retour de la base gagne sur l'écriture de la fin" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-panne")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let r = Runner.new(settings, rc_quiet_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    RnControl.hold(true)
+                    r.submit(rn_task(r, "t1", 1.0)?, .None)
+                    rn_until_calls(1)
+                    rc_base_down(settings)
+                    RnControl.hold(false)
+                    // Le premier essai vient d'échouer : le suivant est loin.
+                    rn_pause(100)
+                    rc_base_up(settings)
+                    let ended = r.cancel("t1")?
+                    assert ended is .Some(task) && task.status == .Cancelled
+                    rn_pause(700)
+                    assert rn_status("t1")? == "cancelled:-" && !has_job(r, "t1") && !rn_audio_left(r, "t1")
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "concurrence : l'arrêt pendant une panne de base rend la main et laisse la tâche au démarrage suivant" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-panne")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let first = Runner.new(settings, rc_quiet_tuning())
+            defer first.close()
+            let asked: u64 = 0
+            scope {
+                let serving = fork { first.serve() }
+                let body: Option<()> = try {
+                    RnControl.hold(true)
+                    first.submit(rn_task(first, "t1", 1.0)?, .None)
+                    rn_until_calls(1)
+                    rc_base_down(settings)
+                    RnControl.hold(false)
+                    rn_pause(100)
+                    assert has_job(first, "t1")
+                }
+                assert body is .Some(_)
+                asked = std.sys.Clock.now()
+                first.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+            // L'attente entre deux essais s'interrompt : l'arrêt ne la subit pas.
+            assert (std.sys.Clock.now() - asked) / 1_000_000 < 300
+            assert !has_job(first, "t1")
+            rc_base_up(settings)
+            assert rn_status("t1")? == "in_progress:-" && rn_audio_left(first, "t1")
+            let next = Runner.new(settings, rn_tuning())
+            defer next.close()
+            next.resume()?
+            scope {
+                let serving = fork { next.serve() }
+                assert rn_end(next, "t1") == "completed:-"
+                next.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+            assert RnControl.calls() == 2 && !rn_audio_left(next, "t1")
+        }
+    }
+}
+
+test "le ménage garde l'audio d'une tâche finie encore tenue, en file, en cours ou en arrivée" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-menage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let r = Runner.new(settings, Tuning { orphan_age_s: -1.0 })
+            defer r.close()
+            let now = now_unix()
+            let _ = rn_task(r, "held", 1.0)?
+            let _ = Tasks.complete("held", rc_result(), now, now + 86400)?
+            assert claim(r, "held")
+            // En file et en cours sans que le lanceur les tienne, comme après un arrêt.
+            let _ = rn_task(r, "queued", 1.0)?
+            let _ = rn_task(r, "running", 1.0)?
+            let _ = Tasks.start("running", now)?
+            r.cleanup()?
+            assert rn_audio_left(r, "held") && rn_audio_left(r, "queued") && rn_audio_left(r, "running")
+            forget(r, "held")
+            r.cleanup()?
+            assert !rn_audio_left(r, "held") && rn_audio_left(r, "queued") && rn_audio_left(r, "running")
+            // Une arrivée n'a pas encore de ligne : son dossier récent reste.
+            let _ = try std.sys.Fs.make_dir_all(task_dir(settings, "arriving"))
+            r.tuning.orphan_age_s = 3600.0
+            r.cleanup()?
+            assert rn_audio_left(r, "arriving")
         }
     }
 }

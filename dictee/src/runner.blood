@@ -20,6 +20,8 @@ pub bundle TaskWorld = {
 const MAX_TASK_STARTS: i64 = 3
 /// Le rythme auquel les attentes relisent l'état du lanceur.
 const POLL_MS: i64 = 5
+/// La pause entre deux essais quand la base ne répond pas à la fin d'une tâche.
+const STORE_RETRY_MS: i64 = 500
 
 const INTERRUPTED_MESSAGE: str = "The transcription was interrupted several times."
 
@@ -304,19 +306,26 @@ fn remove_folder(path: str) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove(path)
 }
 
-/// Efface les tâches expirées, puis les dossiers de tâches qui n'en ont plus. Un dossier récent sans tâche reste : il
-/// peut être celui d'un audio en cours de décodage.
+/// Efface les tâches expirées, puis les dossiers des tâches finies que le lanceur ne tient plus et ceux qui n'ont plus
+/// de tâche. Un dossier récent sans tâche reste : il peut être celui d'un audio en cours de décodage.
 pub fn Runner.cleanup(r: Runner) needs { Tasks, std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let now = now_seconds()
     let _ = Tasks.delete_expired(now.to_i64())?
     let known = Set.new<str>()
     for id in Tasks.known_ids()? { let _ = known.insert(id.clone()) }
+    // Les non finies se lisent après les connues : une tâche créée entre les deux garde ainsi son audio.
+    let open = Set.new<str>()
+    for task in Tasks.unfinished()? { let _ = open.insert(task.id.clone()) }
     let folder = r.settings.tasks_dir()
     let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
     let .Some(entries) = listed else { return }
     for entry in entries {
-        if known.contains(entry.name) || entry.kind != .Dir { continue }
+        if open.contains(entry.name) || entry.kind != .Dir { continue }
         let path = std.path.join(folder, entry.name)
+        if known.contains(entry.name) {
+            if !has_job(r, entry.name) { remove_folder(path) }
+            continue
+        }
         let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
         // Le dossier a pu disparaître depuis le parcours.
         let .Some(found) = stat else { continue }
@@ -391,26 +400,42 @@ fn run_job(r: Runner, id: str) needs { TaskWorld } {
     }
     let .Some(job) = claimed else { return }
     let stats = std.sync.Mutex.new(RunStats {})
+    // La panne de base n'est journalisée qu'une fois par passage.
+    let told = std.sync.Mutex.new(false)
     race {
-        run_passage(r, id, job.ticket, stats),
+        run_passage(r, id, job.ticket, stats, told),
         watch_cancel(r, id),
     }
     let measured = std.sync.Mutex.into_inner(move stats)
     if job.ticket is .Some(place) { r.release(place) }
-    // Une tâche encore en file ou en cours est laissée par l'arrêt, ou par une base en panne.
-    match try Tasks.find(id) {
-        .Ok(found) => {
-            let ended = match found {
-                .Some(task) => task.status.is_final(),
-                .None => true,
-            }
-            if ended { conclude(r, id, found.clone(), measured) } else { forget(r, id) }
-        },
-        .Err(_) => {
-            let _ = unexpected_error("OperationalError")
-            forget(r, id)
-        },
+    // Une base en panne est attendue ; seul l'arrêt fait abandonner la lecture.
+    let read: Option<Option<Task>> = loop {
+        let found: Option<Option<Task>> = try Tasks.find(id)
+        if found is .Some(_) { break found }
+        note_outage(told)
+        if (try std.tasks.sleep(std.time.millis(STORE_RETRY_MS))).is_err() { break .None }
     }
+    let _ = std.sync.Mutex.into_inner(move told)
+    let .Some(found) = read else {
+        forget(r, id)
+        return
+    }
+    let ended = match found {
+        .Some(task) => task.status.is_final(),
+        .None => true,
+    }
+    // Une tâche encore en file ou en cours est laissée par l'arrêt.
+    if ended { conclude(r, id, found, measured) } else { forget(r, id) }
+}
+
+/// Journalise la panne de la base, si ce passage ne l'a pas déjà fait.
+fn note_outage(told: std.sync.Mutex<bool>) needs { std.sys.Stdio, std.sys.Clock } {
+    let first = told.with { mut t =>
+        let first = !t
+        t = true
+        first
+    }
+    if first { let _ = unexpected_error("OperationalError") }
 }
 
 /// Rend la main quand la tâche est annulée.
@@ -427,49 +452,64 @@ fn watch_cancel(r: Runner, id: str) needs { std.tasks.Tasks } {
     }
 }
 
-/// Le passage d'une tâche : son tour, son démarrage, son traitement, puis son résultat ou son échec. Un passage annulé
-/// n'écrit rien.
-fn run_passage(r: Runner, id: str, ticket: Option<u64>, stats: std.sync.Mutex<RunStats>) needs { TaskWorld } {
+/// Ce qu'un passage a à écrire.
+enum Ending {
+    Done(TaskResult),
+    /// Le code et le message de l'échec.
+    Failed(str, str),
+}
+
+/// Le passage d'une tâche : son tour, son démarrage, son traitement, puis son résultat ou son échec, réessayé tant que
+/// la base est en panne. Un passage annulé n'écrit rien.
+fn run_passage(r: Runner, id: str, ticket: Option<u64>, stats: std.sync.Mutex<RunStats>, told: std.sync.Mutex<bool>)
+    needs { TaskWorld } {
     if ticket is .Some(place) {
         if !r.wait_turn(place) { return }
     }
-    let failure: Option<(str, str)> = try {
+    let ending: Ending = try {
         let found = Tasks.start(id, now_unix())?
         let .Some(task) = move found else { return }
         if task.status.is_final() { return }
-        let result = process_task(task, r.settings, r.tuning, stats)?
+        .Done(process_task(task, r.settings, r.tuning, stats)?)
+    } catch {
+        EngineError.Unavailable => engine_failed(.Unavailable),
+        EngineError.Overloaded => engine_failed(.Overloaded),
+        EngineError.Failed => engine_failed(.Failed),
+        MediaError.Unreadable(_) => broke("AudioDecodeError"),
+        MediaError.TooLong(_) | MediaError.Broken(_) => broke("OSError"),
+        MediaError.Refused | MediaError.Cancelled => broke("OSError"),
+        StoreError { .. } => {
+            // `broke` la journalise : les essais suivants ne le refont pas.
+            told.with { mut t => t = true }
+            broke("OperationalError")
+        },
+        ApiError { .. } => broke("ApiError"),
+    }
+    loop {
         if std.tasks.scope_cancelled() { return }
         let now = now_unix()
-        let _ = Tasks.complete(id, result, now, expiry(r, now))?
-        .None
-    } catch {
-        EngineError.Unavailable => .Some(engine_failed(.Unavailable)),
-        EngineError.Overloaded => .Some(engine_failed(.Overloaded)),
-        EngineError.Failed => .Some(engine_failed(.Failed)),
-        MediaError.Unreadable(_) => .Some(broke("AudioDecodeError")),
-        MediaError.TooLong(_) | MediaError.Broken(_) => .Some(broke("OSError")),
-        MediaError.Refused | MediaError.Cancelled => .Some(broke("OSError")),
-        StoreError { .. } => .Some(broke("OperationalError")),
-        ApiError { .. } => .Some(broke("ApiError")),
-    }
-    let .Some(found) = failure else { return }
-    if std.tasks.scope_cancelled() { return }
-    let now = now_unix()
-    if (try Tasks.mark_failed(id, found.0, found.1, now, expiry(r, now))).is_err() {
-        let _ = unexpected_error("OperationalError")
+        let written: Option<()> = try {
+            match ending {
+                .Done(result) => { let _ = Tasks.complete(id, result, now, expiry(r, now))? },
+                .Failed(code, message) => { let _ = Tasks.mark_failed(id, code, message, now, expiry(r, now))? },
+            }
+        }
+        if written is .Some(_) { return }
+        note_outage(told)
+        if (try std.tasks.sleep(std.time.millis(STORE_RETRY_MS))).is_err() { return }
     }
 }
 
-/// Le code et le message d'échec d'une tâche dont le moteur n'a pas rendu le texte.
-fn engine_failed(e: EngineError) -> (str, str) {
+/// L'échec d'une tâche dont le moteur n'a pas rendu le texte.
+fn engine_failed(e: EngineError) -> Ending {
     let error = engine_failure(e)
-    (error.code ?? "server_error", error.message.clone())
+    .Failed(error.code ?? "server_error", error.message.clone())
 }
 
-/// Le code et le message d'une panne imprévue, journalisée par le seul nom de sa classe.
-fn broke(class_name: str) -> (str, str) needs { std.sys.Stdio, std.sys.Clock } {
+/// L'échec d'une panne imprévue, journalisée par le seul nom de sa classe.
+fn broke(class_name: str) -> Ending needs { std.sys.Stdio, std.sys.Clock } {
     // Un passage annulé échoue sur l'annulation elle-même, qui n'est pas une panne.
-    if std.tasks.scope_cancelled() { return ("server_error", "") }
+    if std.tasks.scope_cancelled() { return .Failed("server_error", "") }
     let error = unexpected_error(class_name)
-    (error.kind.clone(), error.message.clone())
+    .Failed(error.kind.clone(), error.message.clone())
 }
