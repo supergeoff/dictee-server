@@ -12,7 +12,38 @@ pub const IO_NS: u64 = 120_000_000_000
 /// Un client qui marque une pause pendant un envoi ou une réponse au fil de l'eau a ce temps pour reprendre. Son départ se
 /// voit bien avant.
 const PAUSE_NS: u64 = 3_600_000_000_000
+/// Quand trop de travailleurs attendent la suite d'un corps, une pause plus longue que ce délai ferme la connexion.
+const STALL_PATIENCE_NS: u64 = 10_000_000_000
+/// Le rythme auquel une attente relit le nombre de travailleurs qui attendent.
+const STALL_SLICE_NS: u64 = 1_000_000_000
 const READ_BYTES: u64 = 65536
+
+/// Le compte, partagé entre les travailleurs, de ceux qui attendent la suite d'un corps.
+pub struct Stalls {
+    waiting: std.sync.Shared<std.sync.Atomic<u64>>
+    /// Le nombre de travailleurs : au-delà de la moitié en attente, les pauses sont limitées.
+    pub workers: u64
+    pub patience_ns: u64
+}
+
+pub fn Stalls.new(workers: u64) -> Stalls {
+    Stalls { waiting: std.sync.Shared.new_atomic<u64>(0), workers, patience_ns: STALL_PATIENCE_NS }
+}
+
+/// Le même compte, pour une connexion.
+pub fn Stalls.share(s: Stalls) -> Stalls {
+    Stalls { waiting: s.waiting.share(), workers: s.workers, patience_ns: s.patience_ns }
+}
+
+pub fn Stalls.close(move s: Stalls) {
+    let Stalls { waiting, .. } = move s
+    std.sync.Shared.release_atomic(move waiting)
+}
+
+/// Le nombre de travailleurs qui attendent en ce moment.
+pub fn Stalls.count(s: Stalls) -> u64 {
+    s.waiting.with { a => a.load(.Acquire) }
+}
 
 pub linear struct Conn {
     /// Le descripteur, que d'autres tâches peuvent emprunter pour guetter le client.
@@ -36,6 +67,8 @@ pub linear struct Conn {
     tx: std.bytes.Bytes
     /// Vrai si la fermeture d'une WebSocket est partie et que celle du client manque.
     farewell: bool
+    /// Absent, chaque pause d'un corps peut durer `PAUSE_NS`.
+    stalls: Option<Stalls>
 }
 
 /// Ce qui attend une connexion une fois sa réponse écrite.
@@ -52,7 +85,8 @@ pub enum After {
 }
 
 /// Ouvre la connexion `fd`, dont `rx` porte ce qui est déjà lu.
-pub fn Conn.open(move fd: std.os.Fd, move rx: std.bytes.Bytes) -> Option<Conn> needs { std.sys.Net, std.sys.Poll } {
+pub fn Conn.open(move fd: std.os.Fd, move rx: std.bytes.Bytes, move stalls: Option<Stalls> = .None) -> Option<Conn>
+    needs { std.sys.Net, std.sys.Poll } {
     match move try watch(fd) {
         .Ok(poll) => .Some(Conn {
             fd: move fd,
@@ -67,9 +101,11 @@ pub fn Conn.open(move fd: std.os.Fd, move rx: std.bytes.Bytes) -> Option<Conn> n
             waiting: false,
             tx: std.bytes.Bytes.new(),
             farewell: false,
+            stalls: move stalls,
         }),
         .Err(_) => {
             std.sys.Net.close_quiet(move fd)
+            if move stalls is .Some(s) { s.close() }
             .None
         },
     }
@@ -95,7 +131,8 @@ pub fn Conn.sent_all(c: Conn) -> bool {
 
 /// Ferme la connexion sans attendre le client.
 pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
-    let Conn { fd, poll, .. } = move c
+    let Conn { fd, poll, stalls, .. } = move c
+    if move stalls is .Some(s) { s.close() }
     unwatch(mut poll)
     std.sys.Net.close_quiet(move fd)
 }
@@ -108,7 +145,8 @@ pub fn Conn.release(move c: Conn) -> Option<Guest> needs { std.sys.Net, std.sys.
         c.close()
         return .None
     }
-    let Conn { fd, poll, rx, tx, .. } = move c
+    let Conn { fd, poll, rx, tx, stalls, .. } = move c
+    if move stalls is .Some(s) { s.close() }
     unwatch(mut poll)
     .Some(Guest { raw: std.os.into_raw(move fd), rx: move rx, tx: move tx, after })
 }
@@ -241,7 +279,34 @@ pub fn Conn.read_body(mut c: Conn, mut into: std.bytes.Bytes) -> bool
                 return true
             }
         }
-        if used == 0 && c.fill(std.sys.Clock.now() + PAUSE_NS)? == 0 { fail Gone {} }
+        if used == 0 && c.fill_body()? == 0 { fail Gone {} }
+    }
+}
+
+/// Attend la suite d'un corps et la lit ; rend 0 quand le client a fini d'envoyer. L'attente est comptée dans `stalls`
+/// et se fait par tranches : quand plus de la moitié des travailleurs attendent, une pause plus longue que
+/// `patience_ns` abandonne la connexion. Sinon elle peut durer `PAUSE_NS`.
+// shortcut: le délai repart à chaque octet reçu, donc un client qui envoie un octet toutes les neuf secondes garde son
+// travailleur. Un débit minimal par envoi le réglerait.
+fn Conn.fill_body(mut c: Conn) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
+    let start = std.sys.Clock.now()
+    let end = start + PAUSE_NS
+    let .Some(stalls) = c.stalls else { return c.fill(end)? }
+    stalls.waiting.with { a => { let _ = a.fetch_add(1, .AcqRel) } }
+    defer stalls.waiting.with { a => { let _ = a.fetch_sub(1, .AcqRel) } }
+    loop {
+        let slice = std.num.min(std.sys.Clock.now() + std.num.min(STALL_SLICE_NS, stalls.patience_ns), end)
+        if wait_fd(c.fd, mut c.poll, false, slice) {
+            match try std.sys.Net.recv_upto(c.fd, mut c.rx, READ_BYTES) {
+                .Ok(got) => return got,
+                .Err(e) => if !(e.kind is .WouldBlock) { fail Gone {} },
+            }
+        } else if std.tasks.scope_cancelled() || std.sys.Clock.now() < slice {
+            // Annulée, ou la surveillance est en panne.
+            fail Gone {}
+        }
+        let now = std.sys.Clock.now()
+        if now >= end || now - start > stalls.patience_ns && 2 * stalls.count() > stalls.workers { fail Gone {} }
     }
 }
 

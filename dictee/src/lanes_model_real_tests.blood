@@ -30,11 +30,15 @@ test "la somme des parts tient dans le plafond des fils, de 44 à 5000" {
     }
 }
 
-// Sous 44, les minimums de chaque part dépassent le plafond : au démarrage, rien ne le dit. Une fois corrigé, inverser.
-test "DÉFAUT : sous 44 fils de plafond, la somme des parts le dépasse" {
+// Sous 44, les minimums de chaque part dépassent le plafond : dictee refuse alors de démarrer.
+test "sous 44 fils de plafond, la somme des parts le dépasse et le plafond est refusé" {
     provide { std.tasks.PoolTasks } {
-        for limit in 0u64..44u64 { assert pm_total(limit) > limit }
-        assert pm_total(0) == 25 && pm_total(43) == 44
+        for limit in 0u64..44u64 {
+            assert pm_total(limit) > limit
+            assert provide { PmLimit(limit) } { too_few_carriers() } == .Some(limit)
+        }
+        assert pm_total(43) == 44 && pm_total(44) <= 44
+        assert provide { PmLimit(44) } { too_few_carriers() } is .None
     }
 }
 

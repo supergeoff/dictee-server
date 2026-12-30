@@ -47,16 +47,21 @@ pub fn main() -> u8 needs {
         WebCache.Memory,
         OpenaiSpeech(settings.tts_url.clone(), rate, settings.tts_max_concurrent, SpeechRetry {}),
     } {
-        let app = App.new(settings, std.sys.temp_dir(), Tuning { short_workers: short_task_workers() })
-        // La reprise passe avant la première requête.
-        let code: u8 = if (try app.runner.resume()) is .Err(e) {
-            std.sys.Stdio.eprintln("startup error: the database cannot be read (${e.cause})")
+        if too_few_carriers() is .Some(limit) {
+            std.sys.Stdio.eprintln("startup error: the thread limit is $limit, at least $MIN_CARRIERS is required")
             1
         } else {
-            serve(app)
+            let app = App.new(settings, std.sys.temp_dir(), Tuning { short_workers: short_task_workers() })
+            // La reprise passe avant la première requête.
+            let code: u8 = if (try app.runner.resume()) is .Err(e) {
+                std.sys.Stdio.eprintln("startup error: the database cannot be read (${e.cause})")
+                1
+            } else {
+                serve(app)
+            }
+            app.close()
+            code
         }
-        app.close()
-        code
     }
 }
 
@@ -146,7 +151,7 @@ fn work(
         match move try ready.recv() {
             .Ok(guest) => {
                 let Guest { raw, rx, .. } = move guest
-                match move Conn.open(std.os.from_raw(raw), move rx) {
+                match move Conn.open(std.os.from_raw(raw), move rx, .Some(app.stalls.share())) {
                     .Some(c) => {
                         converse(mut c, app, busy, owed)
                         if move c.release() is .Some(rest) {

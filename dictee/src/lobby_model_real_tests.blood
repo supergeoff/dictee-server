@@ -1,9 +1,9 @@
 /// Le lien entre le modèle des connexions et la vraie salle d'attente avec ses travailleurs, puis les courses réelles.
 ///
-/// `conform` compare la variante du code, avec `auto`, à une table jouée d'avance : chaque chemin est rejoué sur une
+/// `conform` compare la règle, avec `auto`, à une table jouée d'avance : chaque chemin est rejoué sur une
 /// salle d'attente (`receive_guests`), des travailleurs (`work`) et de vraies connexions neuves. Les arrivées, les
-/// requêtes et les départs sont des gestes d'un client. La prise, le compte et la réponse sont faits par le serveur. Ce
-/// qu'on observe : la réponse reçue, la fermeture et le compteur `busy`. L'ordre d'envoi, qui est une entrée, dit
+/// requêtes et les départs sont des gestes d'un client. La prise, le compte, la réponse et la fin d'une pause sont faits par le serveur,
+/// avec un délai court. Ce qu'on observe : la réponse reçue, la fermeture et le compteur `busy`. L'ordre d'envoi, qui est une entrée, dit
 /// laquelle de deux requêtes sans réponse occupe un travailleur. L'arrêt et les réponses lentes restent hors de `conform` :
 /// la suite d'arrêt de `main` n'est pas appelable, et les réponses de ces requêtes sont trop courtes pour rester dues.
 namespace dictee
@@ -17,6 +17,8 @@ struct CrClient {
     got: std.bytes.Bytes
     state: u8 = 0
     stall: bool = false
+    /// Vrai une fois son descripteur fermé par le client.
+    left: bool = false
     /// Le rang d'envoi de sa requête, `0` sans requête.
     sent: u8 = 0
 }
@@ -96,7 +98,7 @@ fn cr_state(mut s: CrSeat, busy: u64) -> CmState needs { std.sys.Net } {
     } }
     CmState {
         a: conn(pa, s.a.stall), b: conn(pb, s.b.stall), first: if waiting_both { first } else { 0 }, used: busy.to_u8(),
-        owed: 0, server: .Running, lost: false,
+        owed: 0, server: .Running, lost: false, early: false,
     }
 }
 
@@ -131,9 +133,11 @@ fn cr_do(mut s: CrSeat, port: u16, a: CmAct) needs { std.sys.Net } fails { std.s
         },
         .Leave(i) => if i == 0 {
             cr_close(s.a.raw)
+            s.a.left = true
             s.a.state = 3
         } else {
             cr_close(s.b.raw)
+            s.b.left = true
             s.b.state = 3
         },
         _ => {},
@@ -164,13 +168,15 @@ fn cr_run(app: App, workers: u64, path: Vec<CmAct>, wanted: Vec<CmState>) -> CmS
                     if seen == wanted[k] { break }
                     rn_pause(5)
                 }
-                rn_pause(15)
+                // Après le dernier geste, plus long que le délai de pause : une fermeture qui ne devrait pas avoir lieu se
+                // voit. Les gestes précédents ont été le dernier d'un chemin plus court.
+                rn_pause(if k + 1 == path.len() { CR_PATIENCE_MS + 50 } else { 15 })
                 seen = cr_state(mut seat, busy.load(.Acquire))
             }
         }
         // Les clients partent, donc les travailleurs bloqués sur un corps se libèrent.
-        if seat.a.state == 1 || seat.a.state == 2 { cr_close(seat.a.raw) }
-        if seat.b.state == 1 || seat.b.state == 2 { cr_close(seat.b.raw) }
+        if seat.a.state != 0 && !seat.a.left { cr_close(seat.a.raw) }
+        if seat.b.state != 0 && !seat.b.left { cr_close(seat.b.raw) }
         for _ in 0..400 {
             if busy.load(.Acquire) == 0 { break }
             rn_pause(5)
@@ -247,13 +253,16 @@ fn cr_conform(app: App, m: CmModel) -> (u64, u64) needs { World, std.test.Assert
     (found.space.states_len(), runs)
 }
 
-/// La variante du code telle qu'elle s'observe : sans arrêt, sans réponse lente, et sans vérifier les règles que ce
-/// chemin enfreint.
+/// Le délai de pause de ces tests.
+const CR_PATIENCE_MS: i64 = 100
+const CR_PATIENCE_NS: u64 = 100_000_000
+
+/// La règle telle qu'elle s'observe : sans arrêt ni réponse lente.
 fn cr_model(workers: u8) -> CmModel {
-    CmModel { workers, body_in_lobby: false, stop: false, slow: false, auto: true, safety: false }
+    CmModel { workers, stop: false, slow: false, auto: true }
 }
 
-test "connexions : la vraie salle d'attente et un travailleur suivent la variante du code" {
+test "connexions : la vraie salle d'attente et un travailleur suivent le modèle" {
     provide { TrHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-salle")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -265,13 +274,15 @@ test "connexions : la vraie salle d'attente et un travailleur suivent la variant
         } {
             let app = App.new(settings, dir.path(), rn_tuning())
             defer app.close()
+            app.stalls.workers = 1
+            app.stalls.patience_ns = CR_PATIENCE_NS
             let (states, runs) = cr_conform(app, cr_model(1))?
-            assert states == 28 && runs == 56
+            assert states == 16 && runs == 32
         }
     }
 }
 
-test "connexions : la vraie salle d'attente et deux travailleurs suivent la variante du code" {
+test "connexions : la vraie salle d'attente et deux travailleurs suivent le modèle" {
     provide { TrHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-salle")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -283,8 +294,10 @@ test "connexions : la vraie salle d'attente et deux travailleurs suivent la vari
         } {
             let app = App.new(settings, dir.path(), rn_tuning())
             defer app.close()
+            app.stalls.workers = 2
+            app.stalls.patience_ns = CR_PATIENCE_NS
             let (states, runs) = cr_conform(app, cr_model(2))?
-            assert states == 25 && runs == 50
+            assert states == 24 && runs == 48
         }
     }
 }
@@ -300,9 +313,9 @@ fn cr_answered(raw: i32, mut got: std.bytes.Bytes, ms: u64) -> bool needs { std.
     }
 }
 
-// Un corps jamais fini garde son travailleur une heure (`PAUSE_NS`) : autant d'envois muets que de travailleurs
-// bloquent tout le monde. Une fois corrigé, inverser : la requête complète doit recevoir sa réponse.
-test "DÉFAUT : autant de corps jamais finis que de travailleurs bloquent les autres requêtes" {
+// Plus de la moitié des travailleurs attendent la suite d'un corps : une pause de plus de dix secondes, le délai de
+// dictee, ferme la connexion et libère un travailleur.
+test "deux corps jamais finis sur deux travailleurs : une troisième requête est servie, sans que leurs clients partent" {
     provide { TrHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-salle")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -317,6 +330,7 @@ test "DÉFAUT : autant de corps jamais finis que de travailleurs bloquent les au
             let port = std.sys.Net.local_port(listener)?
             let app = App.new(settings, dir.path(), rn_tuning())
             defer app.close()
+            app.stalls.workers = 2
             let ready = std.sync.Channel.unbounded<Guest>()
             let back = std.sync.Channel.unbounded<Guest>()
             let busy = std.sync.Atomic.new(0u64)
@@ -338,11 +352,66 @@ test "DÉFAUT : autant de corps jamais finis que de travailleurs bloquent les au
                     let got = std.bytes.Bytes.new()
                     cr_send(other, CR_HEALTH)
                     assert !cr_answered(other, mut got, 600)
-                    // Un des envois muets part : la requête est servie.
+                    assert cr_answered(other, mut got, 14_000)
                     cr_close(slow0)
-                    assert cr_answered(other, mut got, 3000)
                     cr_close(slow1)
                     cr_close(other)
+                }
+                for _ in 0..400 {
+                    if busy.load(.Acquire) == 0 { break }
+                    rn_pause(5)
+                }
+                assert done is .Some(_) && busy.load(.Acquire) == 0
+                std.tasks.Task.cancel(move lobby)
+                std.sync.Channel.close(ready)
+                std.tasks.Task.join_ok(move serving)
+            }
+            std.sync.Channel.close_drain(move ready) { move guest => guest.dismiss() }
+            std.sync.Channel.close_drain(move back) { move guest => guest.dismiss() }
+            let _ = std.sync.Atomic.into_inner(move busy)
+            let _ = std.sync.Atomic.into_inner(move owed)
+        }
+    }
+}
+
+test "un seul corps arrêté sur quatre travailleurs dépasse le délai sans être fermé, puis finit quand il reprend" {
+    provide { TrHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-salle")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide {
+            Store.File(settings.db_path), RnFake, WebCache.Memory,
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+        } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 8 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let app = App.new(settings, dir.path(), rn_tuning())
+            defer app.close()
+            app.stalls.workers = 4
+            app.stalls.patience_ns = 200_000_000
+            let user = Accounts.upsert_user("sub-a", "a@example.com", "A")?
+            let key = Accounts.create_key(user, "cle")?
+            let ready = std.sync.Channel.unbounded<Guest>()
+            let back = std.sync.Channel.unbounded<Guest>()
+            let busy = std.sync.Atomic.new(0u64)
+            let owed = std.sync.Atomic.new(0u64)
+            scope {
+                let serving = fork { std.tasks.run_workers(4) { _i => work(ready, back, app, busy, owed) } }
+                let lobby = fork { receive_guests(listener, ready, back, owed) }
+                let done: Option<()> = try {
+                    let slow = cr_connect(port)?
+                    cr_send(slow, CR_STALL.replace("Bearer x", "Bearer $key"))
+                    let got = std.bytes.Bytes.new()
+                    // Six fois le délai : ni réponse, ni fermeture.
+                    assert !cr_answered(slow, mut got, 1200)
+                    assert got.is_empty() && busy.load(.Acquire) == 1 && !cr_drain(slow, mut got)
+                    assert app.stalls.count() == 1
+                    cr_send(slow, "x".repeat(1000))
+                    assert cr_answered(slow, mut got, 3000)
+                    assert app.stalls.count() == 0
+                    cr_close(slow)
                 }
                 for _ in 0..400 {
                     if busy.load(.Acquire) == 0 { break }
