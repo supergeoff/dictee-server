@@ -8,13 +8,13 @@ const REQUIRED_NAMES: [str; 9] = [
 ]
 
 pub fn cfg_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     cfg_refusals(mut b)
     cfg_defaults(mut b)
 }
 
 priv fn cfg_refusals(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("CFG", []) { return }
     if b.case("CFG-01/toutes-les-absentes") {
         let extra: Vec<(str, str)> = []
@@ -94,7 +94,7 @@ priv fn number(body: str, key: str) -> u64 fails { std.json.Bad } {
 
 /// Ouvre une session en direct, envoie 500 ms de silence et note la commande que dictee a lancée.
 priv fn live_argv(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     match move b.ws("/v1/realtime?intent=transcription", [("Authorization", "Bearer $SERVICE_KEY")]) {
         .Some(w) => {
             let _ = b.hear_until(mut w, "session.created")
@@ -112,14 +112,14 @@ priv fn live_argv(mut b: Bench)
 }
 
 /// 500 ms de silence en PCM 24 kHz, la fréquence par défaut d'une session.
-priv fn append_silence(mut b: Bench, mut w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn append_silence(mut b: Bench, mut w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let pcm = std.bytes.of_str("\u{0}".repeat(24000))
     let audio = std.enc.base64_str(pcm, .Standard)
     b.say(mut w, "{\"type\": \"input_audio_buffer.append\", \"audio\": \"$audio\"}", "{input_audio_buffer.append, 24000 octets nuls}")
 }
 
 priv fn cfg_defaults(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     let unset: Vec<(str, str)> = [
         ("CLEANUP_MODEL", "<absent>"), ("DEFAULT_VOICE", "<absent>"), ("LONG_AUDIO_SECONDS", "<absent>"),
         ("MAX_UPLOAD_MB", "<absent>"), ("MAX_QUEUED_LONG", "<absent>"), ("TASK_RETENTION_HOURS", "<absent>"),

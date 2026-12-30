@@ -84,7 +84,7 @@ priv fn llm_says(content: str) -> Answer {
 
 /// Ouvre une connexion et envoie des octets tels quels.
 priv fn open_raw(mut b: Bench, label: str, bytes: [u8]) -> Option<Wire>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     b.note("> $label")
     match move try Wire.open(APP_PORT) {
         .Ok(w) => {
@@ -100,7 +100,7 @@ priv fn open_raw(mut b: Bench, label: str, bytes: [u8]) -> Option<Wire>
 
 /// Envoie des octets tels quels, puis note la réponse.
 priv fn raw(mut b: Bench, label: str, bytes: [u8])
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     match move open_raw(mut b, label, bytes) {
         .Some(w) => {
             let _ = b.receive(move w, false)
@@ -119,7 +119,7 @@ priv fn head_only(path: str, key: str, content_type: str, length: u64) -> Vec<u8
 
 /// Comme `Bench.ask`, mais trie les valeurs de l'en-tête `Allow`, que Starlette tire d'un ensemble sans ordre.
 priv fn ask_allow(mut b: Bench, r: Req)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     let head = r.method == "HEAD"
     match move b.send(r) {
         .Some(w) => {
@@ -208,7 +208,7 @@ priv fn spawn_apart(b: Bench, extra: Vec<(str, str)>) -> Option<std.sys.IoChild>
 
 /// Attend que le programme lancé à part réponde ou s'arrête, 20 s au plus. Rend sa fin, ou une chaîne vide s'il répond.
 priv fn settle(mut child: std.sys.IoChild) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     let until = std.sys.Clock.now() + 20_000_000_000
     loop {
         match child.try_wait() ?? .None {
@@ -222,7 +222,7 @@ priv fn settle(mut child: std.sys.IoChild) -> str
     }
 }
 
-priv fn answers() -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn answers() -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     match move try Wire.open(APP_PORT) {
         .Ok(w) => {
             let _ = w.send(std.bytes.of_str(head_text("GET", "/health", [], .None)))
@@ -267,7 +267,7 @@ priv fn shown_settings(extra: Vec<(str, str)>) -> str {
 
 /// Lance dictee avec ces réglages et note s'il démarre ; sinon son code de sortie et la dernière ligne de son erreur.
 priv fn launch(mut b: Bench, extra: Vec<(str, str)>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, tls.Tls } {
     let _ = b.stop()
     b.note("$$ dictee${shown_settings(extra)}")
     match move spawn_apart(b, extra) {

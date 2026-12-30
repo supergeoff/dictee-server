@@ -8,7 +8,7 @@ pub fn main() -> u8 needs {
     let args = std.os.args()
     let command = if args.len() > 0 { args[0].clone() } else { "" }
     let rest: Vec<str> = if args.len() > 0 { args[1..].to_vec() } else { [] }
-    provide { http.tls.Live, http.DnsLookup, std.tasks.PoolTasks } {
+    provide { tls.Unaudited, http.tls.Live, http.DnsLookup, std.tasks.PoolTasks } {
         match command {
             "integration" => run_integration(),
             "down" => run_down(),

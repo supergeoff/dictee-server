@@ -1,11 +1,11 @@
 > GET /login/
 < 307
 < content-length: 0
-< location: http://banc.test/login
+< location: /login
 > GET /keys/
 < 307
 < content-length: 0
-< location: http://banc.test/keys
+< location: /keys
 > GET /nulle-part
 < 404
 < content-length: 89

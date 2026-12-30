@@ -5,7 +5,7 @@ const SITE_SECRET: str = "secret-de-session"
 
 /// Les effets d'un serveur de test : la machine réelle, la base d'un dossier temporaire et un moteur de voix absent.
 bundle SiteHost = {
-    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, tls.Unaudited,
     std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Dns.Live, http.DnsLookup, std.tasks.PoolTasks,
 }
 
@@ -134,7 +134,7 @@ test "les redirections ne quittent pas le site" {
             let icon = ask_site("GET", "/icon.svg", [("cookie", "session=x")], "")?
             assert icon.status == 200 && icon.header("vary") is .None && icon.header("set-cookie") is .None
             let slash = ask_site("GET", "/login/?a=1", [], "")?
-            assert slash.status == 307 && (slash.header("location") ?? "").ends_with("/login?a=1")
+            assert slash.status == 307 && (slash.header("location") ?? "") == "/login?a=1"
             // Une erreur du fournisseur d'identité ne renvoie nulle part ailleurs.
             let failed = ask_site("GET", "/auth/callback?error=x&error_uri=http://autre.exemple.test", [], "")?
             assert failed.status == 400 && failed.header("location") is .None

@@ -3,7 +3,7 @@
 namespace bench
 
 pub fn tasks_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     tsk_object_cases(mut b)
     tsk_read_cases(mut b)
     tsk_join_cases(mut b)
@@ -56,7 +56,7 @@ priv fn tasks_upload(key: str, wav: [u8], fields: Vec<(str, str)>) -> Req {
 
 /// Envoie une tâche en arrière-plan, note l'échange et rend son identifiant.
 priv fn tasks_submit(mut b: Bench, key: str, wav: [u8], fields: Vec<(str, str)>) -> str
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     let all = fields.clone()
     all.push(("background", "true"))
     let reply = b.ask(tasks_upload(key, wav, all))
@@ -64,7 +64,7 @@ priv fn tasks_submit(mut b: Bench, key: str, wav: [u8], fields: Vec<(str, str)>)
 }
 
 /// Une requête que l'enregistrement ne montre pas.
-priv fn tasks_quiet(r: Req) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn tasks_quiet(r: Req) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let empty = Reply { status: 0, headers: [], body: [] }
     let opened = try Wire.open(APP_PORT)
     let .Ok(w) = move opened else { return empty }
@@ -83,7 +83,7 @@ priv fn tasks_quiet(r: Req) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.
 }
 
 /// Attend sans rien noter qu'une tâche atteigne le statut `status`, 20 s au plus.
-priv fn wait_status(mut b: Bench, key: str, id: str, status: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn wait_status(mut b: Bench, key: str, id: str, status: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let until = std.sys.Clock.now() + 20_000_000_000
     loop {
         let reply = tasks_quiet(get("/v1/audio/transcriptions/$id").auth(key))
@@ -97,12 +97,12 @@ priv fn wait_status(mut b: Bench, key: str, id: str, status: str) needs { std.sy
 }
 
 priv fn show_task(mut b: Bench, key: str, id: str, query: str)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     b.http(get("/v1/audio/transcriptions/$id$query").auth(key))
 }
 
 priv fn cancel(mut b: Bench, key: str, id: str)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     b.http(post("/v1/audio/transcriptions/$id/cancel").auth(key))
 }
 
@@ -180,7 +180,7 @@ priv fn alter(mut b: Bench, script: str) needs { std.sys.Fs, std.sys.Clock } {
 
 /// Arrête puis relance le programme sur la même base. La façon dont il s'arrête relève des cas d'arrêt.
 priv fn restart(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     let _ = b.stop()
     b.note("programme relancé")
     b.start()
@@ -254,7 +254,7 @@ priv fn wait_gone(b: Bench, id: str) needs { std.sys.Fs, std.sys.Clock } {
 // ---------------------------------------------------------------------------------------------------------------------
 
 priv fn tsk_object_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("TSK", []) { return }
     if b.case("TSK-01/en-file-en-cours-reussie") {
         b.queue("asr", Answer.held(Answer.json(ASR_DEFAULT), "g"))
@@ -320,7 +320,7 @@ priv fn tsk_object_cases(mut b: Bench)
 }
 
 priv fn tsk_read_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("TSK", []) { return }
     if b.case("TSK-04/visibilite") {
         let anna = tasks_submit(mut b, ANNA_KEY, tone_wav(4100), [])
@@ -453,7 +453,7 @@ priv fn tsk_read_cases(mut b: Bench)
 }
 
 priv fn tsk_join_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("TSK", []) { return }
     if b.case("TSK-10/rejoint-en-cours-puis-reussie") {
         b.queue("asr", Answer.held(Answer.json(ASR_DEFAULT), "g"))
@@ -599,7 +599,7 @@ priv fn id_millis(id: str) -> u64 {
 }
 
 priv fn tsk_store_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("TSK", []) { return }
     if b.case("TSK-12/forme-et-ordre-des-identifiants") {
         let first = tasks_submit(mut b, BOB_KEY, tone_wav(6100), [])
@@ -696,7 +696,7 @@ priv fn tsk_store_cases(mut b: Bench)
 // ---------------------------------------------------------------------------------------------------------------------
 
 priv fn exe_run_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("EXE", []) { return }
     if b.case("EXE-01/textes-joints-et-instants-decales") {
         b.queue("asr", heard("un"))
@@ -773,7 +773,7 @@ priv fn exe_run_cases(mut b: Bench)
 }
 
 priv fn exe_retry_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("EXE", []) { return }
     if b.case("EXE-05/indisponible-puis-pret") {
         b.queue("asr", Answer.status(503))
@@ -843,7 +843,7 @@ priv fn exe_retry_cases(mut b: Bench)
 }
 
 priv fn exe_lane_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("EXE", [("LONG_AUDIO_SECONDS", "10")]) { return }
     if b.case("EXE-07/longues-une-a-une-courtes-ensemble") {
         b.queue("asr", Answer.held(heard("longue-un"), "l1"))
@@ -913,7 +913,7 @@ priv fn exe_lane_cases(mut b: Bench)
 }
 
 priv fn exe_startup_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("EXE", [("LONG_AUDIO_SECONDS", "10"), ("MAX_QUEUED_LONG", "0")]) { return }
     if b.case("EXE-10/reprise-dans-l-ordre-de-creation") {
         let _ = b.stop()
@@ -995,7 +995,7 @@ priv fn exe_startup_cases(mut b: Bench)
 
 /// Transcrit un son marqué et note les morceaux reçus par le moteur et les coupes gardées.
 priv fn cut_run(mut b: Bench, ms: u64, marks: Vec<(u64, u64, i64)>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     let shown = ""
     for m in marks { shown.push(" ${m.0}-${m.1}ms@${m.2}") }
     b.note("son : $ms ms, plages :$shown")
@@ -1006,7 +1006,7 @@ priv fn cut_run(mut b: Bench, ms: u64, marks: Vec<(u64, u64, i64)>)
 }
 
 priv fn cut_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("CUT", []) { return }
     if b.case("CUT-01/silence-le-plus-proche-de-30") { cut_run(mut b, 50000, [(24500, 25500, 0), (32500, 33500, 0)]) }
     if b.case("CUT-01/egale-distance-la-plus-tot") { cut_run(mut b, 50010, [(26500, 27500, 0), (32500, 33500, 0)]) }
@@ -1045,7 +1045,7 @@ priv fn cut_cases(mut b: Bench)
 // ---------------------------------------------------------------------------------------------------------------------
 
 priv fn csp_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("CSP", []) { return }
     if b.case("CSP-01/requete-d-un-morceau") {
         b.http(tasks_upload(BOB_KEY, tone_wav(3100), []))
@@ -1184,7 +1184,7 @@ priv fn tasks_session_cookie(user: u64, sub: str) -> str needs { std.sys.Clock }
 /// Envoie un formulaire de la page avec la session d'un compte et rend la réponse, dont seul le statut est noté : le
 /// HTML relève des cas de la page.
 priv fn page_post(mut b: Bench, user: u64, sub: str, path: str, fields: Vec<(str, str)>, label: str) -> Reply
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     page_post_to(mut b, user, sub, path, path, fields, label)
 }
 
@@ -1192,7 +1192,7 @@ priv fn page_post(mut b: Bench, user: u64, sub: str, path: str, fields: Vec<(str
 priv fn page_post_to(
     mut b: Bench, user: u64, sub: str, path: str, shown: str, fields: Vec<(str, str)>, label: str,
 ) -> Reply
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let all = fields.clone()
     all.push(("csrf", "jeton-du-banc"))
     let r = post(path).header("Cookie", tasks_session_cookie(user, sub)).urlencoded(all, label)
@@ -1221,7 +1221,7 @@ priv fn new_key(page: str) -> str {
 }
 
 priv fn db_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("DB", []) { return }
     if b.case("DB-01/cle-creee-et-rangee-hachee") {
         let first = new_key(page_post(mut b, 1, "sub-anna", "/keys", [("label", "Android")], "{label=Android}").text())
@@ -1331,7 +1331,7 @@ priv fn note_accounts(mut b: Bench) needs { std.sys.Fs, std.sys.Clock } {
 
 /// Arrête le programme, transforme la base, puis le relance.
 priv fn reopen(mut b: Bench, script: str)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, tls.Tls } {
     let _ = b.stop()
     alter(mut b, script)
     b.start()
@@ -1339,7 +1339,7 @@ priv fn reopen(mut b: Bench, script: str)
 }
 
 priv fn db_schema_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("DB", []) { return }
     if b.case("DB-07/version-1") {
         reopen(mut b, "drop table task_chunks; drop table tasks; pragma user_version = 1;")

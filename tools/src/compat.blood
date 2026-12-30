@@ -66,7 +66,7 @@ pub fn parse_options(args: [str]) -> Option<Options> {
 
 pub fn compat(args: [str]) -> u8
     needs {
-        std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls,
         std.tasks.Tasks, http.Tls, http.HostLookup
     } {
     let .Some(options) = parse_options(args) else {
@@ -78,7 +78,7 @@ pub fn compat(args: [str]) -> u8
 
 pub fn run_points(options: Options) -> u8
     needs {
-        std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls,
         std.tasks.Tasks, http.Tls, http.HostLookup
     } {
     let settings = Settings {
@@ -154,7 +154,8 @@ fn point_of(number: i64) -> Point {
 
 fn play(mut ctx: Ctx, options: Options) -> u8
     needs {
-        std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks,
+        std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls,
+        std.tasks.Tasks,
         http.Tls, http.HostLookup
     } {
     // La session que les points 2 à 6 partagent : une au plus.
@@ -208,7 +209,7 @@ fn play(mut ctx: Ctx, options: Options) -> u8
     0
 }
 
-fn close_all(mut shared: Vec<Conn>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+fn close_all(mut shared: Vec<Conn>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     while !shared.is_empty() {
         let .Ok(conn) = move try shared.pop() else { return }
         conn.close()
@@ -217,7 +218,8 @@ fn close_all(mut shared: Vec<Conn>) needs { std.sys.Net, std.sys.Poll, std.sys.C
 
 fn run_point(number: i64, mut ctx: Ctx, mut shared: Vec<Conn>) -> str
     needs {
-        std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks,
+        std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls,
+        std.tasks.Tasks,
         http.Tls, http.HostLookup
     } fails { Stop } {
     match number {
@@ -244,7 +246,7 @@ fn session_url(url: str) -> str {
 }
 
 fn dial(ctx: Ctx, headers: Vec<(str, str)>) -> http.WsConn
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup }
     fails { DialFail } {
     dial_socket(session_url(ctx.settings.url), headers)?
 }
@@ -255,7 +257,8 @@ fn dial(ctx: Ctx, headers: Vec<(str, str)>) -> http.WsConn
 /// précédente, on réessaie chaque seconde et on le note.
 fn open_session(mut ctx: Ctx, instructions: str) -> Conn
     needs {
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks,
+        http.HostLookup
     } fails { Stop } {
     for attempt in 0..=SLOT_RETRIES {
         let ws = match move try dial(ctx, [("Authorization", "Bearer ${ctx.settings.key}")]) {
@@ -283,7 +286,7 @@ fn open_session(mut ctx: Ctx, instructions: str) -> Conn
 /// Attend `session.created`, envoie `session.update` et attend `session.updated`. Rend faux quand la place de session est
 /// prise et qu'il reste un essai.
 fn greet(mut conn: Conn, instructions: str, again: bool) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Stop } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Stop } {
     let first = conn.wait_for({ _ => true }, 15, 0)?
     let event = conn.events[first].value.clone()
     if again && kind_of(event) == "error"
@@ -368,7 +371,7 @@ fn output_of(response: std.json.Value) -> str {
 
 /// Attend `kind`, et nomme les événements reçus depuis `mark` s'il n'arrive pas.
 fn expect(mut conn: Conn, kind: str, seconds: u64, mark: u64, missing: str) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Stop } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Stop } {
     match move try conn.wait_kind(kind, seconds, mark) {
         .Ok(i) => i,
         .Err(.Waited) => fail .Fail("$missing ; événements : ${conn.seen(mark)}"),
@@ -378,7 +381,7 @@ fn expect(mut conn: Conn, kind: str, seconds: u64, mark: u64, missing: str) -> u
 
 /// Attend `response.done` au statut `completed`.
 fn completed_response(mut conn: Conn, mark: u64, missing: str) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Stop } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Stop } {
     let done = expect(mut conn, "response.done", 60, mark, missing)?
     if !completed(response_of(conn, done)) {
         fail .Fail("response.done avec le statut ${status_of(response_of(conn, done))} : ${short(conn.events[done].value)}")
@@ -388,7 +391,7 @@ fn completed_response(mut conn: Conn, mark: u64, missing: str) -> u64
 
 fn point1(ctx: Ctx) -> str
     needs {
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup
     } fails { Stop } {
     let cases: Vec<(str, Vec<(str, str)>)> = [
         ("sans en-tête Authorization", []),
@@ -416,7 +419,7 @@ fn point1(ctx: Ctx) -> str
 }
 
 fn point3(mut ctx: Ctx, mut conn: Conn) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Stop } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { Stop } {
     let mark = conn.mark()
     conn.stream_pcm(with_silence(ctx.question))?
     let at = expect(mut conn, TRANSCRIPTION_DONE, 30, mark, "pas de transcription sous 30 s")?
@@ -440,7 +443,7 @@ fn with_silence(pcm: [u8]) -> Vec<u8> {
 
 fn point4(ctx: Ctx, mut conn: Conn) -> str
     needs {
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup, tls.Tls
     } fails { Stop } {
     let mark = conn.mark()
     conn.send(respond_to_input(ctx.item_id))?
@@ -480,7 +483,7 @@ fn only_field(object: std.json.Value, name: str, value: str) -> bool {
 }
 
 fn point5(mut conn: Conn) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Stop } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { Stop } {
     let mark = conn.mark()
     let first = context_events(0, [("user", QUESTION)])
     let second = context_events(1, [("user", QUESTION), ("assistant", "Il est vingt et une heures à Tokyo.")])
@@ -492,7 +495,7 @@ fn point5(mut conn: Conn) -> str
 }
 
 fn point6(mut conn: Conn) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Stop } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Stop } {
     let mark = conn.mark()
     conn.send(out_of_band_status("working"))?
     let done = completed_response(mut conn, mark, "pas de response.done sous 60 s")?
@@ -519,7 +522,8 @@ pub struct ToolFlow {
 /// {item_id}`. Ensuite le résultat d'outil et sa lecture.
 fn tool_flow(mut ctx: Ctx, second_pcm: [u8], strict: bool) -> ToolFlow
     needs {
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks,
+        http.HostLookup
     } fails { Stop } {
     let conn = open_session(mut ctx, TOOL_INSTRUCTIONS)?
     let result = try tool_turns(ctx, mut conn, second_pcm, strict)
@@ -531,7 +535,7 @@ fn tool_flow(mut ctx: Ctx, second_pcm: [u8], strict: bool) -> ToolFlow
 }
 
 fn tool_turns(ctx: Ctx, mut conn: Conn, second_pcm: [u8], strict: bool) -> ToolFlow
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Stop } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { Stop } {
     let mark = conn.mark()
     conn.stream_pcm(with_silence(ctx.question))?
     let heard = match move try conn.wait_kind(TRANSCRIPTION_DONE, 30, mark) {
@@ -635,7 +639,7 @@ fn chat_request(item: std.json.Value) -> Option<str> {
 }
 
 fn second_answer(mut conn: Conn, mark: u64) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Stop } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Stop } {
     let done = conn.wait_kind("response.done", 60, mark)?
     let response = response_of(conn, done)
     if !completed(response) {
@@ -646,7 +650,8 @@ fn second_answer(mut conn: Conn, mark: u64) -> str
 
 fn point7(mut ctx: Ctx) -> str
     needs {
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks,
+        http.HostLookup
     } fails { Stop } {
     let main_flow = try tool_flow(mut ctx, ctx.second_question.clone(), true)
     // La variante factuelle ne bloque pas le point, qu'elle réussisse ou non.
@@ -681,7 +686,8 @@ fn point7(mut ctx: Ctx) -> str
 
 fn point8(mut ctx: Ctx) -> str
     needs {
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks,
+        http.HostLookup
     } fails { Stop } {
     let conn = open_session(mut ctx, DIRECT_INSTRUCTIONS)?
     let result = try silent_session(ctx, mut conn)
@@ -693,7 +699,7 @@ fn point8(mut ctx: Ctx) -> str
 }
 
 fn silent_session(ctx: Ctx, mut conn: Conn) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Stop } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { Stop } {
     conn.idle(after_s(30))?
     conn.assert_healthy(0)?
     let mark = conn.mark()
@@ -715,7 +721,8 @@ pub struct Delays {
 
 fn measure_once(mut ctx: Ctx) -> Delays
     needs {
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks,
+        http.HostLookup
     } fails { Stop } {
     let conn = open_session(mut ctx, DIRECT_INSTRUCTIONS)?
     let result = try timed_turn(ctx, mut conn)
@@ -728,7 +735,7 @@ fn measure_once(mut ctx: Ctx) -> Delays
 }
 
 fn timed_turn(ctx: Ctx, mut conn: Conn) -> Delays
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Stop } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { Stop } {
     let mark = conn.mark()
     let end = conn.stream_pcm(with_silence(ctx.question))?
     let heard = conn.wait_kind(TRANSCRIPTION_DONE, 30, mark)?
@@ -745,7 +752,8 @@ fn seconds_between(from: u64, to: u64) -> f64 {
 
 fn point9(mut ctx: Ctx) -> str
     needs {
-        std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks,
+        std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls,
+        std.tasks.Tasks,
         http.HostLookup
     } fails { Stop } {
     let delays: Vec<f64> = []
@@ -765,7 +773,8 @@ fn point9(mut ctx: Ctx) -> str
 /// reçoit une réponse, sans événement `error`.
 fn point10(mut ctx: Ctx) -> str
     needs {
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks,
+        http.HostLookup
     } fails { Stop } {
     let conn = open_session(mut ctx, DIRECT_INSTRUCTIONS)?
     let result = try muted_turn(ctx, mut conn)
@@ -777,7 +786,7 @@ fn point10(mut ctx: Ctx) -> str
 }
 
 fn muted_turn(ctx: Ctx, mut conn: Conn) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Stop } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { Stop } {
     let mark = conn.mark()
     conn.stream_pcm(trim_trailing_silence(ctx.question))?
     conn.idle(after_s(OPEN_TURN_WAIT_S))?

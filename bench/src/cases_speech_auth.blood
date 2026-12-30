@@ -6,7 +6,7 @@ const AUTH_SQL: str = "update settings set voice = 'Aria' where user_id = 1; upd
 
 /// Fait dire un mot avec ces en-têtes : la voix reçue par le moteur montre le compte désigné.
 priv fn who(mut b: Bench, headers: Vec<(str, str)>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     let r = post("/v1/audio/speech").json("{\"input\": \"Bonjour.\", \"response_format\": \"pcm\"}")
     for h in headers {
         r.label.push(" [${h.0}: ${h.1}]")
@@ -18,14 +18,14 @@ priv fn who(mut b: Bench, headers: Vec<(str, str)>)
 }
 
 pub fn auth_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     auth_callers(mut b)
     auth_routes(mut b)
     auth_failures(mut b)
 }
 
 priv fn auth_callers(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("AUTH", []) { return }
     b.seed = AUTH_SQL
     let email = "X-OpenWebUI-User-Email"
@@ -59,7 +59,7 @@ priv fn auth_callers(mut b: Bench)
 }
 
 priv fn auth_routes(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("AUTH", []) { return }
     let routes = [
         ("transcriptions", "/v1/audio/transcriptions", "multipart/form-data; boundary=$BOUNDARY"),
@@ -125,7 +125,7 @@ priv fn auth_routes(mut b: Bench)
 }
 
 priv fn auth_failures(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if b.group("AUTH", []) {
         // Le déclencheur fait échouer la mise à jour de la date d'usage d'une clé : une erreur que dictee ne prévoit pas.
         b.seed = "create trigger panne before update on api_keys begin select raise(abort, 'Magpie-7f3a91'); end;"
@@ -199,7 +199,7 @@ priv fn url_b64(bytes: [u8]) -> str {
 }
 
 /// Le statut de la page pour ce cookie, sans l'enregistrer.
-priv fn page_status(b: Bench, cookie: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn page_status(b: Bench, cookie: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     match move try Wire.open(APP_PORT) {
         .Ok(w) => {
             let _ = w.send(std.bytes.of_str(head_text("GET", "/", [("Cookie", "session=$cookie")], .None)))
@@ -215,7 +215,7 @@ priv fn page_status(b: Bench, cookie: str) -> u64 needs { std.sys.Net, std.sys.P
 }
 
 pub fn cpl_cases(mut b: Bench)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, tls.Tls } {
     if !b.group("CPL", []) { return }
     if b.case("CPL-01/toutes-les-adresses-sans-journal-d-acces") {
         b.http(get("/health"))
@@ -294,7 +294,7 @@ pub fn cpl_cases(mut b: Bench)
 }
 
 /// Envoie une requête et rend son seul statut.
-priv fn head_of(mut b: Bench, r: Req) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn head_of(mut b: Bench, r: Req) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let status: u64 = 0
     match move b.send(r) {
         .Some(w) => {

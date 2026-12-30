@@ -10,7 +10,7 @@ pub enum Heard {
 
 /// Ouvre une WebSocket. Une poignée de main refusée est notée comme une réponse HTTP, et rend `None`.
 pub fn Bench.ws(mut b: Bench, path: str, headers: Vec<(str, str)>) -> Option<Wire>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     let r = get(path)
     let port = APP_PORT
     for h in headers { r.headers.push((h.0.clone(), h.1.clone())) }
@@ -31,7 +31,7 @@ priv fn method_line_ws(r: Req) -> str {
 }
 
 pub fn ws_dial(mut b: Bench, port: u16, r: Req) -> Option<Wire>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, tls.Tls } {
     match move try Wire.open(port) {
         .Ok(w) => {
             w.send(std.bytes.of_str(head_text("GET", r.path, r.headers, .None)))
@@ -60,7 +60,7 @@ pub fn ws_dial(mut b: Bench, port: u16, r: Req) -> Option<Wire>
 }
 
 /// Envoie une trame ; la clé de masquage est nulle, ce que le protocole admet.
-pub fn Wire.frame(mut w: Wire, opcode: u8, payload: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn Wire.frame(mut w: Wire, opcode: u8, payload: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let out = std.bytes.Bytes.new()
     out.push_byte(128 | opcode)
     if payload.len < 126 {
@@ -79,13 +79,13 @@ pub fn Wire.frame(mut w: Wire, opcode: u8, payload: [u8]) -> bool needs { std.sy
 
 /// Envoie un message texte et le note ; `label` le remplace quand il est long.
 pub fn Bench.say(mut b: Bench, mut w: Wire, text: str, label: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     b.note("» ${if label == "" { text } else { label }}")
     if !w.frame(1, std.bytes.of_str(text)) { b.note("! envoi impossible") }
 }
 
 /// Le prochain message, `Quiet` après `ms` millisecondes sans rien. Les pings reçoivent leur pong.
-pub fn Wire.hear(mut w: Wire, ms: u64) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn Wire.hear(mut w: Wire, ms: u64) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let until = std.sys.Clock.now() + ms * 1_000_000
     let whole = std.bytes.Bytes.new()
     loop {
@@ -136,7 +136,7 @@ pub fn Wire.hear(mut w: Wire, ms: u64) -> Heard needs { std.sys.Net, std.sys.Pol
 
 /// Note les messages jusqu'à celui dont le `type` vaut `last`, compris ; s'arrête aussi à la fermeture. Les morceaux
 /// de son sont comptés ensemble. Rend le dernier message.
-pub fn Bench.hear_until(mut b: Bench, mut w: Wire, last: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn Bench.hear_until(mut b: Bench, mut w: Wire, last: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let sound: u64 = 0
     loop {
         match w.hear(20_000) {
@@ -171,7 +171,7 @@ pub fn Bench.hear_until(mut b: Bench, mut w: Wire, last: str) -> str needs { std
 }
 
 /// Note qu'aucun message n'arrive pendant `ms` millisecondes, ou celui qui arrive.
-pub fn Bench.hear_nothing(mut b: Bench, mut w: Wire, ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn Bench.hear_nothing(mut b: Bench, mut w: Wire, ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     match w.hear(ms) {
         .Quiet => b.note("« rien"),
         .Text(text) => b.note("« $text"),
@@ -181,7 +181,7 @@ pub fn Bench.hear_nothing(mut b: Bench, mut w: Wire, ms: u64) needs { std.sys.Ne
 }
 
 /// Ferme la WebSocket proprement et raccroche.
-pub fn ws_bye(move w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn ws_bye(move w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     w.frame(8, [3, 232])
     w.hear(2000)
     w.close()

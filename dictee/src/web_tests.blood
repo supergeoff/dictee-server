@@ -254,6 +254,7 @@ test "une plage d'un mp3 vide donne 416 sans rien soustraire" {
 
 test "un hôte introuvable est un échec de connexion" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        tls.Unaudited,
         std.sys.SystemFs, std.sys.Dns.Live, http.DnsLookup } {
         let got: Result<Answer, Unreachable> = try {
             exchange(Call { method: "GET", url: "http://introuvable.invalid/" })?
