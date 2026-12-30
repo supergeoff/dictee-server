@@ -102,5 +102,6 @@ test "s2s-check construit les deux images et valide la configuration" {
     assert commands.len() == 4
     assert commands[0] == ["build", "--build-arg", "S2S_REF=abc", "-t", "conversation-check", "s2s"]
     assert commands[1].contains("/depot/s2s/conversation.yaml:/config/conversation.yaml:ro")
+    assert std.text.join(commands[2], " ").contains("VADHandler")
     assert commands[3] == ["build", "-t", "conversation-gate-check", "s2s/gate"]
 }

@@ -5,8 +5,9 @@ namespace tools
 
 const VALIDATE: str = "from speech_to_speech.config import load_config, validate_config; validate_config(load_config('/config/conversation.yaml')); print('Configuration valide')"
 
-/// Le VAD silero se charge par `torch.jit.load` au démarrage : une image dont torch ne l'a plus ne démarre pas.
-const TORCH: str = "import torch; assert hasattr(torch.jit, 'load'), 'torch.jit.load absent'; print('torch.jit.load présent, torch', torch.__version__)"
+/// Charge le VAD silero par le code de speech-to-speech, comme au démarrage du service : il échoue quand la version de
+/// speech-to-speech ne sait pas charger silero avec le torch de l'image. Il télécharge silero depuis GitHub.
+const VAD: str = "from threading import Event; import torch; from speech_to_speech.VAD.vad_handler import VADHandler; from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker; VADHandler.__new__(VADHandler).setup(Event(), SpeculativeTurnTracker(), smart_turn=False); print('VAD silero chargé, torch', torch.__version__)"
 
 /// Les commandes docker, dans l'ordre. `root` est la racine du dépôt.
 pub fn s2s_commands(reference: str, root: str) -> Vec<Vec<str>> {
@@ -18,7 +19,7 @@ pub fn s2s_commands(reference: str, root: str) -> Vec<Vec<str>> {
             "-e", "CRISPASR_API_KEY=test", "-v", "$root/s2s/conversation.yaml:/config/conversation.yaml:ro",
             "conversation-check", "-c", VALIDATE,
         ],
-        ["run", "--rm", "--entrypoint", "python", "conversation-check", "-c", TORCH],
+        ["run", "--rm", "--entrypoint", "python", "conversation-check", "-c", VAD],
         ["build", "-t", "conversation-gate-check", "s2s/gate"],
     ]
 }
