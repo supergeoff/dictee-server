@@ -22,6 +22,7 @@ blocks:
     backend: chat-completions
     settings:
       model_name: simple
+      stream_batch_sentences: 1
       responses_api_base_url: {env: LITELLM_URL}
       responses_api_api_key: {env: CONVERSATION_LITELLM_KEY}
   tts:
