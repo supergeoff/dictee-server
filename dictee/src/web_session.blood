@@ -18,17 +18,23 @@ pub struct Session {
     /// Vrai si le cookie reçu portait une session.
     had: bool
     modified: bool
+    /// La date signée du cookie reçu, que garde un cookie réécrit tant qu'il porte un compte.
+    signed_at: Option<i64>
 }
 
 /// La session de l'en-tête `Cookie`, vide si le cookie manque, n'est pas signé par `secret`, ou est trop vieux ou daté
 /// du futur à `now`.
 pub fn Session.read(cookie_header: str, secret: str, now: i64) -> Session {
     let fields: Vec<(str, J)> = []
+    let signed_at: Option<i64> = .None
     if session_cookie(cookie_header) is .Some(value) {
-        if unsign(value, secret, now) is .Some(payload) { fields = session_fields(payload) }
+        if unsign(value, secret, now) is .Some(found) {
+            fields = session_fields(found.0)
+            signed_at = .Some(found.1)
+        }
     }
     let had = !fields.is_empty()
-    Session { fields, touched: false, had, modified: false }
+    Session { fields, touched: false, had, modified: false, signed_at }
 }
 
 pub fn Session.get(mut s: Session, key: str) -> Option<J> {
@@ -72,17 +78,25 @@ pub fn Session.remove(mut s: Session, key: str) {
 
 pub fn Session.clear(mut s: Session) {
     s.touched = true
+    // Une nouvelle connexion commence par là : elle sera datée de son ouverture.
+    s.signed_at = .None
     if !s.fields.is_empty() {
         s.fields = []
         s.modified = true
     }
 }
 
-/// La valeur de `Set-Cookie` de la réponse, ou `None` si le navigateur garde son cookie tel quel.
+/// La valeur de `Set-Cookie` de la réponse, ou `None` si le navigateur garde son cookie tel quel. La date signée, qui
+/// borne la session, reste celle de son ouverture : réécrire le cookie ne la prolonge pas.
 pub fn Session.set_cookie(s: Session, secret: str, now: i64) -> Option<str> {
     if !s.modified { return .None }
     if !s.fields.is_empty() {
-        let value = sign(dump(.Obj(s.fields.clone()), .SpacedAscii), secret, now)
+        let account = false
+        for i in 0..s.fields.len() {
+            if s.fields[i].0 == "user_id" { account = true }
+        }
+        let at = if account { s.signed_at ?? now } else { now }
+        let value = sign(dump(.Obj(s.fields.clone()), .SpacedAscii), secret, at)
         return .Some("$COOKIE=$value; path=/; Max-Age=$SESSION_SECONDS; $ATTRIBUTES")
     }
     if !s.had { return .None }
@@ -127,8 +141,8 @@ pub fn sign(json: str, secret: str, now: i64) -> str {
     "$signed.${signature(signed, secret)}"
 }
 
-/// Le texte JSON d'un cookie dont la signature et la date tiennent.
-fn unsign(cookie: str, secret: str, now: i64) -> Option<Vec<u8>> {
+/// Le texte JSON et la date d'un cookie dont la signature et la date tiennent.
+fn unsign(cookie: str, secret: str, now: i64) -> Option<(Vec<u8>, i64)> {
     let cut = last_dot(cookie)?
     let signed: str = cookie[0..cut].clone()
     let given: str = cookie[cut + 1..].clone()
@@ -140,7 +154,7 @@ fn unsign(cookie: str, secret: str, now: i64) -> Option<Vec<u8>> {
     let at: i64 = 0
     for i in 0..stamp.len() { at = at * 256 + stamp[i].to_i64() }
     if now - at > SESSION_SECONDS || now < at { return .None }
-    base64_value(signed[0..middle].clone(), .Standard)
+    .Some((base64_value(signed[0..middle].clone(), .Standard)?, at))
 }
 
 fn last_dot(text: str) -> Option<u64> {

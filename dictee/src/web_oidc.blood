@@ -63,21 +63,22 @@ pub fn begin_login(mut session: Session, settings: Settings, redirect_uri: str) 
 pub struct Exchange {
     /// La réponse du point `token`.
     pub token: Vec<(str, J)>
-    /// Les champs du jeton d'identité vérifié, ou à défaut ceux que la réponse nomme `userinfo`.
-    pub claims: Option<J>
+    /// Les champs du jeton d'identité vérifié.
+    pub claims: J
 }
 
 /// Traite le retour du fournisseur d'identité : retrouve la demande d'après `state`, échange le code et vérifie le jeton d'identité.
 pub fn finish_login(mut session: Session, settings: Settings, query: Vec<(str, str)>) -> Exchange
     needs { OidcCalls } fails { Refused } {
     if !(last_value(query, "error") ?? "").is_empty() { fail refused("OAuthError") }
+    // Une demande échue est retirée avant la recherche : son `state` vaut un `state` inconnu.
+    drop_expired_states(mut session)
     let key = "$STATE_PREFIX${last_value(query, "state") ?? "None"}"
     let data: Option<J> = match session.get(key) {
         .Some(entry) => member(entry, "data"),
         .None => .None,
     }
     session.remove(key)
-    drop_expired_states(mut session)
     let .Some(kept) = data else { fail refused("MismatchingStateError") }
     let metadata = load_metadata(settings)?
     let form: Vec<(str, str)> = [("grant_type", "authorization_code")]
@@ -86,12 +87,10 @@ pub fn finish_login(mut session: Session, settings: Settings, query: Vec<(str, s
     if !code.is_empty() { form.push(("code", code)) }
     if claim_text(kept, "code_verifier") is .Some(verifier) { form.push(("code_verifier", verifier)) }
     let token = request_token(settings, metadata, form)?
-    let claims: Option<J> = if member(token, "id_token") is .Some(id_token) && claim_text(kept, "nonce") is .Some(nonce) {
-        let access = claim_text(token, "access_token")
-        .Some(verify_id_token(settings, metadata, id_token, nonce, access)?)
-    } else {
-        member(token, "userinfo")
-    }
+    // Sans jeton d'identité ou sans `nonce` à comparer, rien ne lie la réponse à cette demande.
+    let .Some(id_token) = member(token, "id_token") else { fail refused("MissingTokenError") }
+    let .Some(nonce) = claim_text(kept, "nonce") else { fail refused("MissingClaimError") }
+    let claims = verify_id_token(settings, metadata, id_token, nonce, claim_text(token, "access_token"))?
     let fields: Vec<(str, J)> = match token {
         .Obj(all) => all.clone(),
         _ => [],
@@ -125,7 +124,7 @@ pub fn check_presentable(token: J, now: f64) fails { Refused } {
     }
     if !std.text.eq_ignore_ascii_case(kind, "bearer") { fail refused("UnsupportedTokenTypeError") }
     if token_expiry(token, now.floor().to_i64())? is .Some(at) {
-        if (at - 60).to_f64() < now { fail refused("InvalidTokenError") }
+        if at.saturating_sub(60).to_f64() < now { fail refused("InvalidTokenError") }
     }
 }
 

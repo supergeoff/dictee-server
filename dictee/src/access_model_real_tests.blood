@@ -393,10 +393,20 @@ fn vs_b64(text: str) -> str { std.enc.base64_str(text, .UrlNoPad) }
 
 /// Un jeton d'identité signé en Ed25519.
 fn vs_id_token(issuer: str, nonce: str, now: i64) -> str {
-    let claims = "{\"iss\":\"$issuer\",\"sub\":\"sub-a\",\"email\":\"a@example.com\",\"name\":\"A\",\"aud\":\"dictee\",\"iat\":$now,\"exp\":${now + 3600},\"nonce\":\"$nonce\"}"
+    vs_signed_token("{\"iss\":\"$issuer\",\"sub\":\"sub-a\",\"email\":\"a@example.com\",\"name\":\"A\",\"aud\":\"dictee\",\"iat\":$now,\"exp\":${now + 3600},\"nonce\":\"$nonce\"}")
+}
+
+/// Ces champs, signés en Ed25519.
+fn vs_signed_token(claims: str) -> str {
     let signed = "${vs_b64("{\"alg\":\"EdDSA\"}")}.${vs_b64(claims)}"
     let mark = std.crypto.ed25519_sign_bytes(VS_SEED, std.bytes.of_str(signed))
     "$signed.${std.enc.base64_str(mark, .UrlNoPad)}"
+}
+
+/// Le jeu de clés qui vérifie `vs_signed_token`.
+fn vs_keys() -> str {
+    let public = std.crypto.ed25519_public(VS_SEED)
+    "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"${std.enc.base64_str(public, .UrlNoPad)}\"}]}"
 }
 
 /// La réponse du faux le fournisseur d'identité à une demande. Un code a la forme `sorte.nonce.parcours.connexion` et ne sert qu'une
@@ -406,8 +416,7 @@ fn vs_provider(issuer: str, head: str, body: str, used: std.sync.Mutex<Vec<str>>
         return (200, "{\"issuer\":\"$issuer\",\"authorization_endpoint\":\"$issuer/authorize\",\"token_endpoint\":\"$issuer/token\",\"jwks_uri\":\"$issuer/jwks\",\"id_token_signing_alg_values_supported\":[\"EdDSA\"]}")
     }
     if head.contains("/jwks") {
-        let public = std.crypto.ed25519_public(VS_SEED)
-        return (200, "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"${std.enc.base64_str(public, .UrlNoPad)}\"}]}")
+        return (200, vs_keys())
     }
     let fields = form_pairs(body)
     let code: str = last_value(fields, "code") ?? ""
@@ -542,6 +551,14 @@ fn vs_pending(h: VsHand, j: VsJar) -> (u8, str, bool) needs { std.sys.Clock } {
     (0, "", false)
 }
 
+/// La date signée d'un cookie, sa deuxième partie.
+fn vs_stamp(value: str) -> i64 {
+    let decoded: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.text.split(value, ".")[1], .UrlNoPad)
+    let at: i64 = 0
+    for b in decoded ?? [] { at = at * 256 + b.to_i64() }
+    at
+}
+
 /// Ce que fait la réponse de la route au cookie du navigateur.
 fn vs_keep(mut h: VsHand, session: Session) {
     let .Some(set) = session.set_cookie(VS_KEY, h.now) else { return }
@@ -549,7 +566,9 @@ fn vs_keep(mut h: VsHand, session: Session) {
         h.cur = VsJar {}
     } else {
         let end = set.find(";") ?? set.len()
-        h.cur = VsJar { value: set[8..end].clone(), stamp: h.now }
+        let value: str = set[8..end].clone()
+        // La date est celle que le cookie porte, qui n'est pas forcément celle de la réponse.
+        h.cur = VsJar { value: value.clone(), stamp: vs_stamp(value) }
     }
 }
 
@@ -660,9 +679,16 @@ fn vs_do(settings: Settings, mut h: VsHand, run: u64, a: VsAct) needs { WebCalls
             h.copy = vs_aged(h.copy)
         },
         .Forge => h.cur.forged = true,
-        .PostDate => h.cur = VsJar {
-            value: sign(dump(.Obj(vs_fields(h.cur)), .SpacedAscii), VS_KEY, h.now + VS_STEP), stamp: h.now + VS_STEP,
-            forged: h.cur.forged,
+        .PostDate => {
+            let fields = vs_fields(h.cur)
+            // La session redatée commence à sa nouvelle date.
+            for i in 0..h.tokens.len() {
+                if h.tokens[i] == vs_text(fields, "csrf") { h.dates[i] = h.now + VS_STEP }
+            }
+            h.cur = VsJar {
+                value: sign(dump(.Obj(fields), .SpacedAscii), VS_KEY, h.now + VS_STEP), stamp: h.now + VS_STEP,
+                forged: h.cur.forged,
+            }
         },
         .Reset => {
             vr_wipe(settings.db_path)
@@ -740,7 +766,7 @@ impl verify.Sut<VsState, VsAct> for VsSut {
     fn observe(sut: Self) -> VsState { sut.seen }
 }
 
-/// Joue la variante du code sur le vrai code et la compare. Rend le nombre d'états et de parcours.
+/// Joue le modèle sur le vrai code et le compare. Rend le nombre d'états et de parcours.
 fn vs_conform(settings: Settings, m: VsModel, used: std.sync.Mutex<Vec<str>>) -> (u64, u64)
     needs { WebCalls, std.test.Asserts } fails { StoreError } {
     let table = Map.new<str, VsState>()
@@ -777,7 +803,7 @@ fn vs_conform(settings: Settings, m: VsModel, used: std.sync.Mutex<Vec<str>>) ->
     (found.space.states_len(), runs)
 }
 
-test "session : le vrai code suit la variante du code, avec deux connexions à la suite" {
+test "session : le vrai code suit la règle, avec deux connexions à la suite" {
     provide { AppHost, std.sys.Stdio.Null } {
         let dir = std.r#test.TempDir.with_prefix("dictee-session")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -798,15 +824,15 @@ test "session : le vrai code suit la variante du code, avec deux connexions à l
             scope {
                 let serving = fork { vs_serve(listener, issuer, used) }
                 // Deux connexions, sans copie du cookie ni remise à zéro.
-                let got: Option<(u64, u64)> = try vs_conform(settings, VsModel { bug: .Code, copy: false, reset: false, safety: false }, used)
+                let got: Option<(u64, u64)> = try vs_conform(settings, VsModel { copy: false, reset: false }, used)
                 std.tasks.Task.cancel(move serving)
-                assert got == .Some((134, 611))
+                assert got == .Some((46, 179))
             }
         }
     }
 }
 
-test "session : le vrai code suit la variante du code, avec un cookie modifié ou daté du futur" {
+test "session : le vrai code suit la règle, avec un cookie modifié ou daté du futur" {
     provide { AppHost, std.sys.Stdio.Null } {
         let dir = std.r#test.TempDir.with_prefix("dictee-session")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -827,15 +853,15 @@ test "session : le vrai code suit la variante du code, avec un cookie modifié o
             scope {
                 let serving = fork { vs_serve(listener, issuer, used) }
                 // Une connexion, avec un cookie modifié ou daté du futur.
-                let got: Option<(u64, u64)> = try vs_conform(settings, VsModel { bug: .Code, copy: false, forge: true, logins: 1, safety: false }, used)
+                let got: Option<(u64, u64)> = try vs_conform(settings, VsModel { copy: false, forge: true, logins: 1 }, used)
                 std.tasks.Task.cancel(move serving)
-                assert got == .Some((200, 807))
+                assert got == .Some((56, 201))
             }
         }
     }
 }
 
-test "session : le vrai code suit la variante du code, avec une copie du cookie et la déconnexion" {
+test "session : le vrai code suit la règle sauf la révocation des copies, avec une copie du cookie et la déconnexion" {
     provide { AppHost, std.sys.Stdio.Null } {
         let dir = std.r#test.TempDir.with_prefix("dictee-session")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -856,9 +882,9 @@ test "session : le vrai code suit la variante du code, avec une copie du cookie 
             scope {
                 let serving = fork { vs_serve(listener, issuer, used) }
                 // Une connexion, avec une copie du cookie, la déconnexion et la remise à zéro.
-                let got: Option<(u64, u64)> = try vs_conform(settings, VsModel { bug: .Code, logins: 1, safety: false }, used)
+                let got: Option<(u64, u64)> = try vs_conform(settings, VsModel { bug: .NoRevoke, logins: 1, safety: false }, used)
                 std.tasks.Task.cancel(move serving)
-                assert got == .Some((244, 1100))
+                assert got == .Some((96, 416))
             }
         }
     }
@@ -878,8 +904,7 @@ fn vs_get(listener: std.os.Fd, app: App, target: str, cookie: str) -> Answer nee
     app_ask(listener, app, "GET", target, [("cookie", cookie.clone())], [])
 }
 
-// Règle (d), une fois corrigée : inverser, le retour doit répondre 400.
-test "DÉFAUT : un retour du fournisseur d'identité sans id_token ouvre la session sans que le nonce soit contrôlé" {
+test "un retour du fournisseur d'identité sans id_token, ou d'une demande sans nonce, n'ouvre pas de session" {
     provide { AppHost, std.sys.Stdio.Null } {
         let dir = std.r#test.TempDir.with_prefix("dictee-session")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -903,16 +928,19 @@ test "DÉFAUT : un retour du fournisseur d'identité sans id_token ouvre la sess
                 let serving = fork { vs_serve(provider, issuer, used) }
                 let (state, _, before) = vs_ask_login(listener, app, "")
                 let back = vs_get(listener, app, "/auth/callback?state=$state&code=n.x.1.1", before)
-                assert back.status == 303
-                assert vs_get(listener, app, "/", vs_pair(app_header(back, "set-cookie"))).status == 200
+                assert back.status == 400
+                assert vs_get(listener, app, "/", vs_pair(app_header(back, "set-cookie"))).status == 302
+                let data = J.Obj([("redirect_uri", .Str("x")), ("code_verifier", .Str("v"))])
+                let entry = J.Obj([("data", data), ("exp", .Float((now_unix() + 3600).to_f64()))])
+                let bare = sign(dump(.Obj([("_state_oidc_s", entry)]), .SpacedAscii), VS_KEY, now_unix())
+                assert vs_get(listener, app, "/auth/callback?state=s&code=g.x.2.1", "session=$bare").status == 400
                 std.tasks.Task.cancel(move serving)
             }
         }
     }
 }
 
-// Règle (e), une fois corrigée : inverser, la session doit finir quatorze jours après la connexion.
-test "DÉFAUT : le /login d'une session presque finie la repart pour quatorze jours" {
+test "le /login d'une session presque finie ne la prolonge pas au-delà de quatorze jours" {
     provide { AppHost, std.sys.Stdio.Null } {
         let dir = std.r#test.TempDir.with_prefix("dictee-session")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -940,8 +968,48 @@ test "DÉFAUT : le /login d'une session presque finie la repart pour quatorze jo
                 let opened = Session.read(vs_pair(app_header(back, "set-cookie")), VS_KEY, now_unix())
                 let aged = sign(dump(.Obj(opened.fields.clone()), .SpacedAscii), VS_KEY, now_unix() - SESSION_SECONDS + 3600)
                 let (_, _, renewed) = vs_ask_login(listener, app, "session=$aged")
-                let later = Session.read(renewed, VS_KEY, now_unix() + SESSION_SECONDS - 60)
-                assert later.text("sub") == .Some("sub-a")
+                let held = Session.read(renewed, VS_KEY, now_unix())
+                assert held.text("sub") == .Some("sub-a")
+                assert Session.read(renewed, VS_KEY, now_unix() + 3700).fields.is_empty()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "un retour refusé ne prolonge pas la session" {
+    provide { AppHost, std.sys.Stdio.Null } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-session")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = "${dir.path()}/dictee.db"
+        prepare_store(db)?
+        let provider = std.sys.Net.listen(app_loopback(), .{ backlog: 8 })?
+        defer std.sys.Net.close_quiet(move provider)
+        let issuer = "http://127.0.0.1:${std.sys.Net.local_port(provider) ?? 0}"
+        let used: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+        defer vs_free(move used)
+        provide {
+            Store.File(db), Crispasr("http://127.0.0.1:1", "x", "sortformer"),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}), WebCache.Memory,
+        } {
+            let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let app = App.new(app_settings(db, issuer)?, "/tmp")
+            defer app.close()
+            scope {
+                let serving = fork { vs_serve(provider, issuer, used) }
+                let (state, nonce, before) = vs_ask_login(listener, app, "")
+                let back = vs_get(listener, app, "/auth/callback?state=$state&code=g.$nonce.1.1", before)
+                let opened = Session.read(vs_pair(app_header(back, "set-cookie")), VS_KEY, now_unix())
+                let aged = sign(dump(.Obj(opened.fields.clone()), .SpacedAscii), VS_KEY, now_unix() - SESSION_SECONDS + 3600)
+                let (again, _, pending) = vs_ask_login(listener, app, "session=$aged")
+                let refused = vs_get(listener, app, "/auth/callback?state=$again&code=b.x.1.2", pending)
+                assert refused.status == 400
+                let kept = vs_pair(app_header(refused, "set-cookie"))
+                let held = Session.read(kept, VS_KEY, now_unix())
+                assert held.text("sub") == .Some("sub-a")
+                assert Session.read(kept, VS_KEY, now_unix() + 3700).fields.is_empty()
                 std.tasks.Task.cancel(move serving)
             }
         }
@@ -987,8 +1055,7 @@ test "DÉFAUT : une copie du cookie reste valable après la déconnexion" {
     }
 }
 
-// L'échéance d'une heure du `state` est ignorée. Une fois corrigé : inverser, le retour doit répondre 400.
-test "DÉFAUT : un state échu depuis des jours est encore accepté au retour du fournisseur d'identité" {
+test "un state échu depuis des jours est refusé au retour du fournisseur d'identité, comme un state inconnu" {
     provide { AppHost, std.sys.Stdio.Null } {
         let dir = std.r#test.TempDir.with_prefix("dictee-session")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -1018,7 +1085,7 @@ test "DÉFAUT : un state échu depuis des jours est encore accepté au retour du
                     dump(.Obj([("_state_oidc_$state", .Obj([("data", data), ("exp", .Float(1000.0))]))]), .SpacedAscii),
                     VS_KEY, now_unix() - 13 * 86400,
                 )
-                assert vs_get(listener, app, "/auth/callback?state=$state&code=g.$nonce.1.1", "session=$old").status == 303
+                assert vs_get(listener, app, "/auth/callback?state=$state&code=g.$nonce.1.1", "session=$old").status == 400
                 std.tasks.Task.cancel(move serving)
             }
         }

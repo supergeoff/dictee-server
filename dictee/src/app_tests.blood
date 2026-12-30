@@ -183,7 +183,8 @@ test "ENV-11 un dossier temporaire impossible à effacer ne change ni la répons
     }
 }
 
-/// Une connexion complète : `/login`, puis le retour avec le `state` demandé et le cookie reçu.
+/// Une connexion complète : `/login`, puis le retour avec le `state` demandé et le cookie reçu. Le `nonce` de la
+/// demande est remplacé par `n`, que porte le jeton préparé d'avance, et le cookie est signé à nouveau.
 fn app_sign_in(listener: std.os.Fd, app: App) -> Answer needs { World } {
     let asked = app_ask(listener, app, "GET", "/login", [], [])
     let location = app_header(asked, "location")
@@ -192,7 +193,15 @@ fn app_sign_in(listener: std.os.Fd, app: App) -> Answer needs { World } {
     let state: str = tail[0..tail.find("&") ?? tail.len()].clone()
     let cookie = app_header(asked, "set-cookie")
     let pair: str = cookie[0..cookie.find(";") ?? cookie.len()].clone()
-    app_ask(listener, app, "GET", "/auth/callback?state=$state&code=c", [("cookie", pair)], [])
+    let held = Session.read(pair, app.settings.session_secret, now_unix())
+    let entry = held.get("_state_oidc_$state") ?? .Null
+    let data = J.Obj([
+        ("redirect_uri", .Str("x")), ("code_verifier", .Str("v")), ("nonce", .Str("n")),
+    ])
+    let exp = member(entry, "exp") ?? .Null
+    let fields = J.Obj([("_state_oidc_$state", .Obj([("data", data), ("exp", exp)]))])
+    let known = sign(dump(fields, .SpacedAscii), app.settings.session_secret, now_unix())
+    app_ask(listener, app, "GET", "/auth/callback?state=$state&code=c", [("cookie", "session=$known")], [])
 }
 
 test "LOG-09 une connexion réussie n'écrit que « login user=N », et WEB-03 met le compte à jour" {
@@ -204,13 +213,16 @@ test "LOG-09 une connexion réussie n'écrit que « login user=N », et WEB-03 m
         let (provider, fake) = fake_start([])?
         defer fake_stop(move provider, move fake)
         let url = fake.url()
-        let metadata = "{\"authorization_endpoint\":\"$url/authorize\",\"token_endpoint\":\"$url/token\",\"userinfo_endpoint\":\"$url/userinfo\"}"
-        let token = "{\"access_token\":\"jeton-secret\",\"token_type\":\"Bearer\"}"
+        let metadata = "{\"authorization_endpoint\":\"$url/authorize\",\"token_endpoint\":\"$url/token\",\"userinfo_endpoint\":\"$url/userinfo\",\"jwks_uri\":\"$url/jwks\",\"id_token_signing_alg_values_supported\":[\"EdDSA\"]}"
+        // Le jeton d'identité ne porte pas d'email : `userinfo` le donne, avec le nom.
+        let now = now_unix()
+        let id = vs_signed_token("{\"iss\":\"$url\",\"sub\":\"s1\",\"aud\":\"dictee\",\"iat\":$now,\"exp\":${now + 3600},\"nonce\":\"n\"}")
+        let token = "{\"access_token\":\"jeton-secret\",\"token_type\":\"Bearer\",\"id_token\":\"$id\"}"
         let anna = "{\"sub\":\"s1\",\"email\":\"anna@exemple.test\",\"name\":\"Anna\"}"
         let renamed = "{\"sub\":\"s1\",\"email\":\"Anna2@Exemple.test\",\"name\":\"Anna B\"}"
         fake.script = [
-            Scripted { body: metadata }, Scripted { body: token.clone() }, Scripted { body: anna }, Scripted { body: token },
-            Scripted { body: renamed },
+            Scripted { body: metadata }, Scripted { body: token.clone() }, Scripted { body: vs_keys() },
+            Scripted { body: anna }, Scripted { body: token }, Scripted { body: renamed },
         ]
         provide {
             Store.File(db), Crispasr("http://127.0.0.1:1", "x", "sortformer"),

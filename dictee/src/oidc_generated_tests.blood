@@ -4,33 +4,24 @@ namespace dictee
 /// La graine commune aux propriétés de ce fichier.
 const GP_OIDC_SEED: u64 = 20_270_102
 
-// DÉFAUT : `check_presentable` calcule `(at - 60)` sur un entier de 64 bits signé. Pour un `expires_at` dans
-// [i64.MIN, i64.MIN + 59], la soustraction déborde et arrête tout le processus (code 101). La valeur vient du
-// fournisseur OIDC, en entier, en texte ou en nombre à virgule très négatif. Aucun attribut de test n'attend un arrêt,
-// et le test runner n'offre pas de processus séparé simple : la zone est donc évitée ici, et la propriété commence à
-// i64.MIN + 60, première valeur sans débordement.
-test "gp : un jeton bearer n'est présenté que s'il expire dans 60 secondes au moins, hors de la zone de débordement" {
+test "gp : un jeton bearer n'est présenté que s'il expire dans 60 secondes au moins, quel que soit l'entier" {
     let rt = verify.ReachTracker.new()
     for name in ["accepté", "refusé", "borne basse"] { rt.expect(.Sometimes, name) }
     verify.property(seed: GP_OIDC_SEED, trials: 3000) { mut t =>
         let now: i64 = 1_700_000_000 + t.int_span(0, 1000)
-        let lowest: i64 = std.i64.MIN + 60
         let at: i64 = match t.pick(5) {
-            0 => lowest + t.int_span(0, 3),
+            0 => std.i64.MIN + t.int_span(0, 61),
             1 => std.i64.MAX - t.int_span(0, 3),
             2 => now + t.int_span(-200, 200),
-            _ => {
-                let any = t.draw<i64>()
-                if any < lowest { lowest } else { any }
-            },
+            _ => t.draw<i64>(),
         }
         let written: J = if t.bool() { .Int(at) } else { .Str("$at") }
         let token = J.Obj([("token_type", .Str("Bearer")), ("expires_at", move written)])
         let accepted: bool = (try check_presentable(token, now.to_f64())).is_ok()
         let _ = rt.sometimes("accepté", accepted)
         let _ = rt.sometimes("refusé", !accepted)
-        let _ = rt.sometimes("borne basse", at == lowest)
-        accepted == ((at - 60).to_f64() >= now.to_f64())
+        let _ = rt.sometimes("borne basse", at == std.i64.MIN)
+        accepted == (at >= now + 60)
     }
     rt.assert_all()
 }

@@ -82,13 +82,27 @@ test "gg : la réponse SDP a autant de sections média que l'offre" {
     }
 }
 
-// DÉFAUT : la réponse SDP n'a pas de borne sur le nombre de sections. Chaque ligne « m= » de trois octets donne une
-// section de plusieurs centaines d'octets, donc une offre dans la limite de taille fait une réponse bien plus grosse.
-test "DÉFAUT : la réponse SDP est plus de trente fois plus grande qu'une offre de mille lignes m=" {
+test "gg : la réponse à une offre acceptée reste dans sa borne de taille (GAT-11)" {
     provide { std.sys.Host } {
-        let offer = "m=\n".repeat(1000)
-        let answer = sdp_answer(offer) ?? ""
-        assert answer.len() > 30 * offer.len()
+        let rt = verify.ReachTracker.new()
+        for name in ["acceptée", "refusée", "au plafond"] { rt.expect(.Sometimes, name) }
+        verify.property(seed: GG_SEED, trials: 500) { mut t =>
+            let count = if t.bool() { 60 + t.pick(10) } else { 1 + t.pick(1000) }
+            let line = ["m=\n", "m=audio 9 a 111\na=mid:x\n", "m=application\na=fmtp:1\n", "m=audio\na=rtcp-mux\n"][t.pick(4)]
+            let offer = line.repeat(count)
+            match sdp_answer(offer) {
+                .Some(answer) => {
+                    let _ = rt.sometimes("acceptée", true)
+                    let _ = rt.sometimes("au plafond", count == 64)
+                    count <= 64 && answer.len() <= 2 * offer.len() + 64 * 600
+                },
+                .None => {
+                    let _ = rt.sometimes("refusée", true)
+                    count > 64
+                },
+            }
+        }
+        rt.assert_all()
     }
 }
 

@@ -275,9 +275,9 @@ enum VsToken { Good, BadNonce, NoIdToken }
 @derive(Eq, Hash, Copy)
 enum VsAct { Login, Back(bool, VsToken), Logout, Save, Replay, Age, Forge, PostDate, Reset }
 
-/// Les écarts à la règle. `Code` réunit ceux du code actuel : `NoNonce`, `Prolong`, `NoRevoke` et `StaleState`.
+/// Les écarts à la règle. Le code n'en garde qu'un, `NoRevoke` ; les autres sont des variantes fautives.
 @derive(Eq, Copy)
-enum VsBug { None, NoNonce, Prolong, NoRevoke, StaleState, Code, NoSignature, NoExpiry, NoSub, NoStateCheck }
+enum VsBug { None, NoNonce, Prolong, NoRevoke, StaleState, NoSignature, NoExpiry, NoSub, NoStateCheck }
 
 @derive(Copy)
 struct VsModel {
@@ -300,10 +300,6 @@ fn vs_blank() -> VsState {
     VsState { cur: vs_no_cookie(), copy: vs_no_cookie(), logins: 0, codes: 0, out: 0, epoch: 0, bad: 0, seen: 0 }
 }
 
-fn vs_has(m: VsModel, bug: VsBug) -> bool {
-    m.bug == bug || (m.bug == .Code && (bug == .NoNonce || bug == .Prolong || bug == .NoRevoke || bug == .StaleState))
-}
-
 /// Vrai si le serveur lit les champs du cookie.
 fn vs_readable(m: VsModel, c: VsCookie) -> bool {
     c.present && (!c.forged || m.bug == .NoSignature)
@@ -316,17 +312,18 @@ fn vs_mask(sid: u8) -> u8 { if sid == 1 { 1 } else if sid == 2 { 2 } else { 0 } 
 fn vs_opens(m: VsModel, s: VsState, c: VsCookie) -> u8 {
     if !vs_readable(m, c) || c.sid == 0 { return 0 }
     // La règle borne la session depuis la connexion et la finit à la déconnexion.
-    if !vs_has(m, .Prolong) && c.since >= 2 { return 0 }
-    if !vs_has(m, .NoRevoke) && (s.out & vs_mask(c.sid)) != 0 { return 0 }
+    if m.bug != .Prolong && c.since >= 2 { return 0 }
+    if m.bug != .NoRevoke && (s.out & vs_mask(c.sid)) != 0 { return 0 }
     if c.epoch != s.epoch { return if m.bug == .NoSub { 2 } else { 0 } }
     1
 }
 
-/// La réponse signe le cookie à neuf, ou l'efface s'il ne porte plus rien.
-fn vs_signed(c: VsCookie) -> VsCookie {
+/// La réponse signe le cookie, ou l'efface s'il ne porte plus rien. Un cookie qui porte un compte garde sa date.
+fn vs_signed(m: VsModel, c: VsCookie) -> VsCookie {
     if c.sid == 0 && c.pend == 0 { return vs_no_cookie() }
+    let age: u8 = if c.sid != 0 && m.bug != .Prolong { c.age } else { 0 }
     VsCookie {
-        present: true, sid: c.sid, epoch: c.epoch, age: 0, future: false, forged: false, since: c.since, pend: c.pend,
+        present: true, sid: c.sid, epoch: c.epoch, age, future: false, forged: false, since: c.since, pend: c.pend,
         stale: c.stale,
     }
 }
@@ -335,7 +332,7 @@ fn vs_older(c: VsCookie) -> VsCookie {
     if !c.present { return c }
     VsCookie {
         present: true, sid: c.sid, epoch: c.epoch, age: if c.future { 0 } else { std.num.min(c.age + 1, 2) },
-        future: false, forged: c.forged, since: if c.sid == 0 { c.since } else { std.num.min(c.since + 1, 2) },
+        future: false, forged: c.forged, since: if c.future { 0 } else if c.sid == 0 { c.since } else { std.num.min(c.since + 1, 2) },
         pend: c.pend, stale: c.pend != 0,
     }
 }
@@ -352,26 +349,27 @@ fn vs_step_back(m: VsModel, s: VsState, mut n: VsState, wrong_state: bool, token
         if c.stale {
             next.pend = 0
             next.stale = false
-            n.cur = vs_signed(next)
+            n.cur = vs_signed(m, next)
         }
         return true
     }
     let used = vs_mask(c.pend)
     next.pend = 0
     next.stale = false
-    let late = c.stale && !vs_has(m, .StaleState)
+    let late = c.stale && m.bug != .StaleState
     let spent = (s.codes & used) != 0
     if !late { n.codes = s.codes | used }
-    let passes = !late && !spent && (token == .Good || (token == .NoIdToken && vs_has(m, .NoNonce)))
+    let passes = !late && !spent && (token == .Good || (token == .NoIdToken && m.bug == .NoNonce))
     if passes {
         next.sid = c.pend
         next.epoch = s.epoch
+        next.age = 0
         next.since = 0
         if wrong_state { n.bad = 1 }
         if c.stale { n.bad = 2 }
         if token != .Good { n.bad = 3 }
     }
-    n.cur = vs_signed(next)
+    n.cur = vs_signed(m, next)
     true
 }
 
@@ -386,8 +384,7 @@ fn vs_next(m: VsModel, s: VsState, a: VsAct) -> Option<VsState> {
             if vs_readable(m, s.cur) { next = s.cur }
             next.pend = n.logins
             next.stale = false
-            n.cur = vs_signed(next)
-            // La règle ne prolonge pas une session ouverte : la borne est tenue par `since`.
+            n.cur = vs_signed(m, next)
         },
         .Back(wrong, token) => if !vs_step_back(m, s, mut n, wrong, token) { return .None },
         .Logout => {
@@ -422,8 +419,10 @@ fn vs_next(m: VsModel, s: VsState, a: VsAct) -> Option<VsState> {
         },
         .PostDate => {
             if !m.forge || !s.cur.present || s.cur.future { return .None }
+            // Qui détient la clé redate la session : la date signée est alors la seule que le serveur connaisse.
             n.cur.future = true
             n.cur.age = 0
+            n.cur.since = 0
         },
         .Reset => {
             if !m.reset || s.epoch != 0 { return .None }
@@ -503,7 +502,7 @@ fn vs_trace(m: VsModel) -> str {
 test "session : la règle est prouvée, avec une copie du cookie et une remise à zéro" {
     match vs_proof(VsModel {}) {
         verify.Proof.Proved { stats: .Graph { states, edges, depth, .. } } => {
-            assert states == 1275 && edges == 7214 && depth == 14
+            assert states == 1070 && edges == 5663 && depth == 14
         },
         _ => assert false,
     }
@@ -512,7 +511,7 @@ test "session : la règle est prouvée, avec une copie du cookie et une remise �
 test "session : la règle est prouvée, avec un cookie modifié ou daté du futur" {
     match vs_proof(VsModel { copy: false, forge: true }) {
         verify.Proof.Proved { stats: .Graph { states, edges, depth, .. } } => {
-            assert states == 506 && edges == 2102 && depth == 11
+            assert states == 308 && edges == 1226 && depth == 10
         },
         _ => assert false,
     }
@@ -528,16 +527,18 @@ test "session : chaque règle tenue par le code a une variante fautive détecté
         vs_broken(VsModel { bug: .NoExpiry, copy: false, forge: true }, "la date est ignorée", "cookie", "accepte"),
         vs_broken(VsModel { bug: .NoSub }, "le sub est ignoré", "remise", "autre-compte"),
         vs_broken(VsModel { bug: .NoStateCheck }, "le state est ignoré", "state", "mauvais"),
+        vs_broken(VsModel { bug: .NoNonce }, "un retour sans id_token passe", "nonce", "non-verifie"),
+        vs_broken(VsModel { bug: .Prolong }, "un cookie réécrit est redaté", "duree", "depassee"),
+        vs_broken(VsModel { bug: .StaleState }, "l'échéance du state est ignorée", "state", "echu"),
     ])
 }
 
-// (d), (e), (f) et l'échéance du `state` sont des règles que le code actuel ne tient pas : le modèle les prouve, la
-// variante du code les viole. (f) est une propriété des sessions portées par un cookie signé sans registre côté serveur :
-// c'est au mainteneur de trancher si la déconnexion doit révoquer les copies.
-test "session : les règles cassées par le code ont chacune leur plus courte suite d'actions" {
+// La déconnexion qui ne révoque pas les copies est la seule règle que le code ne tient pas. C'est une propriété des
+// sessions portées par un cookie signé sans registre côté serveur : c'est au mainteneur de trancher. Les trois autres
+// sont des fautes corrigées, gardées ici avec leur suite.
+test "session : chaque règle que le code a cassée a sa plus courte suite d'actions" {
     assert vs_trace(VsModel { bug: .NoNonce }) == "/login/retour-bon-state-sans-id-token"
     assert vs_trace(VsModel { bug: .Prolong }) == "/login/retour-bon-state-bon-nonce/dix-jours/login/dix-jours"
     assert vs_trace(VsModel { bug: .NoRevoke }) == "/login/retour-bon-state-bon-nonce/copie/deconnexion/rejeu"
     assert vs_trace(VsModel { bug: .StaleState }) == "/login/dix-jours/retour-bon-state-bon-nonce"
-    assert vs_trace(VsModel { bug: .Code }) == "/login/retour-bon-state-sans-id-token"
 }
