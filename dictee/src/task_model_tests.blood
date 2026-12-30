@@ -1,0 +1,448 @@
+/// Le modèle de la vie d'une tâche : la règle, pas le code. Il est exploré en entier, puis cassé à dessein.
+///
+/// Les trois tâches sont `a` et `b`, longues, et `c`, courte ; le flux long prend la même place que les longues. Les
+/// démarrages ne sont gardés que pour une tâche en cours ou interrompue, les seuls états qui les lisent. `first` est la
+/// première fin écrite ; elle ne coûte aucun état tant que la règle 1 tient.
+namespace dictee
+
+@derive(Eq, Hash, Copy)
+enum TmStatus { Absent, Arriving, Queued, Running, Done, Failed, Cancelled, Interrupted }
+
+/// `Closer` est celui qui termine une tâche finie sans la faire tourner : l'annuleur ou la reprise.
+@derive(Eq, Hash, Copy)
+enum TmHeld { No, Waiting, Worker, Closer }
+
+@derive(Eq, Hash, Copy)
+enum TmFlux { Absent, Waiting, Running }
+
+@derive(Eq, Hash, Copy)
+struct TmTask { status: TmStatus, first: TmStatus, held: TmHeld, starts: u8, passes: u8, audio: bool }
+
+@derive(Eq, Hash, Copy)
+struct TmState {
+    a: TmTask
+    b: TmTask
+    c: TmTask
+    flux: TmFlux
+    server: bool
+    base: bool
+    /// Une panne de base a eu lieu depuis le dernier démarrage.
+    broken: bool
+    crashes: u8
+    pannes: u8
+}
+
+@derive(Eq, Hash, Copy)
+enum TmAct {
+    Arrive(u8), Register(u8), Start(u8), Finish(u8), Fail(u8), Cancel(u8), Erase(u8), GiveUp(u8), LateEnd(u8),
+    LateCancel(u8), Resubmit(u8), Expire(u8), StreamArrive, StreamStart, StreamEnd, Crash, Restart, Cleanup, DbDown,
+    DbUp,
+}
+
+/// Les variantes fautives, une au moins par règle. `CurrentCode` est la reprise et le ménage du code actuel, qui
+/// oublient l'audio d'une tâche finie avant l'arrêt.
+@derive(Eq, Copy)
+enum TmBug { None, Overwrite, DoubleSubmit, NoResume, NoLimit, EarlyInterrupt, CurrentCode, EraseArriving, IgnoreLine }
+
+@derive(Copy)
+struct TmModel {
+    longs: u8
+    short: bool
+    flux: bool
+    crashes: u8
+    pannes: u8
+    bug: TmBug
+    /// La règle 4 est vérifiée ; `conform` la désactive, car le vrai code la viole.
+    rule4: bool
+}
+
+fn tm_full(bug: TmBug) -> TmModel {
+    TmModel { longs: 2, short: true, flux: true, crashes: 3, pannes: 1, bug, rule4: true }
+}
+
+fn tm_final(s: TmStatus) -> bool {
+    s == .Done || s == .Failed || s == .Cancelled || s == .Interrupted
+}
+
+fn tm_blank() -> TmTask {
+    TmTask { status: .Absent, first: .Absent, held: .No, starts: 0, passes: 0, audio: false }
+}
+
+fn tm_get(s: TmState, i: u8) -> TmTask {
+    if i == 0 { s.a } else if i == 1 { s.b } else { s.c }
+}
+
+fn tm_set(s: TmState, i: u8, t: TmTask) -> TmState {
+    if i == 0 {
+        TmState { a: t, b: s.b, c: s.c, flux: s.flux, server: s.server, base: s.base, broken: s.broken, crashes: s.crashes, pannes: s.pannes }
+    } else if i == 1 {
+        TmState { a: s.a, b: t, c: s.c, flux: s.flux, server: s.server, base: s.base, broken: s.broken, crashes: s.crashes, pannes: s.pannes }
+    } else {
+        TmState { a: s.a, b: s.b, c: t, flux: s.flux, server: s.server, base: s.base, broken: s.broken, crashes: s.crashes, pannes: s.pannes }
+    }
+}
+
+/// Écrit une fin ; les démarrages ne comptent plus, sauf pour `interrupted`.
+fn tm_end(t: TmTask, status: TmStatus) -> TmTask {
+    TmTask {
+        status, first: if t.first == .Absent { status } else { t.first }, held: t.held,
+        starts: if status == .Interrupted { t.starts } else { 0 }, passes: t.passes, audio: t.audio,
+    }
+}
+
+fn tm_hold(t: TmTask, held: TmHeld, passes: u8) -> TmTask {
+    TmTask { status: t.status, first: t.first, held, starts: t.starts, passes, audio: t.audio }
+}
+
+fn tm_exists(m: TmModel, i: u8) -> bool {
+    if i == 2 { m.short } else { i < m.longs }
+}
+
+/// Un audio long autre que `i` a un passage actif.
+fn tm_long_busy(s: TmState, i: u8) -> bool {
+    (i != 0 && s.a.passes > 0) || (i != 1 && s.b.passes > 0) || s.flux == .Running
+}
+
+/// Ce que la reprise fait d'une tâche au démarrage.
+fn tm_resumed(m: TmModel, t: TmTask) -> TmTask {
+    if t.status == .Running && ((t.starts >= 3 && m.bug != .NoLimit) || (t.starts >= 2 && m.bug == .EarlyInterrupt)) {
+        return tm_hold(tm_end(t, .Interrupted), .Closer, 0)
+    }
+    if t.status == .Queued || t.status == .Running {
+        if m.bug == .NoResume && t.status == .Running { return t }
+        return tm_hold(t, .Waiting, 0)
+    }
+    if tm_final(t.status) && t.audio && m.bug != .CurrentCode { return tm_hold(t, .Closer, 0) }
+    t
+}
+
+fn tm_crashed(t: TmTask) -> TmTask {
+    let status: TmStatus = if t.status == .Arriving { .Absent } else { t.status }
+    TmTask { status, first: t.first, held: .No, starts: t.starts, passes: 0, audio: t.audio }
+}
+
+fn tm_cleaned(m: TmModel, t: TmTask) -> TmTask {
+    let orphan = t.status == .Absent || (m.bug == .EraseArriving && t.status == .Arriving)
+    if !orphan { return t }
+    TmTask { status: t.status, first: t.first, held: t.held, starts: t.starts, passes: t.passes, audio: false }
+}
+
+fn tm_task_step(m: TmModel, s: TmState, i: u8, a: TmAct) -> Option<TmState> {
+    if !tm_exists(m, i) || !s.server { return .None }
+    let t = tm_get(s, i)
+    let ok = s.base
+    let live = t.status == .Queued || t.status == .Running
+    match a {
+        .Arrive(_) => if ok && t.status == .Absent && !t.audio {
+            .Some(tm_set(s, i, TmTask { status: .Arriving, first: .Absent, held: .No, starts: 0, passes: 0, audio: true }))
+        } else { .None },
+        .Register(_) => if ok && t.status == .Arriving {
+            .Some(tm_set(s, i, TmTask { status: .Queued, first: .Absent, held: .Waiting, starts: 0, passes: 0, audio: t.audio }))
+        } else { .None },
+        .Start(_) => if ok && t.held == .Waiting && live && (i == 2 || m.bug == .IgnoreLine || !tm_long_busy(s, i)) {
+            .Some(tm_set(s, i, TmTask { status: .Running, first: t.first, held: .Worker, starts: t.starts + 1, passes: t.passes + 1, audio: t.audio }))
+        } else { .None },
+        .Finish(_) => if ok && t.held == .Worker && t.status == .Running { .Some(tm_set(s, i, tm_end(t, .Done))) } else { .None },
+        .Fail(_) => if ok && t.held == .Worker && t.status == .Running { .Some(tm_set(s, i, tm_end(t, .Failed))) } else { .None },
+        .Cancel(_) => if ok && live {
+            let held: TmHeld = if t.held == .Worker { .Worker } else { .Closer }
+            .Some(tm_set(s, i, tm_hold(tm_end(t, .Cancelled), held, t.passes)))
+        } else { .None },
+        .Erase(_) => if (t.held == .Worker || t.held == .Closer) && tm_final(t.status) {
+            .Some(tm_set(s, i, TmTask { status: t.status, first: t.first, held: .No, starts: t.starts, passes: 0, audio: false }))
+        } else { .None },
+        .GiveUp(_) => if !ok && t.held == .Worker && t.status == .Running { .Some(tm_set(s, i, tm_hold(t, .No, 0))) } else { .None },
+        .LateEnd(_) => if ok && tm_final(t.status) {
+            if m.bug == .Overwrite && t.status != .Done {
+                .Some(tm_set(s, i, TmTask { status: .Done, first: t.first, held: t.held, starts: 0, passes: t.passes, audio: t.audio }))
+            } else {
+                .Some(s)
+            }
+        } else { .None },
+        .LateCancel(_) => if ok && tm_final(t.status) { .Some(s) } else { .None },
+        .Resubmit(_) => if live && t.held != .No {
+            if m.bug == .DoubleSubmit { .Some(tm_set(s, i, tm_hold(t, .Waiting, t.passes))) } else { .Some(s) }
+        } else { .None },
+        .Expire(_) => if ok && tm_final(t.status) && t.held == .No {
+            .Some(tm_set(s, i, TmTask { status: .Absent, first: .Absent, held: .No, starts: 0, passes: 0, audio: t.audio }))
+        } else { .None },
+        _ => .None,
+    }
+}
+
+fn tm_next(m: TmModel, s: TmState, a: TmAct) -> Option<TmState> {
+    let with = TmState { a: s.a, b: s.b, c: s.c, flux: s.flux, server: s.server, base: s.base, broken: s.broken, crashes: s.crashes, pannes: s.pannes }
+    match a {
+        .Arrive(i) | .Register(i) | .Start(i) | .Finish(i) | .Fail(i) | .Cancel(i) | .Erase(i) | .GiveUp(i) => tm_task_step(m, s, i, a),
+        .LateEnd(i) | .LateCancel(i) | .Resubmit(i) | .Expire(i) => tm_task_step(m, s, i, a),
+        .StreamArrive => if m.flux && s.server && s.flux == .Absent {
+            with.flux = .Waiting
+            .Some(with)
+        } else { .None },
+        .StreamStart => if s.server && s.flux == .Waiting && (m.bug == .IgnoreLine || !(s.a.passes > 0 || s.b.passes > 0)) {
+            with.flux = .Running
+            .Some(with)
+        } else { .None },
+        .StreamEnd => if s.server && s.flux == .Running {
+            with.flux = .Absent
+            .Some(with)
+        } else { .None },
+        .Crash => if s.server && s.crashes < m.crashes {
+            with.server = false
+            with.crashes = s.crashes + 1
+            with.flux = .Absent
+            with.a = tm_crashed(s.a)
+            with.b = tm_crashed(s.b)
+            with.c = tm_crashed(s.c)
+            .Some(with)
+        } else { .None },
+        .Restart => if !s.server && s.base {
+            with.server = true
+            with.broken = false
+            with.a = tm_resumed(m, s.a)
+            with.b = tm_resumed(m, s.b)
+            with.c = tm_resumed(m, s.c)
+            .Some(with)
+        } else { .None },
+        .Cleanup => if s.server && s.base {
+            with.a = tm_cleaned(m, s.a)
+            with.b = tm_cleaned(m, s.b)
+            with.c = tm_cleaned(m, s.c)
+            .Some(with)
+        } else { .None },
+        .DbDown => if s.server && s.base && s.pannes < m.pannes {
+            with.base = false
+            with.broken = true
+            with.pannes = s.pannes + 1
+            .Some(with)
+        } else { .None },
+        .DbUp => if !s.base {
+            with.base = true
+            .Some(with)
+        } else { .None },
+    }
+}
+
+fn tm_broke(mut broken: Vec<verify.FailureId>, op: str, what: str) {
+    broken.push(verify.FailureId.invariant(op, verify.FailureKind.Custom(what.clone())))
+}
+
+fn tm_check_task(m: TmModel, s: TmState, t: TmTask, mut broken: Vec<verify.FailureId>) {
+    if tm_final(t.status) && t.status != t.first { tm_broke(mut broken, "premiere-fin", "reecrite") }
+    if t.passes > 1 { tm_broke(mut broken, "un-passage", "deux-passages") }
+    if s.server && !s.broken && (t.status == .Queued || t.status == .Running) && t.held == .No {
+        tm_broke(mut broken, "tenue", "abandonnee")
+    }
+    if t.starts > 3 || (t.status == .Interrupted && t.starts != 3) { tm_broke(mut broken, "trois-demarrages", "borne") }
+    if m.rule4 && s.server && tm_final(t.status) && t.held == .No && t.audio { tm_broke(mut broken, "audio-efface", "reste") }
+    if (t.status == .Arriving || t.status == .Queued || t.status == .Running) && !t.audio {
+        tm_broke(mut broken, "audio-present", "perdu")
+    }
+}
+
+impl verify.Model<TmState, TmAct> for TmModel {
+    fn init(_m: Self, mut out: Vec<TmState>) {
+        out.push(TmState {
+            a: tm_blank(), b: tm_blank(), c: tm_blank(), flux: .Absent, server: true, base: true, broken: false,
+            crashes: 0, pannes: 0,
+        })
+    }
+    fn actions(m: Self, s: TmState, mut out: Vec<TmAct>) {
+        for i in [0u8, 1u8, 2u8] {
+            if !tm_exists(m, i) { continue }
+            for a in [
+                TmAct.Arrive(i), .Register(i), .Start(i), .Finish(i), .Fail(i), .Cancel(i), .Erase(i), .GiveUp(i),
+                .LateEnd(i), .LateCancel(i), .Resubmit(i), .Expire(i),
+            ] {
+                if tm_next(m, s, a) is .Some(_) { out.push(a) }
+            }
+        }
+        for a in [TmAct.StreamArrive, .StreamStart, .StreamEnd, .Crash, .Restart, .Cleanup, .DbDown, .DbUp] {
+            if tm_next(m, s, a) is .Some(_) { out.push(a) }
+        }
+    }
+    fn step(m: Self, s: TmState, a: TmAct) -> Option<TmState> {
+        tm_next(m, s, a)
+    }
+    fn check(m: Self, s: TmState, mut broken: Vec<verify.FailureId>) {
+        tm_check_task(m, s, s.a, mut broken)
+        tm_check_task(m, s, s.b, mut broken)
+        tm_check_task(m, s, s.c, mut broken)
+        let running = (if s.a.passes > 0 { 1u8 } else { 0u8 }) + (if s.b.passes > 0 { 1u8 } else { 0u8 })
+            + (if s.flux == .Running { 1u8 } else { 0u8 })
+        if running > 1 { tm_broke(mut broken, "un-seul-long", "deux-longs") }
+    }
+}
+
+fn tm_name(a: TmAct) -> str {
+    match a {
+        .Arrive(i) => "arrivee-$i",
+        .Register(i) => "enregistre-$i",
+        .Start(i) => "depart-$i",
+        .Finish(i) => "fin-$i",
+        .Fail(i) => "echec-$i",
+        .Cancel(i) => "annulation-$i",
+        .Erase(i) => "effacement-$i",
+        .GiveUp(i) => "abandon-$i",
+        .LateEnd(i) => "fin-tardive-$i",
+        .LateCancel(i) => "annulation-tardive-$i",
+        .Resubmit(i) => "seconde-soumission-$i",
+        .Expire(i) => "expiration-$i",
+        .StreamArrive => "flux-arrive",
+        .StreamStart => "flux-part",
+        .StreamEnd => "flux-finit",
+        .Crash => "arret-brutal",
+        .Restart => "redemarrage",
+        .Cleanup => "menage",
+        .DbDown => "panne",
+        .DbUp => "retour",
+    }
+}
+
+impl verify.Named<TmAct> for TmModel {
+    fn action_name(_m: Self, a: TmAct) -> str { tm_name(a) }
+}
+
+fn tm_proof(m: TmModel) -> verify.Proof<TmAct> {
+    verify.spec<TmModel, TmState, TmAct>(m).try_explore(.{ name: "tache" }).verdict
+}
+
+test "le modèle de la règle est prouvé avec deux longues, une courte et un flux" {
+    let found = verify.spec<TmModel, TmState, TmAct>(tm_full(.None)).try_explore(.{ name: "tache" })
+    match found.verdict {
+        verify.Proof.Proved { stats: .Graph { states, edges, depth, .. } } => {
+            assert states == 214737 && edges == 1714050 && depth == 28
+        },
+        other => {
+            assert false
+        },
+    }
+}
+
+@derive(Eq, Copy)
+enum TmPred { Accepted, Settled }
+
+@derive(Eq, Copy)
+enum TmLaw { StartA, LeaveA, StreamEnd, EraseB, LeaveB, DbUp }
+
+impl verify.Temporal<TmState, TmAct, TmPred, TmLaw> for TmModel {
+    fn holds(_m: Self, p: TmPred, s: TmState) -> bool {
+        match p {
+            .Accepted => s.server && (s.a.status == .Queued || s.a.status == .Running) && s.a.held != .No,
+            // Finie, ou laissée pour le redémarrage : serveur arrêté, ou lâchée après une panne de base.
+            .Settled => tm_final(s.a.status) || !s.server || (s.broken && s.a.held == .No),
+        }
+    }
+    fn law(_m: Self, a: TmAct) -> Option<TmLaw> {
+        match a {
+            .Start(i) => if i == 0 { .Some(.StartA) } else { .None },
+            .Finish(i) | .Fail(i) | .GiveUp(i) => if i == 0 { .Some(.LeaveA) } else { .Some(.LeaveB) },
+            .Erase(i) => if i == 1 { .Some(.EraseB) } else { .None },
+            .StreamEnd => .Some(.StreamEnd),
+            .DbUp => .Some(.DbUp),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: TmLaw) -> u8 {
+        match law { .StartA => 0, .LeaveA => 1, .StreamEnd => 2, .EraseB => 3, .LeaveB => 4, .DbUp => 5 }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<TmPred>>, mut fair: Vec<verify.Fairness<TmLaw>>) {
+        props.push(verify.Property.LeadsTo { trigger: TmPred.Accepted, response: TmPred.Settled })
+        // La longue `a` part si elle en a sans cesse l'occasion ; tout passage commencé se quitte, le flux finit, et la
+        // place d'une longue finie est rendue. La base en panne finit par revenir. Aucune équité ne porte sur les arrivées,
+        // les annulations, les arrêts brutaux ni les pannes, dont le nombre est borné pour les deux derniers.
+        fair.push(verify.Fairness.Strong { law: TmLaw.StartA })
+        fair.push(verify.Fairness.Weak { law: TmLaw.LeaveA })
+        fair.push(verify.Fairness.Weak { law: TmLaw.StreamEnd })
+        fair.push(verify.Fairness.Weak { law: TmLaw.EraseB })
+        fair.push(verify.Fairness.Weak { law: TmLaw.LeaveB })
+        fair.push(verify.Fairness.Weak { law: TmLaw.DbUp })
+    }
+}
+
+test "une tâche acceptée finit ou reste pour le redémarrage" {
+    let m = TmModel { longs: 2, short: false, flux: true, crashes: 1, pannes: 1, bug: .None, rule4: true }
+    let sp = verify.spec<TmModel, TmState, TmAct>(m)
+    let found = sp.try_explore(.{ name: "vivacite" })
+    assert found.verdict is .Proved { .. }
+    let live = sp.try_liveness(found.space, .{ name: "vivacite" })
+    assert live is .Proved { .. }
+}
+
+test "sans retour de la base, une tâche acceptée peut attendre sans fin" {
+    let m = TmModel { longs: 2, short: false, flux: true, crashes: 1, pannes: 1, bug: .None, rule4: true }
+    let sp = verify.spec<TmModel, TmState, TmAct>(m)
+    let found = sp.try_explore(.{ name: "vivacite" })
+    let props: Vec<verify.Property<TmPred>> = []
+    let fair: Vec<verify.Fairness<TmLaw>> = []
+    verify.Temporal.properties(m, mut props, mut fair)
+    // La dernière équité est celle du retour de la base : sans elle, la propriété doit tomber.
+    let _ = try fair.pop()
+    let live = sp.try_liveness_of(found.space, props, fair, .{ name: "vivacite" })
+    assert live is .Violated { .. }
+}
+
+fn tm_broken(bug: TmBug, name: str, op: str, what: str) -> verify.BreakVerdict {
+    verify.breaks(name, tm_proof(tm_full(bug)), op: .Some(op.clone()), kind: .Some(verify.FailureKind.Custom(what.clone())))
+}
+
+test "chaque règle a une variante fautive détectée" {
+    verify.assert_all_break([
+        tm_broken(.Overwrite, "la fin tardive réécrit la première", "premiere-fin", "reecrite"),
+        tm_broken(.DoubleSubmit, "la seconde soumission relance", "un-passage", "deux-passages"),
+        tm_broken(.NoResume, "la reprise oublie les tâches en cours", "tenue", "abandonnee"),
+        tm_broken(.NoLimit, "la reprise ignore la borne", "trois-demarrages", "borne"),
+        tm_broken(.EarlyInterrupt, "la reprise abandonne après deux démarrages", "trois-demarrages", "borne"),
+        tm_broken(.CurrentCode, "le code actuel oublie l'audio", "audio-efface", "reste"),
+        tm_broken(.EraseArriving, "le ménage efface une arrivée", "audio-present", "perdu"),
+        tm_broken(.IgnoreLine, "la file des longues est ignorée", "un-seul-long", "deux-longs"),
+    ])
+}
+
+test "le code actuel laisse l'audio après une annulation suivie d'un arrêt, en cinq actions" {
+    match tm_proof(tm_full(.CurrentCode)) {
+        verify.Proof.Violated { witness: .Trace { steps, .. }, .. } => {
+            let names: Vec<str> = []
+            for a in steps { names.push(tm_name(a)) }
+            assert std.text.join(names, " ") == "arrivee-0 enregistre-0 annulation-0 arret-brutal redemarrage"
+        },
+        _ => assert false,
+    }
+}
+
+fn tm_reach(mut rt: verify.ReachTracker, s: TmState, a: TmAct, n: TmState) {
+    let i: u8 = match a {
+        .Arrive(i) | .Register(i) | .Start(i) | .Finish(i) | .Fail(i) | .Cancel(i) | .Erase(i) | .GiveUp(i) => i,
+        .LateEnd(i) | .LateCancel(i) | .Resubmit(i) | .Expire(i) => i,
+        _ => 0,
+    }
+    let t = tm_get(s, i)
+    let _ = rt.sometimes("annulation en file", a is .Cancel(_) && t.held == .Waiting)
+    let _ = rt.sometimes("annulation pendant le moteur", a is .Cancel(_) && t.held == .Worker)
+    let _ = rt.sometimes("fin tardive refusée", a is .LateEnd(_) && t.passes > 0 && n == s)
+    let _ = rt.sometimes("reprise", a is .Restart && s.a.status == .Running && n.a.held == .Waiting)
+    let _ = rt.sometimes("interrompue", a is .Restart && n.a.status == .Interrupted)
+    let _ = rt.sometimes("arrêt entre fin et effacement", a is .Crash && tm_final(s.a.status) && s.a.audio)
+    let _ = rt.sometimes("panne pendant une fin", a is .GiveUp(_))
+    let _ = rt.sometimes("flux entre deux longues", a is .StreamStart && tm_final(s.a.status) && s.b.held == .Waiting)
+}
+
+test "les situations importantes sont atteintes" {
+    let m = tm_full(.None)
+    let rt = verify.ReachTracker.new()
+    for name in [
+        "annulation en file", "annulation pendant le moteur", "fin tardive refusée", "reprise", "interrompue",
+        "arrêt entre fin et effacement", "panne pendant une fin", "flux entre deux longues",
+    ] { rt.expect(.Sometimes, name) }
+    let found = verify.spec<TmModel, TmState, TmAct>(m).try_explore(.{ name: "tache" })
+    let acts: Vec<TmAct> = []
+    for i in 0..found.space.states_len() {
+        let .Some(s) = found.space.get_cloned(i) else { continue }
+        acts.clear()
+        verify.Model.actions(m, s, mut acts)
+        for a in acts {
+            if tm_next(m, s, a) is .Some(n) { tm_reach(mut rt, s, a, n) }
+        }
+    }
+    rt.assert_all()
+}
