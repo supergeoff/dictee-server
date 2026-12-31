@@ -91,20 +91,18 @@ test "gp : des durées et des silences finis donnent des morceaux bout à bout, 
     rt.assert_all()
 }
 
-// DÉFAUT : un silence dont une borne n'est pas un nombre casse la couverture. Son milieu n'est pas un nombre, il passe
-// les deux comparaisons de la fenêtre et devient la coupe, puis la boucle s'arrête : un seul morceau dépasse le maximum.
-// ffmpeg n'a pas été vu émettre une telle borne, mais `read_line` la lirait. Une durée infinie n'est pas jouée ici :
-// elle ferait tourner `plan_cuts` sans fin.
-test "DÉFAUT : un silence qui n'est pas un nombre laisse un morceau de plus du maximum" {
-    let nan = std.f64.INFINITY - std.f64.INFINITY
-    let bounds = chunk_bounds(100.0, plan_cuts(100.0, [Silence { start: nan, end: 31.0 }], 40.0))
-    let broken = false
-    for b in bounds {
-        if !(b.1 - b.0 <= 40.0) { broken = true }
+test "une borne de silence qui n'est pas un nombre fini n'enregistre aucun silence" {
+    for bad in ["nan", "inf", "-inf", "illisible"] {
+        for bounds in [(bad.clone(), "31.0"), ("30.0", bad.clone())] {
+            let scan = Scan {}
+            read_line(mut scan, "[silencedetect @ 0x1] silence_start: ${bounds.0}")
+            read_line(mut scan, "[silencedetect @ 0x1] silence_end: ${bounds.1} | silence_duration: 1")
+            // La fin suivante, sans début, ne ferme pas le silence abandonné.
+            read_line(mut scan, "[silencedetect @ 0x1] silence_end: 75.0 | silence_duration: 1")
+            assert scan.silences.is_empty() && scan.open is .None
+            for b in chunk_bounds(100.0, plan_cuts(100.0, scan.silences.view_of())) {
+                assert b.1 - b.0 <= MAX_CHUNK_S
+            }
+        }
     }
-    assert broken
-    let scan = Scan {}
-    read_line(mut scan, "[silencedetect @ 0x1] silence_start: nan")
-    read_line(mut scan, "[silencedetect @ 0x1] silence_end: 31.0 | silence_duration: 1")
-    assert scan.silences.len() == 1 && scan.silences[0].start != scan.silences[0].start
 }

@@ -1167,9 +1167,9 @@ priv fn web_settings_cases(mut b: Bench)
     }
     if fresh(mut b, "WEB-16/deconnexion") {
         let _ = submit(mut b, "/logout", [], "{}")
-        b.note("la session n'est que dans le cookie : l'ancien reste valable")
+        b.note("la base retient la déconnexion : l'ancien cookie est refusé")
         let r = silent_get(mut b, "/", anna())
-        check(mut b, "ancien cookie servi ${r.status}", r.status == 200)
+        check(mut b, "ancien cookie servi ${r.status}", r.status == 302)
     }
 }
 

@@ -6,12 +6,14 @@
 base user_version : 2
 base objet : index api_keys_user_id
 base objet : index automatique sur api_keys
+base objet : index automatique sur closed_sessions
 base objet : index automatique sur task_chunks
 base objet : index automatique sur tasks
 base objet : index tasks_identical
 base objet : index automatique sur users
 base objet : index automatique sur users
 base objet : table api_keys
+base objet : table closed_sessions
 base objet : table settings
 base objet : table task_chunks
 base objet : table tasks

@@ -8,7 +8,7 @@
 ///
 /// Session : `/login` et le retour passent par les fonctions des routes (`login`, `callback`), avec un faux le fournisseur d'identité
 /// local qui signe de vrais jetons, et l'ouverture du compte par `session_user`. La déconnexion est une étape interne qui
-/// fait ce que fait sa route : `session_user` puis `Session.clear`. Le temps passe en avançant l'heure donnée à
+/// fait ce que fait sa route : `session_user` puis `sign_out`. Le temps passe en avançant l'heure donnée à
 /// `Session.read` et `Session.set_cookie`, et en reculant l'échéance du `state` dans le cookie, resigné à sa date.
 namespace dictee
 
@@ -16,7 +16,7 @@ fn vr_wipe(path: str) needs { std.sys.Fs, std.sys.Clock } {
     let done: Option<()> = try {
         let db = open_store(path)?
         defer db.close()
-        let _ = db.exec("delete from api_keys; delete from tasks; delete from settings; delete from users")?
+        let _ = db.exec("delete from api_keys; delete from tasks; delete from settings; delete from users; delete from closed_sessions")?
     }
     assert done is .Some(_)
 }
@@ -661,7 +661,7 @@ fn vs_do(settings: Settings, mut h: VsHand, run: u64, a: VsAct) needs { WebCalls
             let csrf: str = session.text("csrf") ?? ""
             let user: Option<i64> = session_user(mut session)?
             if user is .Some(_) {
-                session.clear()
+                sign_out(mut session)?
                 for i in 0..h.tokens.len() {
                     if h.tokens[i] == csrf { h.out = h.out | vs_mask(h.sids[i]) }
                 }
@@ -861,7 +861,7 @@ test "session : le vrai code suit la règle, avec un cookie modifié ou daté du
     }
 }
 
-test "session : le vrai code suit la règle sauf la révocation des copies, avec une copie du cookie et la déconnexion" {
+test "session : le vrai code suit la règle, avec une copie du cookie et la déconnexion" {
     provide { AppHost, std.sys.Stdio.Null } {
         let dir = std.r#test.TempDir.with_prefix("dictee-session")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -882,9 +882,9 @@ test "session : le vrai code suit la règle sauf la révocation des copies, avec
             scope {
                 let serving = fork { vs_serve(listener, issuer, used) }
                 // Une connexion, avec une copie du cookie, la déconnexion et la remise à zéro.
-                let got: Option<(u64, u64)> = try vs_conform(settings, VsModel { bug: .NoRevoke, logins: 1, safety: false }, used)
+                let got: Option<(u64, u64)> = try vs_conform(settings, VsModel { logins: 1 }, used)
                 std.tasks.Task.cancel(move serving)
-                assert got == .Some((96, 416))
+                assert got == .Some((96, 412))
             }
         }
     }
@@ -1016,9 +1016,8 @@ test "un retour refusé ne prolonge pas la session" {
     }
 }
 
-// Règle (f). C'est une propriété des sessions portées par un cookie signé, sans registre côté serveur : au mainteneur de
-// trancher. Si la déconnexion doit révoquer les copies, inverser : la copie doit être renvoyée vers `/login`.
-test "DÉFAUT : une copie du cookie reste valable après la déconnexion" {
+// Règle (f). La session vit dans un cookie signé : la base retient les sessions déconnectées, pour refuser les copies.
+test "après la déconnexion, une copie du cookie est refusée et une autre session du compte reste ouverte" {
     provide { AppHost, std.sys.Stdio.Null } {
         let dir = std.r#test.TempDir.with_prefix("dictee-session")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -1044,11 +1043,20 @@ test "DÉFAUT : une copie du cookie reste valable après la déconnexion" {
                 let back = vs_get(listener, app, "/auth/callback?state=$state&code=g.$nonce.1.1", before)
                 let copy = vs_pair(app_header(back, "set-cookie"))
                 let held = Session.read(copy, VS_KEY, now_unix())
+                let (state2, nonce2, before2) = vs_ask_login(listener, app, "")
+                let back2 = vs_get(listener, app, "/auth/callback?state=$state2&code=g.$nonce2.1.2", before2)
+                let other = vs_pair(app_header(back2, "set-cookie"))
+                assert vs_get(listener, app, "/", other).status == 200
                 let form = form_encode([("csrf", held.text("csrf") ?? "")])
                 let out = app_ask(listener, app, "POST", "/logout",
                     [("cookie", copy.clone()), ("content-type", "application/x-www-form-urlencoded")], std.bytes.of_str(form))
                 assert out.status == 200 && app_header(out, "set-cookie").starts_with("session=null")
-                assert vs_get(listener, app, "/", copy).status == 200
+                let again = vs_get(listener, app, "/", copy)
+                assert again.status == 302 && app_header(again, "location") == "/login"
+                let posted = app_ask(listener, app, "POST", "/keys",
+                    [("cookie", copy.clone()), ("content-type", "application/x-www-form-urlencoded")], std.bytes.of_str(form))
+                assert posted.status == 403
+                assert vs_get(listener, app, "/", other).status == 200
                 std.tasks.Task.cancel(move serving)
             }
         }

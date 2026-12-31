@@ -31,5 +31,5 @@
 </main>
 </body>
 </html>
-la session n'est que dans le cookie : l'ancien reste valable
-ancien cookie servi 200 : true
+la base retient la déconnexion : l'ancien cookie est refusé
+ancien cookie servi 302 : true
