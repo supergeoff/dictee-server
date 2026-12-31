@@ -324,6 +324,7 @@ fn qr_conform(settings: Settings, m: QmModel) -> (u64, u64) needs { TaskWorld, s
     (found.space.states_len(), runs)
 }
 
+@tag("verify")
 test "le vrai lanceur suit le modèle : deux tâches longues, dont les reprises" {
     provide { RnHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-file")?
@@ -336,6 +337,7 @@ test "le vrai lanceur suit le modèle : deux tâches longues, dont les reprises"
     }
 }
 
+@tag("verify")
 test "le vrai lanceur suit le modèle : une tâche longue et un flux" {
     provide { RnHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-file")?
@@ -348,6 +350,7 @@ test "le vrai lanceur suit le modèle : une tâche longue et un flux" {
     }
 }
 
+@tag("verify")
 test "le vrai lanceur suit le modèle : une seule place pour une tâche longue et un flux, et une courte" {
     provide { RnHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-file")?

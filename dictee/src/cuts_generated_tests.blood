@@ -45,6 +45,7 @@ fn gp_expected(duration: f64, silences: Vec<Silence>, max: f64) -> Vec<f64> {
     cuts
 }
 
+@tag("verify")
 test "gp : des durées et des silences finis donnent des morceaux bout à bout, bornés et conformes à CUT-01 et CUT-02" {
     let rt = verify.ReachTracker.new()
     for name in ["un morceau", "plusieurs", "coupe dans un silence", "coupe à la cible", "durée nulle", "silence inversé"] {

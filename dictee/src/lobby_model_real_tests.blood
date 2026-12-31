@@ -262,6 +262,7 @@ fn cr_model(workers: u8) -> CmModel {
     CmModel { workers, stop: false, slow: false, auto: true }
 }
 
+@tag("verify")
 test "connexions : la vraie salle d'attente et un travailleur suivent le modèle" {
     provide { TrHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-salle")?
@@ -282,6 +283,7 @@ test "connexions : la vraie salle d'attente et un travailleur suivent le modèle
     }
 }
 
+@tag("verify")
 test "connexions : la vraie salle d'attente et deux travailleurs suivent le modèle" {
     provide { TrHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-salle")?

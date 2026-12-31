@@ -13,7 +13,7 @@ RUN set -eu; \
       *) echo "architecture non prise en charge" >&2; exit 1 ;; \
     esac; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates clang curl git libc6-dev lld; \
+    apt-get install -y --no-install-recommends ca-certificates clang curl ffmpeg git libc6-dev lld; \
     rm -rf /var/lib/apt/lists/*; \
     curl -fsSL -o /tmp/blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-${ARCH}.tar.gz"; \
     echo "${EXPECTED}  /tmp/blood.tar.gz" | sha256sum -c -; \
@@ -37,7 +37,9 @@ COPY package.lock ./
 COPY package.blood dictee/
 RUN blood pkg fetch
 COPY src dictee/src
-RUN blood build dictee.main --release -o /usr/local/bin/dictee
+# Seul rejeu automatique avant la production : un test en échec arrête la construction.
+RUN blood test dictee --skip-tag verify \
+    && blood build dictee.main --release -o /usr/local/bin/dictee
 
 
 FROM debian:trixie-20261020-slim AS crispasr

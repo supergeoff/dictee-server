@@ -239,6 +239,7 @@ fn vr_conform(app: App, m: VmModel) -> (u64, u64) needs { World, std.test.Assert
     (found.space.states_len(), runs)
 }
 
+@tag("verify")
 test "qui voit quoi : les vraies clés suivent le modèle, créées, révoquées et remplacées" {
     provide { AppHost, std.sys.Stdio.Null } {
         let dir = std.r#test.TempDir.with_prefix("dictee-acces")?
@@ -257,6 +258,7 @@ test "qui voit quoi : les vraies clés suivent le modèle, créées, révoquées
     }
 }
 
+@tag("verify")
 test "qui voit quoi : la vraie annulation suit le modèle, par les clés de A et la clé de service de B" {
     provide { AppHost, std.sys.Stdio.Null } {
         let dir = std.r#test.TempDir.with_prefix("dictee-acces")?
@@ -276,6 +278,7 @@ test "qui voit quoi : la vraie annulation suit le modèle, par les clés de A et
     }
 }
 
+@tag("verify")
 test "qui voit quoi : la vraie annulation suit le modèle, par un email inconnu et une clé inventée" {
     provide { AppHost, std.sys.Stdio.Null } {
         let dir = std.r#test.TempDir.with_prefix("dictee-acces")?
@@ -803,6 +806,7 @@ fn vs_conform(settings: Settings, m: VsModel, used: std.sync.Mutex<Vec<str>>) ->
     (found.space.states_len(), runs)
 }
 
+@tag("verify")
 test "session : le vrai code suit la règle, avec deux connexions à la suite" {
     provide { AppHost, std.sys.Stdio.Null } {
         let dir = std.r#test.TempDir.with_prefix("dictee-session")?
@@ -832,6 +836,7 @@ test "session : le vrai code suit la règle, avec deux connexions à la suite" {
     }
 }
 
+@tag("verify")
 test "session : le vrai code suit la règle, avec un cookie modifié ou daté du futur" {
     provide { AppHost, std.sys.Stdio.Null } {
         let dir = std.r#test.TempDir.with_prefix("dictee-session")?
@@ -861,6 +866,7 @@ test "session : le vrai code suit la règle, avec un cookie modifié ou daté du
     }
 }
 
+@tag("verify")
 test "session : le vrai code suit la règle, avec une copie du cookie et la déconnexion" {
     provide { AppHost, std.sys.Stdio.Null } {
         let dir = std.r#test.TempDir.with_prefix("dictee-session")?

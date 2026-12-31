@@ -206,6 +206,7 @@ fn im_proof(m: ImModel) -> verify.Proof<ImAct> {
     verify.spec<ImModel, ImState, ImAct>(m).try_explore(.{ name: "envois" }).verdict
 }
 
+@tag("verify")
 test "le modèle des envois identiques est prouvé avec deux comptes, l'inconnu et deux réglages" {
     match im_proof(ImModel { bug: .None }) {
         verify.Proof.Proved { stats: .Graph { states, edges, depth, .. } } => {
@@ -219,6 +220,7 @@ fn im_broken(bug: ImBug, name: str, op: str, what: str) -> verify.BreakVerdict {
     verify.breaks(name, im_proof(ImModel { bug }), op: .Some(op.clone()), kind: .Some(verify.FailureKind.Custom(what.clone())))
 }
 
+@tag("verify")
 test "chaque règle des envois identiques a une variante fautive détectée" {
     verify.assert_all_break([
         im_broken(.AnyOwner, "la recherche ignore le propriétaire", "proprietaire", "autre"),
@@ -232,6 +234,7 @@ test "chaque règle des envois identiques a une variante fautive détectée" {
     ])
 }
 
+@tag("verify")
 test "les deux envois simultanés peuvent créer deux tâches, ce qui est accepté" {
     let m = ImModel { bug: .None }
     let rt = verify.ReachTracker.new()

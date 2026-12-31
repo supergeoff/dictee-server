@@ -276,6 +276,7 @@ fn cm_trace(m: CmModel) -> str {
     }
 }
 
+@tag("verify")
 test "le modèle des connexions est prouvé avec un travailleur" {
     match cm_proof(CmModel {}) {
         verify.Proof.Proved { stats: .Graph { states, edges, depth, .. } } => {
@@ -285,6 +286,7 @@ test "le modèle des connexions est prouvé avec un travailleur" {
     }
 }
 
+@tag("verify")
 test "le modèle des connexions est prouvé avec deux travailleurs" {
     match cm_proof(CmModel { workers: 2 }) {
         verify.Proof.Proved { stats: .Graph { states, edges, depth, .. } } => {
@@ -298,6 +300,7 @@ fn cm_broken(bug: CmBug, name: str, op: str, what: str) -> verify.BreakVerdict {
     verify.breaks(name, cm_proof(CmModel { bug }), op: .Some(op.clone()), kind: .Some(verify.FailureKind.Custom(what.clone())))
 }
 
+@tag("verify")
 test "chaque règle des connexions a une variante fautive détectée" {
     verify.assert_all_break([
         cm_broken(.DoubleClose, "une connexion fermée deux fois", "fermeture", "pas-une-fois"),
@@ -359,10 +362,12 @@ fn cm_live(m: CmModel) -> (bool, bool) {
     (live is .Proved { .. }, live is .Violated { .. })
 }
 
+@tag("verify")
 test "une requête qui attend finit par être prise, avec un comme avec deux travailleurs" {
     for workers in [1u8, 2] { assert cm_live(CmModel { workers }) == (true, false) }
 }
 
+@tag("verify")
 test "sans délai de pause, un corps jamais fini fait attendre sans fin les autres requêtes" {
     assert cm_live(CmModel { patience: false }) == (false, true)
 }
@@ -370,10 +375,12 @@ test "sans délai de pause, un corps jamais fini fait attendre sans fin les autr
 // L'écart du code, avec sa plus courte suite d'actions. À l'arrêt, `main` attend `busy` et `owed`, pas les requêtes
 // reçues que les travailleurs n'ont pas encore comptées. Il n'est que lu dans le code : la course est trop étroite pour
 // être reproduite de façon fiable.
+@tag("verify")
 test "l'écart du code : l'arrêt peut couper une requête reçue" {
     assert cm_trace(CmModel { stop_counts_ready: false }) == "/arrive-0/requete-0/arret/fin-arret"
 }
 
+@tag("verify")
 test "les situations importantes des connexions sont atteintes" {
     let m = CmModel { workers: 1 }
     let rt = verify.ReachTracker.new()

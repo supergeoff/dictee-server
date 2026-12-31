@@ -199,6 +199,7 @@ fn ir_conform(settings: Settings, m: ImModel) -> (u64, u64) needs { TaskWorld, s
     (found.space.states_len(), runs)
 }
 
+@tag("verify")
 test "la vraie recherche suit le modèle : avec reformulation, la première tâche d'un compte" {
     provide { RnHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-envois")?
@@ -211,6 +212,7 @@ test "la vraie recherche suit le modèle : avec reformulation, la première tâc
     }
 }
 
+@tag("verify")
 test "la vraie recherche suit le modèle : avec reformulation, la première tâche de l'inconnu" {
     provide { RnHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-envois")?
@@ -223,6 +225,7 @@ test "la vraie recherche suit le modèle : avec reformulation, la première tâc
     }
 }
 
+@tag("verify")
 test "la vraie recherche suit le modèle : un compte, la première tâche en texte brut" {
     provide { RnHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-envois")?
@@ -235,6 +238,7 @@ test "la vraie recherche suit le modèle : un compte, la première tâche en tex
     }
 }
 
+@tag("verify")
 test "la vraie recherche suit le modèle : un compte, la première tâche reformulée" {
     provide { RnHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-envois")?
@@ -247,6 +251,7 @@ test "la vraie recherche suit le modèle : un compte, la première tâche reform
     }
 }
 
+@tag("verify")
 test "la vraie recherche suit le modèle : deux envois qui cherchent puis créent" {
     provide { RnHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-envois")?

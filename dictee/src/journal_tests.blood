@@ -148,6 +148,7 @@ test "LIMITE : le champ model fait paraître dans le journal jusqu'à 64 caract�
     }
 }
 
+@tag("verify")
 test "gp : les lignes de tâche et de requête tiennent sur une ligne et ne reprennent aucun contenu" {
     let rt = verify.ReachTracker.new()
     for name in ["avec erreur", "compte par défaut", "nombres absents"] { rt.expect(.Sometimes, name) }

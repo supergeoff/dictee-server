@@ -223,6 +223,7 @@ impl verify.Sut<TmState, TmAct> for RcSut {
     fn observe(sut: Self) -> TmState { sut.seen }
 }
 
+@tag("verify")
 test "le vrai lanceur suit la règle" {
     provide { RnHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-conform")?

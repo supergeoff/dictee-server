@@ -276,6 +276,7 @@ fn qm_proof(m: QmModel) -> verify.Proof<QmAct> {
     verify.spec<QmModel, QmState, QmAct>(m).try_explore(.{ name: "file" }).verdict
 }
 
+@tag("verify")
 test "le modèle de la file est prouvé avec deux tâches longues, un flux et une courte" {
     match qm_proof(qm_full(.None)) {
         verify.Proof.Proved { stats: .Graph { states, edges, depth, .. } } => {
@@ -289,6 +290,7 @@ fn qm_broken(bug: QmBug, name: str, op: str, what: str) -> verify.BreakVerdict {
     verify.breaks(name, qm_proof(qm_full(bug)), op: .Some(op.clone()), kind: .Some(verify.FailureKind.Custom(what.clone())))
 }
 
+@tag("verify")
 test "chaque règle de la file a une variante fautive détectée" {
     verify.assert_all_break([
         qm_broken(.KeptOnCancel, "l'annulation garde la place", "place-rendue", "pas-une-fois"),
@@ -344,6 +346,7 @@ impl verify.Temporal<QmState, QmAct, QmPred, QmLaw> for QmModel {
     }
 }
 
+@tag("verify")
 test "un long dans la ligne finit par passer, être annulé ou partir" {
     let sp = verify.spec<QmModel, QmState, QmAct>(qm_full(.None))
     let found = sp.try_explore(.{ name: "file" })
@@ -353,6 +356,7 @@ test "un long dans la ligne finit par passer, être annulé ou partir" {
 
 // `try_liveness` ne compte que les cycles : un état bloqué, où plus rien n'avance, lui échappe. Tant que quelqu'un attend,
 // une étape garantie par l'équité doit donc rester possible.
+@tag("verify")
 test "un long dans la ligne n'est jamais bloqué" {
     let m = qm_full(.None)
     let found = verify.spec<QmModel, QmState, QmAct>(m).try_explore(.{ name: "bloque" })
@@ -369,6 +373,7 @@ test "un long dans la ligne n'est jamais bloqué" {
     assert waited
 }
 
+@tag("verify")
 test "une place perdue par une annulation bloque la file" {
     let m = QmModel { tasks: 2, flux: true, short: false, bug: .KeptOnCancel, safety: false }
     let sp = verify.spec<QmModel, QmState, QmAct>(m)
@@ -390,6 +395,7 @@ fn qm_reach(mut rt: verify.ReachTracker, s: QmState, a: QmAct, n: QmState) {
     let _ = rt.sometimes("courte pendant une longue", a is .ShortStart && qm_passing(s) && s.line.b != 0)
 }
 
+@tag("verify")
 test "les situations importantes de la file sont atteintes" {
     let m = qm_full(.None)
     let rt = verify.ReachTracker.new()

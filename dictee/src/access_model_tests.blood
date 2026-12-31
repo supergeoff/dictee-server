@@ -208,6 +208,7 @@ fn vm_proof(m: VmModel) -> verify.Proof<VmAct> {
     verify.spec<VmModel, VmState, VmAct>(m).try_explore(.{ name: "acces" }).verdict
 }
 
+@tag("verify")
 test "qui voit quoi : le modèle des tâches et des clés est prouvé" {
     match vm_proof(VmModel {}) {
         verify.Proof.Proved { stats: .Graph { states, edges, depth, .. } } => {
@@ -221,6 +222,7 @@ fn vm_broken(bug: VmBug, name: str, op: str, what: str) -> verify.BreakVerdict {
     verify.breaks(name, vm_proof(VmModel { bug }), op: .Some(op.clone()), kind: .Some(verify.FailureKind.Custom(what.clone())))
 }
 
+@tag("verify")
 test "qui voit quoi : chaque règle des tâches et des clés a une variante fautive détectée" {
     verify.assert_all_break([
         vm_broken(.LeakRead, "toute clé lit toute tâche", "lecture", "autre"),
@@ -233,6 +235,7 @@ test "qui voit quoi : chaque règle des tâches et des clés a une variante faut
     ])
 }
 
+@tag("verify")
 test "qui voit quoi : les situations importantes des tâches et des clés sont atteintes" {
     let m = VmModel {}
     let rt = verify.ReachTracker.new()
@@ -496,6 +499,7 @@ fn vs_trace(m: VsModel) -> str {
     }
 }
 
+@tag("verify")
 test "session : la règle est prouvée, avec une copie du cookie et une remise à zéro" {
     match vs_proof(VsModel {}) {
         verify.Proof.Proved { stats: .Graph { states, edges, depth, .. } } => {
@@ -505,6 +509,7 @@ test "session : la règle est prouvée, avec une copie du cookie et une remise �
     }
 }
 
+@tag("verify")
 test "session : la règle est prouvée, avec un cookie modifié ou daté du futur" {
     match vs_proof(VsModel { copy: false, forge: true }) {
         verify.Proof.Proved { stats: .Graph { states, edges, depth, .. } } => {
@@ -518,6 +523,7 @@ fn vs_broken(m: VsModel, name: str, op: str, what: str) -> verify.BreakVerdict {
     verify.breaks(name, vs_proof(m), op: .Some(op.clone()), kind: .Some(verify.FailureKind.Custom(what.clone())))
 }
 
+@tag("verify")
 test "session : chaque règle tenue par le code a une variante fautive détectée" {
     verify.assert_all_break([
         vs_broken(VsModel { bug: .NoSignature, copy: false, forge: true }, "la signature est ignorée", "cookie", "accepte"),
@@ -532,6 +538,7 @@ test "session : chaque règle tenue par le code a une variante fautive détecté
 }
 
 // Ces quatre fautes sont corrigées dans le code, et gardées ici avec leur suite.
+@tag("verify")
 test "session : chaque règle que le code a cassée a sa plus courte suite d'actions" {
     assert vs_trace(VsModel { bug: .NoNonce }) == "/login/retour-bon-state-sans-id-token"
     assert vs_trace(VsModel { bug: .Prolong }) == "/login/retour-bon-state-bon-nonce/dix-jours/login/dix-jours"

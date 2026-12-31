@@ -159,6 +159,7 @@ fn pm_proof(m: PmModel) -> verify.Proof<PmAct> {
     verify.spec<PmModel, PmState, PmAct>(m).try_explore(.{ name: "parts" }).verdict
 }
 
+@tag("verify")
 test "le modèle des parts est prouvé : rien ne se perd, rien ne déborde" {
     match pm_proof(PmModel {}) {
         verify.Proof.Proved { stats: .Graph { states, edges, depth, .. } } => {
@@ -172,6 +173,7 @@ fn pm_broken(bug: PmBug, name: str, op: str, what: str) -> verify.BreakVerdict {
     verify.breaks(name, pm_proof(PmModel { bug }), op: .Some(op.clone()), kind: .Some(verify.FailureKind.Custom(what.clone())))
 }
 
+@tag("verify")
 test "chaque règle des parts a une variante fautive détectée" {
     verify.assert_all_break([
         pm_broken(.DoubleGive, "un fil est rendu deux fois", "compte", "faux"),
@@ -183,6 +185,7 @@ test "chaque règle des parts a une variante fautive détectée" {
     ])
 }
 
+@tag("verify")
 test "les situations importantes des parts sont atteintes" {
     let m = PmModel {}
     let rt = verify.ReachTracker.new()
@@ -246,6 +249,7 @@ fn pm_hungry(ordered: bool) -> PmModel {
     PmModel { n0: 1, n1: 1, n2: 2, lane2: 0, ordered }
 }
 
+@tag("verify")
 test "le flux finit par être servi si les demandes passent dans l'ordre" {
     let sp = verify.spec<PmModel, PmState, PmAct>(pm_hungry(true))
     let found = sp.try_explore(.{ name: "famine" })
@@ -255,6 +259,7 @@ test "le flux finit par être servi si les demandes passent dans l'ordre" {
 
 // `try_liveness` ne compte que les cycles : un état bloqué, où plus rien n'avance, lui échappe. Tant que quelqu'un attend,
 // une étape garantie par l'équité doit donc rester possible.
+@tag("verify")
 test "un flux qui attend n'est jamais bloqué" {
     let m = pm_hungry(true)
     let found = verify.spec<PmModel, PmState, PmAct>(m).try_explore(.{ name: "bloque" })
@@ -271,6 +276,7 @@ test "un flux qui attend n'est jamais bloqué" {
     assert waited
 }
 
+@tag("verify")
 test "sans ordre, des petites demandes relayées retardent sans fin le flux" {
     let sp = verify.spec<PmModel, PmState, PmAct>(pm_hungry(false))
     let found = sp.try_explore(.{ name: "famine" })

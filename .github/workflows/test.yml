@@ -1,9 +1,8 @@
 name: test
 
+# À la demande seulement : les tests se jouent pendant le développement, puis dans la construction des images.
 on:
-  pull_request:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read

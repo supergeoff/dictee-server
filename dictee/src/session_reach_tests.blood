@@ -28,6 +28,7 @@ fn gp_session_reach(m: VsModel, mut rt: verify.ReachTracker) {
     }
 }
 
+@tag("verify")
 test "session : le rejeu, l'expiration, la modification, la remise à zéro, le faux state et le code usé sont atteints" {
     let rt = verify.ReachTracker.new()
     let names = [

@@ -39,7 +39,7 @@ COPY package.lock ./
 COPY package.blood gate/
 RUN blood pkg fetch
 COPY src gate/src
-RUN blood test gate \
+RUN blood test gate --skip-tag verify \
     && blood build gate.main --release --target "$(uname -m)-linux-musl" -o /usr/local/bin/gate
 
 

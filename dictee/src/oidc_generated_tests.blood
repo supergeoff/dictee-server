@@ -4,6 +4,7 @@ namespace dictee
 /// La graine commune aux propriétés de ce fichier.
 const GP_OIDC_SEED: u64 = 20_270_102
 
+@tag("verify")
 test "gp : un jeton bearer n'est présenté que s'il expire dans 60 secondes au moins, quel que soit l'entier" {
     let rt = verify.ReachTracker.new()
     for name in ["accepté", "refusé", "borne basse"] { rt.expect(.Sometimes, name) }

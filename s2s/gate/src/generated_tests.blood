@@ -59,6 +59,7 @@ fn gg_media(sdp: str) -> u64 {
 
 const GG_OFFER: str = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=rtpmap:111 opus/48000/2\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:1\r\n"
 
+@tag("verify")
 test "gg : la réponse SDP a autant de sections média que l'offre" {
     provide { std.sys.Host } {
         let rt = verify.ReachTracker.new()
@@ -82,6 +83,7 @@ test "gg : la réponse SDP a autant de sections média que l'offre" {
     }
 }
 
+@tag("verify")
 test "gg : la réponse à une offre acceptée reste dans sa borne de taille (GAT-11)" {
     provide { std.sys.Host } {
         let rt = verify.ReachTracker.new()
@@ -106,6 +108,7 @@ test "gg : la réponse à une offre acceptée reste dans sa borne de taille (GAT
     }
 }
 
+@tag("verify")
 test "gg : une offre de formulaire abîmée est lue ou refusée sans arrêt" {
     let rt = verify.ReachTracker.new()
     for name in ["offre lue", "offre refusée"] { rt.expect(.Sometimes, name) }
@@ -129,6 +132,7 @@ test "gg : une offre de formulaire abîmée est lue ou refusée sans arrêt" {
     rt.assert_all()
 }
 
+@tag("verify")
 test "gg : sans la clé exacte, toute requête reçoit 401" {
     let rt = verify.ReachTracker.new()
     for name in ["refusée", "acceptée", "cible abîmée"] { rt.expect(.Sometimes, name) }
@@ -150,6 +154,7 @@ test "gg : sans la clé exacte, toute requête reçoit 401" {
     rt.assert_all()
 }
 
+@tag("verify")
 test "gg : seul un événement qui contient le type clear est pris pour un clear" {
     let rt = verify.ReachTracker.new()
     for name in ["clear", "autre", "zéros"] { rt.expect(.Sometimes, name) }
@@ -202,6 +207,7 @@ fn gg_frames(mut t: std.Tape) -> Vec<u8> {
     }
 }
 
+@tag("verify")
 test "gg : des trames abîmées sont relayées ou ferment les deux côtés sans arrêt" {
     provide { std.sys.Host } {
         let rt = verify.ReachTracker.new()

@@ -138,6 +138,7 @@ impl verify.Sut<PmState, PmAct> for PmSut {
     fn observe(sut: Self) -> PmState { sut.seen }
 }
 
+@tag("verify")
 test "la vraie Lane suit le modèle des parts" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let m = PmModel {}

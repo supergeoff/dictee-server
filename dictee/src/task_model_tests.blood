@@ -309,6 +309,7 @@ fn tm_proof(m: TmModel) -> verify.Proof<TmAct> {
     verify.spec<TmModel, TmState, TmAct>(m).try_explore(.{ name: "tache" }).verdict
 }
 
+@tag("verify")
 test "le modèle de la règle est prouvé avec deux longues, une courte et un flux" {
     let found = verify.spec<TmModel, TmState, TmAct>(tm_full(.None)).try_explore(.{ name: "tache" })
     match found.verdict {
@@ -362,6 +363,7 @@ impl verify.Temporal<TmState, TmAct, TmPred, TmLaw> for TmModel {
     }
 }
 
+@tag("verify")
 test "une tâche acceptée finit ou reste pour le redémarrage" {
     let m = TmModel { longs: 2, short: false, flux: true, crashes: 1, pannes: 1, bug: .None }
     let sp = verify.spec<TmModel, TmState, TmAct>(m)
@@ -373,6 +375,7 @@ test "une tâche acceptée finit ou reste pour le redémarrage" {
 
 // `try_liveness` ne compte que les cycles : un état bloqué, où plus rien n'avance, lui échappe. Tant que quelqu'un attend,
 // une étape garantie par l'équité doit donc rester possible.
+@tag("verify")
 test "une tâche acceptée n'est jamais bloquée" {
     let m = TmModel { longs: 2, short: false, flux: true, crashes: 1, pannes: 1, bug: .None }
     let found = verify.spec<TmModel, TmState, TmAct>(m).try_explore(.{ name: "bloque" })
@@ -389,6 +392,7 @@ test "une tâche acceptée n'est jamais bloquée" {
     assert waited
 }
 
+@tag("verify")
 test "sans retour de la base, une tâche acceptée peut attendre sans fin" {
     let m = TmModel { longs: 2, short: false, flux: true, crashes: 1, pannes: 1, bug: .None }
     let sp = verify.spec<TmModel, TmState, TmAct>(m)
@@ -406,6 +410,7 @@ fn tm_broken(bug: TmBug, name: str, op: str, what: str) -> verify.BreakVerdict {
     verify.breaks(name, tm_proof(tm_full(bug)), op: .Some(op.clone()), kind: .Some(verify.FailureKind.Custom(what.clone())))
 }
 
+@tag("verify")
 test "chaque règle a une variante fautive détectée" {
     verify.assert_all_break([
         tm_broken(.Overwrite, "la fin tardive réécrit la première", "premiere-fin", "reecrite"),
@@ -420,6 +425,7 @@ test "chaque règle a une variante fautive détectée" {
     ])
 }
 
+@tag("verify")
 test "un ménage qui oublie les tâches finies laisse l'audio après une annulation suivie d'un arrêt, en cinq actions" {
     match tm_proof(tm_full(.KeepFinished)) {
         verify.Proof.Violated { witness: .Trace { steps, .. }, .. } => {
@@ -449,6 +455,7 @@ fn tm_reach(mut rt: verify.ReachTracker, s: TmState, a: TmAct, n: TmState) {
     let _ = rt.sometimes("flux entre deux longues", a is .StreamStart && tm_final(s.a.status) && s.b.held == .Waiting)
 }
 
+@tag("verify")
 test "les situations importantes sont atteintes" {
     let m = tm_full(.None)
     let rt = verify.ReachTracker.new()

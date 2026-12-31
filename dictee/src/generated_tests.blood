@@ -107,6 +107,7 @@ fn gp_pieces(raw: [u8], size: u64) -> (str, u64, bool) {
     ("$out|${std.text.from_utf8_lossy(data)}", total, true)
 }
 
+@tag("verify")
 test "gp : un multipart abîmé est découpé ou refusé, sans rendre plus d'octets qu'il n'en a reçus" {
     let rt = verify.ReachTracker.new()
     for name in ["accepté", "refusé", "une partie finie"] { rt.expect(.Sometimes, name) }
@@ -122,6 +123,7 @@ test "gp : un multipart abîmé est découpé ou refusé, sans rendre plus d'oct
     rt.assert_all()
 }
 
+@tag("verify")
 test "gp : un formulaire qui commence par sa frontière se découpe pareil quelle que soit la taille des blocs" {
     let rt = verify.ReachTracker.new()
     for name in ["accepté", "refusé"] { rt.expect(.Sometimes, name) }
@@ -156,6 +158,7 @@ test "DÉFAUT : un préambule « \\rx » est accepté en un bloc et refusé si l
     assert gp_pieces(line, 100).2 && !gp_pieces(line, 2).2
 }
 
+@tag("verify")
 test "gp : la frontière, les champs de formulaire, les en-têtes et le décodage en pour cent" {
     provide { std.sys.Host } {
         let rt = verify.ReachTracker.new()
@@ -232,6 +235,7 @@ fn gp_frame(mut t: std.Tape) -> Vec<u8> {
     }
 }
 
+@tag("verify")
 test "gp : une trame ne consomme jamais plus que ce qui est reçu et son refus tient dans une trame de fermeture" {
     let rt = verify.ReachTracker.new()
     for name in ["trame", "refus", "incomplète", "trop grande", "au revoir", "pas d'au revoir"] {
@@ -272,6 +276,7 @@ test "gp : une trame ne consomme jamais plus que ce qui est reçu et son refus t
 
 // Cookies de session.
 
+@tag("verify")
 test "gp : seul un cookie signé par la bonne clé et non modifié rend des champs, qui sont ceux signés" {
     let rt = verify.ReachTracker.new()
     for name in ["relu", "autre clé", "modifié", "trop vieux", "daté du futur", "en-tête quelconque"] {
@@ -349,6 +354,7 @@ priv fn gp_utf16(text: str, big: bool, mark: bool) -> Vec<u8> {
     out
 }
 
+@tag("verify")
 test "gp : un JSON, un texte encodé ou un base64 quelconques sont lus ou refusés sans arrêt" {
     let rt = verify.ReachTracker.new()
     for name in ["JSON lu", "JSON refusé", "corps lu", "corps illisible", "base64 lu", "base64 refusé"] {
@@ -394,6 +400,7 @@ test "gp : un JSON, un texte encodé ou un base64 quelconques sont lus ou refus�
     rt.assert_all()
 }
 
+@tag("verify")
 test "gp : les paramètres de la voix acceptés ont une vitesse de 0,25 à 4 et un texte à dire" {
     let rt = verify.ReachTracker.new()
     for name in ["accepté", "refusé", "vitesse refusée"] { rt.expect(.Sometimes, name) }
@@ -435,6 +442,7 @@ fn gp_marks(text: str) -> str {
     out
 }
 
+@tag("verify")
 test "gp : les phrases ne sont jamais vides et ne perdent ni ne déplacent aucun caractère" {
     let rt = verify.ReachTracker.new()
     for name in ["plusieurs morceaux", "un seul morceau", "aucun morceau"] { rt.expect(.Sometimes, name) }
@@ -459,6 +467,7 @@ test "gp : les phrases ne sont jamais vides et ne perdent ni ne déplacent aucun
     rt.assert_all()
 }
 
+@tag("verify")
 test "gp : un Range quelconque donne 200, 206 ou 416, avec une plage qui est dans le mp3" {
     let rt = verify.ReachTracker.new()
     for name in ["200", "206", "416"] { rt.expect(.Sometimes, name) }
@@ -494,6 +503,7 @@ test "gp : un Range quelconque donne 200, 206 ou 416, avec une plage qui est dan
     rt.assert_all()
 }
 
+@tag("verify")
 test "gp : LOG-06 une valeur du client tient sur 64 caractères de l'alphabet permis" {
     let rt = verify.ReachTracker.new()
     for name in ["coupée", "vide", "remplacée"] { rt.expect(.Sometimes, name) }
@@ -519,6 +529,7 @@ test "gp : LOG-06 une valeur du client tient sur 64 caractères de l'alphabet pe
 
 const GP_UPDATE: str = "{\"type\":\"session.update\",\"session\":{\"type\":\"transcription\",\"audio\":{\"input\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":16000},\"transcription\":{\"model\":\"dictee\",\"language\":\"fr\",\"keywords\":[\"a\"],\"prompt\":\"b\"},\"turn_detection\":{\"type\":\"server_vad\",\"silence_duration_ms\":300}}}}}"
 
+@tag("verify")
 test "gp : les réglages d'un session.update abîmé sont refusés ou restent dans leurs bornes" {
     let rt = verify.ReachTracker.new()
     for name in ["accepté", "refusé"] { rt.expect(.Sometimes, name) }
@@ -543,6 +554,7 @@ test "gp : les réglages d'un session.update abîmé sont refusés ou restent da
 }
 
 // Chaque essai ouvre une vraie connexion : peu d'essais, beaucoup d'événements par essai.
+@tag("verify")
 test "gp : une connexion Realtime reçoit des événements abîmés et finit par sa ligne de journal" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
         let rt = verify.ReachTracker.new()
