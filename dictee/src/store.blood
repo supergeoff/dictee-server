@@ -37,6 +37,10 @@ create table if not exists settings (
     instructions text not null default '',
     voice text not null default ''
 );
+create table if not exists closed_sessions (
+    digest text primary key,
+    expires_at integer not null
+);
 """
 
 /// Les dates des tâches sont des secondes Unix entières. `owner` ne référence pas `users`, car le compte par défaut n'a
@@ -130,6 +134,9 @@ pub shareable service Accounts {
     /// Enregistre les réglages donnés ; ceux qui valent `None` gardent leur valeur.
     fn save_settings(user_id: i64, glossary: Option<str>, instructions: Option<str>, voice: Option<str>)
         fails { StoreError };
+    /// Retient l'empreinte d'une session déconnectée jusqu'à `expires_at`, et efface celles échues avant `now`.
+    fn close_session(digest: str, now: i64, expires_at: i64) fails { StoreError };
+    fn session_closed(digest: str) -> bool fails { StoreError };
 }
 
 /// Registre des tâches et de leurs morceaux. Une tâche finie garde sa première fin : rien ne la modifie ensuite. `now` et
@@ -252,6 +259,14 @@ on conflict (user_id) do update set
 glossary = coalesce(?2, glossary), instructions = coalesce(?3, instructions), voice = coalesce(?4, voice)
 returning user_id
 """, [.Int(user_id), maybe(glossary), maybe(instructions), maybe(voice)])?
+    }
+
+    fn close_session(digest: str, now: i64, expires_at: i64) fails { StoreError } {
+        lock.with { mut _held => keep_closed(path, digest, now, expires_at)? }
+    }
+
+    fn session_closed(digest: str) -> bool fails { StoreError } {
+        first_int(ask(lock, path, "select 1 from closed_sessions where digest = ?", [text(digest)])?) is .Some(_)
     }
 
     fn create(task: NewTask, now: i64) -> Task fails { StoreError } {
@@ -440,6 +455,22 @@ fn run(path: str, statement: str, params: Vec<bsqlite.OwnedVal>) -> bsqlite.RowS
 fn ask(lock: std.sync.Mutex<bool>, path: str, statement: str, params: Vec<bsqlite.OwnedVal>) -> bsqlite.RowSet
     needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     lock.with { mut _held => run(path, statement, params)? }
+}
+
+/// Efface les sessions échues et retient celle-ci, en une seule transaction.
+fn keep_closed(path: str, digest: str, now: i64, expires_at: i64) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    try {
+        let db = open_store(path)?
+        defer db.close()
+        db.transaction_immediate { mut tx =>
+            let _ = tx.exec_params("delete from closed_sessions where expires_at < ?", [.Int(now)])?
+            let _ = tx.exec_params(
+                "insert or ignore into closed_sessions (digest, expires_at) values (?, ?)", [text(digest), .Int(expires_at)],
+            )?
+        }?
+    } catch {
+        e => fail store_error(e),
+    }
 }
 
 /// Modifie une tâche si elle n'est pas finie, puis la rend telle qu'elle est ; `None` si elle n'existe pas.

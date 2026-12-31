@@ -275,7 +275,7 @@ enum VsToken { Good, BadNonce, NoIdToken }
 @derive(Eq, Hash, Copy)
 enum VsAct { Login, Back(bool, VsToken), Logout, Save, Replay, Age, Forge, PostDate, Reset }
 
-/// Les écarts à la règle. Le code n'en garde qu'un, `NoRevoke` ; les autres sont des variantes fautives.
+/// Les écarts à la règle : des variantes fautives, que le code ne suit pas.
 @derive(Eq, Copy)
 enum VsBug { None, NoNonce, Prolong, NoRevoke, StaleState, NoSignature, NoExpiry, NoSub, NoStateCheck }
 
@@ -288,8 +288,6 @@ struct VsModel {
     reset: bool = true
     logout: bool = true
     age: bool = true
-    /// Les règles sont vérifiées ; `conform` les désactive pour explorer en entier la variante du code.
-    safety: bool = true
 }
 
 fn vs_no_cookie() -> VsCookie {
@@ -448,8 +446,7 @@ impl verify.Model<VsState, VsAct> for VsModel {
     fn init(_m: Self, mut out: Vec<VsState>) { out.push(vs_blank()) }
     fn actions(m: Self, s: VsState, mut out: Vec<VsAct>) { vs_acts(m, s, mut out) }
     fn step(m: Self, s: VsState, a: VsAct) -> Option<VsState> { vs_next(m, s, a) }
-    fn check(m: Self, s: VsState, mut broken: Vec<verify.FailureId>) {
-        if !m.safety { return }
+    fn check(_m: Self, s: VsState, mut broken: Vec<verify.FailureId>) {
         let c = s.cur
         if s.seen != 0 && (c.forged || c.future || c.age >= 2) { vm_broke(mut broken, "cookie", "accepte") }
         if s.seen == 2 { vm_broke(mut broken, "remise", "autre-compte") }
@@ -530,12 +527,11 @@ test "session : chaque règle tenue par le code a une variante fautive détecté
         vs_broken(VsModel { bug: .NoNonce }, "un retour sans id_token passe", "nonce", "non-verifie"),
         vs_broken(VsModel { bug: .Prolong }, "un cookie réécrit est redaté", "duree", "depassee"),
         vs_broken(VsModel { bug: .StaleState }, "l'échéance du state est ignorée", "state", "echu"),
+        vs_broken(VsModel { bug: .NoRevoke }, "la déconnexion ne révoque pas les copies", "deconnexion", "session-vivante"),
     ])
 }
 
-// La déconnexion qui ne révoque pas les copies est la seule règle que le code ne tient pas. C'est une propriété des
-// sessions portées par un cookie signé sans registre côté serveur : c'est au mainteneur de trancher. Les trois autres
-// sont des fautes corrigées, gardées ici avec leur suite.
+// Ces quatre fautes sont corrigées dans le code, et gardées ici avec leur suite.
 test "session : chaque règle que le code a cassée a sa plus courte suite d'actions" {
     assert vs_trace(VsModel { bug: .NoNonce }) == "/login/retour-bon-state-sans-id-token"
     assert vs_trace(VsModel { bug: .Prolong }) == "/login/retour-bon-state-bon-nonce/dix-jours/login/dix-jours"

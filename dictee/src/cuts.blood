@@ -74,7 +74,8 @@ fn read_silences(mut child: std.sys.IoChild, mut scan: Scan, timeout_s: f64)
     }
 }
 
-/// Retient ce qu'une ligne dit d'un silence. Seules les lignes du filtre comptent ; une fin sans début est ignorée.
+/// Retient ce qu'une ligne dit d'un silence. Seules les lignes du filtre comptent ; une fin sans début est ignorée. Une
+/// borne illisible ou qui n'est pas finie abandonne le silence en cours.
 fn read_line(mut scan: Scan, line: str) {
     if !line.starts_with("[silencedetect @ ") { return }
     let close = line.find("]") ?? line.len() - 1
@@ -83,7 +84,12 @@ fn read_line(mut scan: Scan, line: str) {
     if !starts && !rest.starts_with(" silence_end: ") { return }
     let value: str = rest[(rest.find(": ") ?? 0) + 2..].clone()
     let number: str = value[0..value.find(" ") ?? value.len()].clone()
-    let .Ok(seconds) = try std.num.parse_f64(std.text.trim(number)) else { return }
+    let parsed: Option<f64> = try std.num.parse_f64(std.text.trim(number))
+    // `x - x` ne vaut zéro que pour un nombre fini.
+    let seconds = match parsed {
+        .Some(x) => if x - x == 0.0 { x } else { scan.open = .None; return },
+        .None => { scan.open = .None; return },
+    }
     if starts {
         scan.open = .Some(seconds)
     } else if scan.open is .Some(start) {

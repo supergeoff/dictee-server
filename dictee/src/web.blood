@@ -13,6 +13,9 @@ const MAX_FORM_BYTES: u64 = 256 * 1024
 /// Au-delà, joserfc et python-multipart refusent le formulaire.
 const MAX_FORM_FIELDS: u64 = 1000
 
+/// La marge ajoutée à la durée d'une session pour garder la trace de sa déconnexion.
+const CLOSED_MARGIN_SECONDS: i64 = 60
+
 /// La page charge htmx et son envoi partiel ; tout le reste vient de dictee ou est refusé.
 const CSP: str = "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; img-src 'self'; font-src 'self'; media-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 const LOGIN_FAILED: str = "La connexion avec le fournisseur d'identité a échoué."
@@ -130,7 +133,7 @@ fn route(mut c: Conn, r: Request, page: Page, settings: Settings, mut session: S
         .Callback => callback(r, settings, mut session)?,
         .Logout => {
             let _ = read_post(mut c, r, mut session)?
-            session.clear()
+            sign_out(mut session)?
             page_reply(200, message_page("Vous êtes déconnecté de dictee.", "/login", "Se connecter"))
         },
         .CreateKey => {
@@ -214,16 +217,38 @@ fn asset_reply(asset: Asset) -> Reply {
 /// Compte de la session, ou `None` sans session.
 ///
 /// La session porte le numéro du compte et le `sub` le fournisseur d'identité de la connexion. Si le compte n'existe plus, si son numéro
-/// appartient à un autre `sub` ou si la session ne dit pas le sien, elle est vidée et traitée comme absente.
+/// appartient à un autre `sub`, si la session ne dit pas le sien ou si elle a été déconnectée, elle est vidée et traitée
+/// comme absente.
 fn session_user(mut session: Session) -> Option<i64> needs { Accounts } fails { StoreError } {
     let user: i64 = match session.get("user_id") {
         .Some(.Int(id)) => id,
         _ => return .None,
     }
     let sub = session.text("sub")
-    if sub is .Some(claimed) && Accounts.user_sub(user)? is .Some(stored) && stored == claimed { return .Some(user) }
+    if sub is .Some(claimed) && Accounts.user_sub(user)? is .Some(stored) && stored == claimed {
+        let closed = match session.text("csrf") {
+            .Some(token) => Accounts.session_closed(session_digest(token))?,
+            .None => false,
+        }
+        if !closed { return .Some(user) }
+    }
     session.clear()
     .None
+}
+
+/// Le jeton anti-CSRF, propre à chaque connexion, désigne la session ; la base n'en garde que l'empreinte.
+fn session_digest(token: str) -> str {
+    sha256_hex(std.bytes.of_str(token))
+}
+
+/// Déconnecte la session et retient sa trace : une copie de son cookie est ensuite refusée. Une panne de la base reste
+/// une erreur, et la session n'est pas annoncée déconnectée.
+fn sign_out(mut session: Session) needs { Accounts, std.sys.Clock } fails { StoreError } {
+    if session.text("csrf") is .Some(token) {
+        let now = now_unix()
+        Accounts.close_session(session_digest(token), now, now + SESSION_SECONDS + CLOSED_MARGIN_SECONDS)?
+    }
+    session.clear()
 }
 
 /// Le compte et les champs textuels d'un `POST` : 403 sans session ou sans jeton anti-CSRF valide. Sans session, le corps
