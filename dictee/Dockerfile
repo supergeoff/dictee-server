@@ -36,6 +36,7 @@ RUN printf '%s\n' \
 COPY package.lock ./
 COPY package.blood dictee/
 RUN blood pkg fetch
+COPY assets dictee/assets
 COPY src dictee/src
 # Seul rejeu automatique avant la production : un test en échec arrête la construction.
 RUN blood test dictee --skip-tag verify \
