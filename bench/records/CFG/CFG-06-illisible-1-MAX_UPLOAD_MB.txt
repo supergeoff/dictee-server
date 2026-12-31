@@ -1,3 +1,0 @@
-$ dictee MAX_UPLOAD_MB=[beaucoup]
-sortie code 1, 0 octets sur la sortie standard
-configuration error: MAX_UPLOAD_MB must be a int, got 'beaucoup'

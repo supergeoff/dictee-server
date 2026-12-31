@@ -1,6 +1,0 @@
-> tools check-crispasr
-code 1
-sortie ÉCHEC GET /health (<durée> s) : status 'loading' au lieu de 'ok'
-> tools check-crispasr --only health
-code 1
-sortie ÉCHEC GET /health (<durée> s) : HTTP 503

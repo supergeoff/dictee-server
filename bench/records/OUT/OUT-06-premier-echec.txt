@@ -1,8 +1,0 @@
-> tools run --only voice
-code 1
-sortie OK GET /health (<durée> s) : 200
-sortie ÉCHEC Voix : WAV à 24000 Hz de plus d'une seconde (<durée> s) : synthèse wav : HTTP 503 {"detail": "erreur simulée, à ne jamais citer"}
-sortie INFO pic de mémoire sur tout le script : 
-sortie 1 contrôle(s) OK sur 2, arrêt au premier échec
-reçu dictee GET /health auth=[Bearer cle-du-env] type=[] 
-reçu dictee POST /v1/audio/speech auth=[Bearer cle-du-env] type=[application/json] {"input":"Bonjour, je teste la transcription de Nemotron et de Sortformer ce matin.","response_format":"wav","voice":"Lucien"}

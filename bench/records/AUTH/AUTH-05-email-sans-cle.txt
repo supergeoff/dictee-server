@@ -1,6 +1,0 @@
-> POST /v1/audio/speech [X-OpenWebUI-User-Email: anna@exemple.test] {"input": "Bonjour.", "response_format": "pcm"} [X-OpenWebUI-User-Email: anna@exemple.test]
-< 401
-< content-length: 178
-< content-type: application/json
-{"error":{"message":"You didn't provide an API key. Send it in the Authorization header as 'Bearer <key>'.","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}
-journal <date et heure> INFO dictee user=- route=speech model=- chars=- sentences=- voice=- format=- first_ms=- engine_ms=- status=401

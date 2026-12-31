@@ -1,5 +1,0 @@
-> POST /v1/audio/speech {"input": "Bonjour à tous. Et bienvenue.", "response_format": "opus"}
-< 200
-< content-type: audio/ogg
-< transfer-encoding: chunked
-(son codec_name=opus sample_rate=48000 channels=1 format_name=ogg durée=11 dixièmes)

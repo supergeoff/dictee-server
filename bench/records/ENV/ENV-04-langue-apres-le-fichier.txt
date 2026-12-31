@@ -1,6 +1,0 @@
-> POST /v1/audio/transcriptions {file=1200 ms, language=french}
-< 400
-< content-length: 172
-< content-type: application/json
-{"error":{"message":"Unsupported language 'french'. Send an ISO-639-1 code such as 'fr' or 'en', or 'auto'.","type":"invalid_request_error","param":"language","code":null}}
-dossier data/tasks : []

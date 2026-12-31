@@ -1,3 +1,0 @@
-$ dictee OIDC_ISSUER=[<absent>]
-sortie code 1, 0 octets sur la sortie standard
-configuration error: missing required environment variables: OIDC_ISSUER

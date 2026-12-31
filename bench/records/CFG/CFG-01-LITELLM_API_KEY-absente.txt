@@ -1,3 +1,0 @@
-$ dictee LITELLM_API_KEY=[<absent>]
-sortie code 1, 0 octets sur la sortie standard
-configuration error: missing required environment variables: LITELLM_API_KEY

@@ -1,5 +1,0 @@
-> POST /v1/audio/speech {"input": "?!", "response_format": "ogg", "speed": 9}
-< 400
-< content-length: 135
-< content-type: application/json
-{"error":{"message":"'input' must contain a letter or a digit.","type":"invalid_request_error","param":"input","code":"invalid_value"}}

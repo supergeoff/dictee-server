@@ -1,5 +1,0 @@
-> GET /v1/audio/transcriptions/<trn 1>
-< 200
-< content-length: 245
-< content-type: application/json
-{"id":"<trn 1>","object":"audio.transcription.task","status":"in_progress","model":"dictee-diarize","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":1000.0,"progress":0.5,"error":null,"output":null}

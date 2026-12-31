@@ -1,7 +1,0 @@
-> GET /v1/audio/transcriptions/<trn 1>
-< 200
-< content-length: 316
-< content-type: application/json
-{"id":"<trn 1>","object":"audio.transcription.task","status":"failed","model":"dictee","created_at":<instant>,"completed_at":<instant>,"expires_at":<instant>,"duration":100.0,"progress":0.0,"error":{"code":"server_error","message":"The server failed to process the request."},"output":null}
-journal <date et heure> INFO dictee task=<trn 1> user=1 mode=raw audio_s=100.0 chunks=- starts=1 retries=0 engine_ms=<durée> llm_ms=- status=failed error=server_error
-dossier après l'échec : absent

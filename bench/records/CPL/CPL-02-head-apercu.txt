@@ -1,6 +1,0 @@
-> HEAD /voice/preview
-< 401
-< cache-control: no-store
-< content-security-policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; font-src 'self'; media-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'
-< content-type: text/html; charset=utf-8
-< vary: Cookie

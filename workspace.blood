@@ -1,5 +1,5 @@
 Workspace {
-    members: ["dictee", "s2s/gate", "crispasr", "tools", "bench"]
+    members: ["dictee", "s2s/gate", "crispasr", "tools"]
     toolchain: "0.0.28"
     grants: [
         Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }

@@ -1,8 +1,0 @@
-> POST /v1/audio/transcriptions {model=dictee, file=essai.ogg 16887 octets}
-< 200
-< content-length: 34
-< content-type: application/json
-{"text":"Bonjour à tous. Salut."}
-reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 60844 octets, la conversion d'ffmpeg]
-journal <date et heure> INFO dictee task=<trn 1> user=1 mode=raw audio_s=1.9 chunks=1 starts=1 retries=0 engine_ms=<durée> llm_ms=- status=completed error=-
-journal <date et heure> INFO dictee user=1 route=transcriptions model=dictee mode=raw audio_s=1.9 engine_ms=- llm_ms=- decision=- mismatch=- status=200 task=<trn 1>

@@ -1,7 +1,0 @@
-> POST /v1/audio/transcriptions {model=dictee-diarize, response_format=text, file=essai.wav 32044 octets}
-< 200
-< content-length: 32
-< content-type: text/plain; charset=utf-8
-A : Bonjour à tous.
-
-B : Salut.

@@ -1,9 +1,0 @@
-> tools live-words
-code 2
-nomme --audio : true, --model : true
-> tools live-words --audio a.wav
-code 2
-nomme --audio : true, --model : true
-> tools live-words --model m
-code 2
-nomme --audio : true, --model : true

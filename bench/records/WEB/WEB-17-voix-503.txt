@@ -1,8 +1,0 @@
-> GET /voice/preview?voice=Lucien
-< 502
-< content-length: 126
-< content-type: application/json
-< vary: Cookie
-{"error":{"message":"The speech engine did not answer correctly.","type":"server_error","param":null,"code":"upstream_error"}}
-reçu tts GET /v1/audio/voices auth=[] type=[] 
-lignes de journal : 0

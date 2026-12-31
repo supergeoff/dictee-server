@@ -1,8 +1,0 @@
-> POST /v1/audio/transcriptions {background=true, file=1600 ms}
-< 200
-< content-length: 223
-< content-type: application/json
-{"id":"<trn 1>","object":"audio.transcription.task","status":"queued","model":"","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":1.6,"progress":0.0,"error":null,"output":null}
-dossier data/tasks : [<trn 1>, <trn 1>/audio.wav]
-journal <date et heure> INFO dictee task=<trn 1> user=1 mode=raw audio_s=1.6 chunks=1 starts=1 retries=0 engine_ms=<durée> llm_ms=- status=completed error=-
-dossier data/tasks : []

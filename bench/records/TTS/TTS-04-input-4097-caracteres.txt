@@ -1,7 +1,0 @@
-> POST /v1/audio/speech {input = é répété 4097 fois, response_format = pcm}
-< 400
-< content-length: 143
-< content-type: application/json
-{"error":{"message":"'input' is longer than 4096 characters.","type":"invalid_request_error","param":"input","code":"string_above_max_length"}}
-synthèses : 0
-journal <date et heure> INFO dictee user=1 route=speech model=- chars=4097 sentences=- voice=- format=- first_ms=- engine_ms=- status=400

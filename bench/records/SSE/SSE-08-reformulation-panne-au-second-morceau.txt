@@ -1,8 +1,0 @@
-> POST /v1/audio/transcriptions {stream=true, model=dictee-clean, file=essai.wav 1040044 octets}
-< 502
-< content-length: 126
-< content-type: application/json
-{"error":{"message":"The speech engine did not answer correctly.","type":"server_error","param":null,"code":"upstream_error"}}
-reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 360044 octets crc=4075203770]
-reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 360044 octets crc=4075203770]
-journal <date et heure> INFO dictee user=1 route=transcriptions model=dictee-clean mode=clean audio_s=32.5 engine_ms=<durée> llm_ms=- decision=- mismatch=- status=502 task=-

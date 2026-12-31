@@ -1,5 +1,0 @@
-> POST /v1/audio/transcriptions {response_format=verbose_json, timestamp_granularities[]=word, language=fr-FR, file=essai.wav 32044 octets}
-< 200
-< content-length: 251
-< content-type: application/json
-{"task":"transcribe","language":"fr","duration":1.0,"text":"Bonjour à tous. Salut.","words":[{"word":"Bonjour","start":0.0,"end":0.4},{"word":"à","start":0.5,"end":0.6},{"word":"tous.","start":0.6,"end":1.2},{"word":"Salut.","start":2.0,"end":2.5}]}

@@ -1,7 +1,0 @@
-> POST /v1/audio/transcriptions {stream=true, model=dictee-diarize, file=essai.wav 52844 octets}
-< 429
-< content-length: 128
-< content-type: application/json
-{"error":{"message":"The speech engine is busy, try again shortly.","type":"rate_limit_error","param":null,"code":"overloaded"}}
-reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="diarize" = true] [name="diarize_method" = sortformer] [name="file"; filename="audio.wav" audio/wav 52844 octets crc=3784015853]
-journal <date et heure> INFO dictee user=1 route=transcriptions model=dictee-diarize mode=diarize audio_s=1.6 engine_ms=<durée> llm_ms=- decision=- mismatch=0 status=429 task=-

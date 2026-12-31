@@ -1,7 +1,0 @@
-> POST /v1/audio/transcriptions {file=40000 ms}
-< 200
-< content-length: 34
-< content-type: application/json
-{"text":"Bonjour à tous. Salut."}
-reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 1280044 octets crc=3004424133]
-base coupes : '[]'

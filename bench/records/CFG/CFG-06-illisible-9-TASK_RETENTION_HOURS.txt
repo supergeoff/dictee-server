@@ -1,3 +1,0 @@
-$ dictee TASK_RETENTION_HOURS=[1h]
-sortie code 1, 0 octets sur la sortie standard
-configuration error: TASK_RETENTION_HOURS must be a float, got '1h'

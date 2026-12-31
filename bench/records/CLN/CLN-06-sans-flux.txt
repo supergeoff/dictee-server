@@ -1,6 +1,0 @@
-> POST /v1/audio/transcriptions {model=dictee-clean, response_format=text, file=2720 ms}
-< 200
-< content-length: 20
-< content-type: text/plain; charset=utf-8
-un deux trois quatre
-journal <date et heure> INFO dictee task=<trn 1> user=2 mode=clean audio_s=2.7 chunks=1 starts=1 retries=0 engine_ms=<durée> llm_ms=<durée> status=completed error=-

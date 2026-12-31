@@ -1,2 +1,0 @@
-$ dictee STT_ENGINE=[  ] MAX_UPLOAD_MB=[] TTS_MAX_CONCURRENT=[ ] DIAR_METHOD=[]
-démarre

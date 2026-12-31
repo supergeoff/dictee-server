@@ -1,6 +1,0 @@
-> POST /v1/audio/speech {"model": "gpt-4o-mini-tts", "input": "Bonjour, « Anna » <ici> & là.", "voice": "john", "speed": 1.5, "response_format": "pcm"}
-< 200
-< content-type: audio/pcm
-< transfer-encoding: chunked
-(pcm, 8 dixièmes de seconde)
-reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"Bonjour, « Anna » <ici> & là.","voice":"John","response_format":"pcm"}

@@ -1,9 +1,0 @@
-> tools probe
-code 1
-erreur ECHEC : les variables LITELLM_URL et LITELLM_KEY doivent être définies.
-> tools probe
-code 1
-erreur ECHEC : les variables LITELLM_URL et LITELLM_KEY doivent être définies.
-> tools probe
-code 1
-erreur ECHEC : les variables LITELLM_URL et LITELLM_KEY doivent être définies.

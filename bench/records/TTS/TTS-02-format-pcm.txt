@@ -1,5 +1,0 @@
-> POST /v1/audio/speech {"input": "Bonjour à tous. Et bienvenue.", "response_format": "pcm"}
-< 200
-< content-type: audio/pcm
-< transfer-encoding: chunked
-(pcm, 11 dixièmes de seconde)

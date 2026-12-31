@@ -1,5 +1,0 @@
-> POST /v1/audio/transcriptions {99 champs, puis le fichier}
-< 200
-< content-length: 34
-< content-type: application/json
-{"text":"Bonjour à tous. Salut."}

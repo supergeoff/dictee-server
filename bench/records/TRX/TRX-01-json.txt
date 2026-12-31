@@ -1,8 +1,0 @@
-> POST /v1/audio/transcriptions {model=cohere-transcribe, file=essai.wav 96044 octets}
-< 200
-< content-length: 34
-< content-type: application/json
-{"text":"Bonjour à tous. Salut."}
-reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 96044 octets crc=499379598]
-journal <date et heure> INFO dictee task=<trn 1> user=1 mode=raw audio_s=3.0 chunks=1 starts=1 retries=0 engine_ms=<durée> llm_ms=- status=completed error=-
-journal <date et heure> INFO dictee user=1 route=transcriptions model=cohere-transcribe mode=raw audio_s=3.0 engine_ms=- llm_ms=- decision=- mismatch=- status=200 task=<trn 1>

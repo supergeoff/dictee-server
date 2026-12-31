@@ -1,16 +1,0 @@
-> WS /v1/realtime?intent=transcription
-< 101
-« {"type":"session.created","event_id":"event_1","session":{"id":"<sess 1>","object":"realtime.transcription_session","type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"dictee","language":null},"turn_detection":null}}}}
-» {"type":"input_audio_buffer.commit","event_id":"evt_client_1"}
-« {"type":"error","event_id":"event_2","error":{"type":"invalid_request_error","code":"input_audio_buffer_commit_empty","message":"The audio buffer is empty: append audio before committing.","param":null,"event_id":"evt_client_1"}}
-» {"type":"input_audio_buffer.commit","event_id":""}
-« {"type":"error","event_id":"event_3","error":{"type":"invalid_request_error","code":"input_audio_buffer_commit_empty","message":"The audio buffer is empty: append audio before committing.","param":null,"event_id":""}}
-» {"type":"input_audio_buffer.commit","event_id":"<é>&\u2028"}
-« {"type":"error","event_id":"event_4","error":{"type":"invalid_request_error","code":"input_audio_buffer_commit_empty","message":"The audio buffer is empty: append audio before committing.","param":null,"event_id":"<é>& "}}
-» {"type":"input_audio_buffer.commit","event_id":12}
-« {"type":"error","event_id":"event_5","error":{"type":"invalid_request_error","code":"input_audio_buffer_commit_empty","message":"The audio buffer is empty: append audio before committing.","param":null,"event_id":null}}
-» {"type":"input_audio_buffer.commit","event_id":null}
-« {"type":"error","event_id":"event_6","error":{"type":"invalid_request_error","code":"input_audio_buffer_commit_empty","message":"The audio buffer is empty: append audio before committing.","param":null,"event_id":null}}
-» {"type":"input_audio_buffer.commit","event_id":["a"]}
-« {"type":"error","event_id":"event_7","error":{"type":"invalid_request_error","code":"input_audio_buffer_commit_empty","message":"The audio buffer is empty: append audio before committing.","param":null,"event_id":null}}
-journal <date et heure> INFO dictee route=realtime user=default audio_s=0.0 turns=0 status=closed

@@ -1,3 +1,0 @@
-$ dictee TTS_ENGINE=[OpenAI]
-sortie code 1, 0 octets sur la sortie standard
-configuration error: TTS_ENGINE must be one of openai, got 'OpenAI'

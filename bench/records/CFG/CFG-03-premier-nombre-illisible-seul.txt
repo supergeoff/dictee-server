@@ -1,3 +1,0 @@
-$ dictee MAX_UPLOAD_MB=[x] LIVE_THREADS=[y] TTS_MAX_CONCURRENT=[0]
-sortie code 1, 0 octets sur la sortie standard
-configuration error: LIVE_THREADS must be a int, got 'y'

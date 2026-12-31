@@ -1,6 +1,0 @@
-> POST /v1/audio/transcriptions {prompt=Zorglub, Kubernetes, response_format=verbose_json, timestamp_granularities[]=word, file=3500 ms}
-< 200
-< content-length: 149
-< content-type: application/json
-{"task":"transcribe","language":"und","duration":3.5,"text":"Nemotron et la passerelle","words":[{"word":"némo tron et light LLM","start":1.0,"end":1.5}]}
-reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 112044 octets crc=2587635795]

@@ -1,6 +1,0 @@
-> WS /v1/realtime?intent=transcription
-< 101
-« {"type":"session.created","event_id":"event_1","session":{"id":"<sess 1>","object":"realtime.transcription_session","type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"dictee","language":null},"turn_detection":null}}}}
-» {input_audio_buffer.append, 24000 octets nuls}
-journal <date et heure> WARNING dictee live transcription read stopped error=ValueError
-journal <date et heure> INFO dictee route=realtime user=1 audio_s=0.5 turns=0 status=upstream_error

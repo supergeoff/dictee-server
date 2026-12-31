@@ -1,8 +1,0 @@
-> POST /v1/audio/transcriptions {file=4200 ms}
-< 200
-< content-length: 13
-< content-type: application/json
-{"text":"un"}
-reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 134444 octets crc=3843190827]
-reçu asr GET /health auth=[] type=[] 
-reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 134444 octets crc=3843190827]

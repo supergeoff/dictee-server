@@ -1,6 +1,0 @@
-> POST /v1/audio/transcriptions {file=z.wav}
-< 422
-< content-length: 126
-< content-type: application/json
-{"error":{"message":"The audio file could not be read.","type":"invalid_request_error","param":"file","code":"invalid_audio"}}
-dossier data/tasks : []

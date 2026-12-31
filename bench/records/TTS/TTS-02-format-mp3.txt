@@ -1,5 +1,0 @@
-> POST /v1/audio/speech {"input": "Bonjour à tous. Et bienvenue.", "response_format": "mp3"}
-< 200
-< content-type: audio/mpeg
-< transfer-encoding: chunked
-(son codec_name=mp3 sample_rate=24000 channels=1 format_name=mp3 durée=12 dixièmes)

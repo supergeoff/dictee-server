@@ -1,5 +1,0 @@
-> POST /v1/audio/transcriptions {model=dictee-diarize, response_format=json, file=essai.wav 32044 octets}
-< 200
-< content-length: 11
-< content-type: application/json
-{"text":""}

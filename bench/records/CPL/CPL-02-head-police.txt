@@ -1,5 +1,0 @@
-> HEAD /fonts/Figtree-Variable.ttf
-< 200
-< cache-control: public, max-age=86400
-< content-length: 62712
-< content-type: font/ttf

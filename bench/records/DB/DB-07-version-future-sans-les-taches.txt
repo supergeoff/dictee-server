@@ -1,6 +1,0 @@
-programme arrêté : true
-base user_version : 7
-base table : api_keys
-base table : closed_sessions
-base table : settings
-base table : users

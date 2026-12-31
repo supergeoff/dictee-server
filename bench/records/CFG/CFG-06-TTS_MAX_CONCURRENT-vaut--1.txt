@@ -1,3 +1,0 @@
-$ dictee TTS_MAX_CONCURRENT=[-1]
-sortie code 1, 0 octets sur la sortie standard
-configuration error: TTS_MAX_CONCURRENT must be at least 1, got -1

@@ -1,4 +1,0 @@
-> POST /keys compte 1 {label=Date}
-< 200
-base forme : <date et heure>+00:00
-base longueur et fuseau : 25 +00:00 récente=1

@@ -1,9 +1,0 @@
-son : 50010 ms, plages : 26500-27500ms@0 32500-33500ms@0
-> POST /v1/audio/transcriptions {background=true, file=50010 ms}
-< 200
-< content-length: 225
-< content-type: application/json
-{"id":"<trn 1>","object":"audio.transcription.task","status":"queued","model":"","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":50.01,"progress":0.0,"error":null,"output":null}
-reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 864044 octets crc=463037418]
-reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 736364 octets crc=1676085524]
-base coupes : '[27.0]'

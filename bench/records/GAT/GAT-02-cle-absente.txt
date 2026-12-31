@@ -1,3 +1,0 @@
-> lancement du relais avec «  »
-code 1
-erreur CONVERSATION_GATE_KEY est requise et ne doit pas être vide : le relais refuse de démarrer.

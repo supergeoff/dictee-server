@@ -1,9 +1,0 @@
-> POST /v1/audio/transcriptions {background=TRUE, file=essai.wav 48684 octets}
-< 200
-< content-length: 224
-< content-type: application/json
-{"id":"<trn 1>","object":"audio.transcription.task","status":"queued","model":"","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":1.52,"progress":0.0,"error":null,"output":null}
-journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=1.5 engine_ms=- llm_ms=- decision=- mismatch=- status=200 task=<trn 1>
-reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 48684 octets crc=3735245895]
-journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=1.5 engine_ms=- llm_ms=- decision=- mismatch=- status=200 task=<trn 1>
-journal <date et heure> INFO dictee task=<trn 1> user=1 mode=raw audio_s=1.5 chunks=1 starts=1 retries=0 engine_ms=<durée> llm_ms=- status=completed error=-

@@ -1,5 +1,0 @@
-> POST /v1/audio/transcriptions {model=dictee, file=1000 ms}
-< 200
-< content-length: 36
-< content-type: application/json
-{"text":"un Autre essai assez long"}

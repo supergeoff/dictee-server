@@ -1,5 +1,0 @@
-> POST /v1/audio/speech {"input": "Bonjour à tous. Et bienvenue.", "response_format": "aac"}
-< 200
-< content-type: audio/aac
-< transfer-encoding: chunked
-(son codec_name=aac sample_rate=24000 channels=1 format_name=aac durée=12 dixièmes)

@@ -1,6 +1,0 @@
-> POST /v1/audio/transcriptions {model=dictee}
-< 400
-< content-length: 141
-< content-type: application/json
-{"error":{"message":"Missing required parameter: 'file'.","type":"invalid_request_error","param":"file","code":"missing_required_parameter"}}
-journal <date et heure> INFO dictee user=1 route=transcriptions model=dictee mode=raw audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=400 task=-

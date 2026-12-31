@@ -1,3 +1,0 @@
-$ dictee OPENWEBUI_SERVICE_KEY=[<absent>]
-sortie code 1, 0 octets sur la sortie standard
-configuration error: missing required environment variables: OPENWEBUI_SERVICE_KEY

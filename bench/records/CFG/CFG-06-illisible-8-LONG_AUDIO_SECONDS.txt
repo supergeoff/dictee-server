@@ -1,3 +1,0 @@
-$ dictee LONG_AUDIO_SECONDS=[dix]
-sortie code 1, 0 octets sur la sortie standard
-configuration error: LONG_AUDIO_SECONDS must be a float, got 'dix'

@@ -1,8 +1,0 @@
-> POST /v1/audio/speech {"input": "Pi vaut 3.14 sur example.org, v1.2.3 aussi. Fin.", "response_format": "pcm"}
-< 200
-< content-type: audio/pcm
-< transfer-encoding: chunked
-(pcm, 19 dixièmes de seconde)
-reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"Pi vaut 3.14 sur example.org, v1.2.3 aussi.","voice":"Sofia","response_format":"pcm"}
-reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"Fin.","voice":"Sofia","response_format":"pcm"}
-journal <date et heure> INFO dictee user=1 route=speech model=- chars=48 sentences=2 voice=Sofia format=pcm first_ms=<durée> engine_ms=<durée> status=200

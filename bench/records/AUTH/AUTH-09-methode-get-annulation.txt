@@ -1,6 +1,0 @@
-> GET /v1/audio/transcriptions/trn_x/cancel
-< 405
-< allow: POST
-< content-length: 98
-< content-type: application/json
-{"error":{"message":"Method Not Allowed","type":"invalid_request_error","param":null,"code":null}}

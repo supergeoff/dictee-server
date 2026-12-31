@@ -1,3 +1,0 @@
-> POST /v1/audio/transcriptions, 50000 octets sur 500000, puis le client part
-journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=499 task=-
-dossier data/tasks : []

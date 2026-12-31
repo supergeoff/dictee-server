@@ -1,5 +1,0 @@
-> POST /v1/audio/speech {"input": " \n\t\u00a0 "}
-< 400
-< content-length: 119
-< content-type: application/json
-{"error":{"message":"'input' must not be empty.","type":"invalid_request_error","param":"input","code":"empty_string"}}

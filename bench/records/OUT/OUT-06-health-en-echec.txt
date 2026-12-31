@@ -1,6 +1,0 @@
-> tools run --only voice
-code 1
-sortie ÉCHEC GET /health (<durée> s) : HTTP 503
-sortie INFO pic de mémoire sur tout le script : 
-sortie 0 contrôle(s) OK sur 1, arrêt au premier échec
-reçu dictee GET /health auth=[Bearer cle-du-env] type=[] 

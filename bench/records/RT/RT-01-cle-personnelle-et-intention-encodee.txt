@@ -1,5 +1,0 @@
-> WS /v1/realtime?intent=transcr%69ption
-< 101
-(clé d'Anna)
-« {"type":"session.created","event_id":"event_1","session":{"id":"<sess 1>","object":"realtime.transcription_session","type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"dictee","language":null},"turn_detection":null}}}}
-journal <date et heure> INFO dictee route=realtime user=1 audio_s=0.0 turns=0 status=closed

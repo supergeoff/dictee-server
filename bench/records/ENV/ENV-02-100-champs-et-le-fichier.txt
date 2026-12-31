@@ -1,5 +1,0 @@
-> POST /v1/audio/transcriptions {100 champs, puis le fichier}
-< 400
-< content-length: 108
-< content-type: application/json
-{"error":{"message":"The form has too many parts.","type":"invalid_request_error","param":null,"code":null}}

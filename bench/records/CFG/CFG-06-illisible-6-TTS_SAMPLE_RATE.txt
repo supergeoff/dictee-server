@@ -1,3 +1,0 @@
-$ dictee TTS_SAMPLE_RATE=[24000.0]
-sortie code 1, 0 octets sur la sortie standard
-configuration error: TTS_SAMPLE_RATE must be a int, got '24000.0'

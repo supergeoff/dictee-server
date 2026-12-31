@@ -1,8 +1,0 @@
-> GET /voice/preview?voice=Lucien
-< 429
-< content-length: 128
-< content-type: application/json
-< vary: Cookie
-{"error":{"message":"The speech engine is busy, try again shortly.","type":"rate_limit_error","param":null,"code":"overloaded"}}
-reçu tts GET /v1/audio/voices auth=[] type=[] 
-lignes de journal : 0

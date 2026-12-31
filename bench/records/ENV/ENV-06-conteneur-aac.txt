@@ -1,7 +1,0 @@
-fichier fabriqué : true
-> POST /v1/audio/transcriptions {file=a.aac}
-< 200
-< content-length: 23
-< content-type: text/plain; charset=utf-8
-Bonjour à tous. Salut.
-reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 34860 octets crc=1616623627]

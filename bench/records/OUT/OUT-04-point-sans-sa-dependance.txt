@@ -1,6 +1,0 @@
-> tools compat --points 3,4 --skip-gate
-code 1
-sortie audio d'entrée : 'Bonjour, peux-tu me dire quelle heure il est à Tokyo ?', 2.00 s à 24000 Hz, puis 1.5 s de silence, morceaux de 50 ms
-sortie FAIL 3 : audio français transcrit, aucune réponse seule : non joué, le point 2 a échoué ou n'a pas tourné
-sortie FAIL 4 : response.create donne de l'audio PCM 24 kHz : non joué, le point 2 a échoué ou n'a pas tourné
-sortie RESULTAT : échec des points 3, 4

@@ -1,7 +1,0 @@
-> POST /v1/audio/transcriptions {background=true, model=dictee-clean, file=3000 ms}
-< 200
-< content-length: 235
-< content-type: application/json
-{"id":"<trn 1>","object":"audio.transcription.task","status":"queued","model":"dictee-clean","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":3.0,"progress":0.0,"error":null,"output":null}
-journal <date et heure> INFO dictee user=2 route=transcriptions model=dictee-clean mode=clean audio_s=3.0 engine_ms=- llm_ms=- decision=- mismatch=- status=200 task=<trn 1>
-journal <date et heure> INFO dictee task=<trn 1> user=2 mode=clean audio_s=3.0 chunks=1 starts=1 retries=0 engine_ms=<durée> llm_ms=<durée> status=completed error=-

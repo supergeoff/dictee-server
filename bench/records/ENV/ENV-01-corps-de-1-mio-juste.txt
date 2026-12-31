@@ -1,5 +1,0 @@
-> POST /v1/audio/transcriptions (formulaire de 1048576 octets)
-< 200
-< content-length: 34
-< content-type: application/json
-{"text":"Bonjour à tous. Salut."}

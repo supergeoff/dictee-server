@@ -1,8 +1,0 @@
-> POST /v1/audio/transcriptions {background=true, file=61000 ms}
-< 200
-< content-length: 224
-< content-type: application/json
-{"id":"<trn 1>","object":"audio.transcription.task","status":"queued","model":"","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":61.0,"progress":0.0,"error":null,"output":null}
-base morceau : 0 0.0 30.0 un [{"end":1.5,"speaker":null,"start":1.0,"text":"un"}]
-base morceau : 1 30.0 61.0 deux [{"end":31.5,"speaker":null,"start":31.0,"text":"deux"}]
-base coupes : '[30.0]'

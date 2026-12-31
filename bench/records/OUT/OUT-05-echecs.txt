@@ -1,9 +1,0 @@
-> tools probe
-code 1
-sortie ECHEC : appel speech en pcm : HTTP
-> tools probe
-code 1
-sortie ECHEC : appel speech en pcm : aucun octet reçu.
-> tools probe
-code 1
-erreur ECHEC : construction du wav : nombre d'octets impair pour du PCM 16 bits

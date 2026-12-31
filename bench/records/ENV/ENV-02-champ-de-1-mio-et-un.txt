@@ -1,6 +1,0 @@
-> POST /v1/audio/transcriptions {model=dictee, autre=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa… (1048577 octets), file=1577 ms}
-< 400
-< content-length: 106
-< content-type: application/json
-{"error":{"message":"A form field is too large.","type":"invalid_request_error","param":null,"code":null}}
-dossier data/tasks : []

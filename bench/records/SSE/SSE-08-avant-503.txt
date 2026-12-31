@@ -1,7 +1,0 @@
-> POST /v1/audio/transcriptions {stream=true, file=essai.wav 51884 octets}
-< 502
-< content-length: 126
-< content-type: application/json
-{"error":{"message":"The speech engine did not answer correctly.","type":"server_error","param":null,"code":"upstream_error"}}
-reçu asr POST /v1/audio/transcriptions auth=[Bearer cle-crispasr-du-banc] type=[multipart/form-data] [name="response_format" = verbose_json] [name="timestamp_granularities[]" = word] [name="language" = auto] [name="file"; filename="audio.wav" audio/wav 51884 octets crc=49673841]
-journal <date et heure> INFO dictee user=1 route=transcriptions model=- mode=raw audio_s=1.6 engine_ms=<durée> llm_ms=- decision=- mismatch=0 status=502 task=-

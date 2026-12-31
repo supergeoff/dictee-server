@@ -1,6 +1,0 @@
-> WS /v1/realtime [avec la clé]
-< 101
-» texte coupe-net
-« fermeture 1011 
-reçu amont GET /v1/realtime host=conversation:8765
-reçu amont texte coupe-net

@@ -1,5 +1,0 @@
-> POST /v1/audio/transcriptions sans clé, Content-Length 900000000, corps non envoyé
-< 401
-< content-length: 178
-< content-type: application/json
-{"error":{"message":"You didn't provide an API key. Send it in the Authorization header as 'Bearer <key>'.","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}

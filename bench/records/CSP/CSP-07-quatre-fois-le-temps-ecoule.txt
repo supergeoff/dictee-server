@@ -1,6 +1,0 @@
-> POST /v1/audio/transcriptions {model=dictee-diarize, background=true, file=400000 ms}
-< 200
-< content-length: 239
-< content-type: application/json
-{"id":"<trn 1>","object":"audio.transcription.task","status":"queued","model":"dictee-diarize","created_at":<instant>,"completed_at":null,"expires_at":null,"duration":400.0,"progress":0.0,"error":null,"output":null}
-base avancement : 0.05

@@ -1,4 +1,0 @@
-> WS /v1/realtime?intent=transcription
-< 101
-« {"type":"error","event_id":"event_1","error":{"type":"invalid_request_error","code":"invalid_api_key","message":"You didn't provide an API key. Send it in the Authorization header as 'Bearer <key>'.","param":null,"event_id":null}}
-« fermeture 1008 

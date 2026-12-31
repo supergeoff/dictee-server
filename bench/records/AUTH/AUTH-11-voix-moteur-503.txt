@@ -1,5 +1,0 @@
-> POST /v1/audio/speech {"input": "Bonjour."}
-< 502
-< content-length: 126
-< content-type: application/json
-{"error":{"message":"The speech engine did not answer correctly.","type":"server_error","param":null,"code":"upstream_error"}}

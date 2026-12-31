@@ -1,4 +1,0 @@
-> HEAD /v1/audio/transcriptions/trn_x
-< 404
-< content-length: 131
-< content-type: application/json

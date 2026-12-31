@@ -1,5 +1,0 @@
-> GET /inconnu
-< 404
-< content-length: 89
-< content-type: application/json
-{"error":{"message":"Not Found","type":"invalid_request_error","param":null,"code":null}}

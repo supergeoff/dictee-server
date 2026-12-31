@@ -1,5 +1,0 @@
-> POST /v1/audio/transcriptions {model=dictee-diarize, response_format=diarized_json, file=essai.wav 32044 octets}
-< 200
-< content-length: 274
-< content-type: application/json
-{"task":"transcribe","duration":1.0,"text":"w0 w1 w2 w3 w4","segments":[{"type":"transcript.text.segment","id":"seg_0","start":0.0,"end":4.0,"speaker":"A","text":"w0 w1 w2 w3"},{"type":"transcript.text.segment","id":"seg_1","start":4.0,"end":5.0,"speaker":"B","text":"w4"}]}

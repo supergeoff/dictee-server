@@ -1,6 +1,0 @@
-> POST /v1/audio/speech {"input": "Une phrase assez longue pour mesurer la vitesse.", "response_format": "wav", "speed": 0.25}
-< 200
-< content-type: audio/wav
-< transfer-encoding: chunked
-(son codec_name=pcm_s16le sample_rate=24000 channels=1 format_name=wav durée=76 dixièmes)
-reçu tts POST /v1/audio/speech auth=[] type=[application/json] {"model":"tts-1","input":"Une phrase assez longue pour mesurer la vitesse.","voice":"Sofia","response_format":"pcm"}

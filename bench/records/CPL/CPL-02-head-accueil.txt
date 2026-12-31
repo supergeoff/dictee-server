@@ -1,5 +1,0 @@
-> HEAD /
-< 302
-< content-length: 0
-< location: /login
-< vary: Cookie
