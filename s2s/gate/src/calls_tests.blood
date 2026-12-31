@@ -41,3 +41,39 @@ test "un en-tête de partie démesuré est refusé aussitôt (GAT-11)" {
     let body = "--l\r\nContent-Disposition: form-data; name=\"sdp\"$long\r\n\r\nm=audio\r\n--l--\r\n"
     assert offer_of("multipart/form-data; boundary=l", std.bytes.of_str(body)) is .None
 }
+
+/// Sert la première connexion reçue.
+fn serve_one(listener: std.os.Fd, ids: std.sync.Atomic<u64>) needs { Network } {
+    let .Ok(accepted) = move try std.sys.Net.accept(listener) else { return }
+    converse(accepted, "k", ids)
+    std.sys.Net.close_quiet(move accepted)
+}
+
+/// Envoie cette offre à la vraie route des appels et rend la réponse entière.
+fn post_offer(listener: std.os.Fd, offer: str) -> str needs { Network, std.tasks.Tasks } {
+    let port: u16 = std.sys.Net.local_port(listener) ?? 0
+    let opened: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+    let .Some(fd) = move opened else { return "" }
+    defer std.sys.Net.close_quiet(move fd)
+    let body = "sdp=$offer"
+    let answer = std.bytes.Bytes.new()
+    scope {
+        let ids: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        let server = fork { serve_one(listener, ids) }
+        assert send(fd, "POST $CALLS_PATH HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer k\r\ncontent-type: application/x-www-form-urlencoded\r\ncontent-length: ${body.len()}\r\n\r\n$body")
+        assert (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        while receive(fd, mut answer, deadline) {}
+        std.tasks.Task.join_ok(move server)
+    }
+    std.text.from_utf8_lossy(answer)
+}
+
+test "une offre de 64 sections reçoit une réponse, une offre de 65 sections reçoit 400 (GAT-11)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        assert post_offer(listener, "m=audio\n".repeat(64)).starts_with("HTTP/1.1 200 ")
+        assert post_offer(listener, "m=audio\n".repeat(65)).starts_with("HTTP/1.1 400 ")
+    }
+}

@@ -9,6 +9,8 @@ const SHORT_TASK_SHARE: u64 = 20
 const THREADS_PER_TASK: u64 = 3
 const OWN_THREADS: u64 = 12
 const WHOLE: u64 = 254
+/// Le plus petit plafond où la somme des parts tient : sous lui, leurs minimums le dépassent.
+pub const MIN_CARRIERS: u64 = 44
 
 /// Ce que prend une connexion de dictée en direct, puis chaque session du moteur qu'elle ouvre.
 pub const LIVE_THREADS: u64 = 2
@@ -26,6 +28,12 @@ pub fn request_workers() -> u64 needs { std.tasks.Tasks } {
 /// Le nombre de tâches courtes qui tournent en même temps.
 pub fn short_task_workers() -> u64 needs { std.tasks.Tasks } {
     std.num.max(share(SHORT_TASK_SHARE), 1)
+}
+
+/// Le plafond des fils, s'il est trop petit pour les parts.
+pub fn too_few_carriers() -> Option<u64> needs { std.tasks.Tasks } {
+    let limit = std.tasks.Tasks.carrier_limit()
+    if limit < MIN_CARRIERS { .Some(limit) } else { .None }
 }
 
 fn share(part: u64) -> u64 needs { std.tasks.Tasks } {

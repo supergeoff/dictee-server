@@ -138,9 +138,10 @@ fn by_chunks(task: Task, settings: Settings, tuning: Tuning, stats: std.sync.Mut
         let (start, end) = bounds[index]
         if !done.contains(index.to_i64()) {
             let chunk = transcribe_one(task, index, start, end, settings, tuning, stats)?
-            Tasks.save_chunk(task.id, chunk.clone())?
+            // Le morceau écrit ne sert qu'à la reprise : une base en panne ne doit pas perdre le résultat en cours.
+            let _ = try Tasks.save_chunk(task.id, chunk.clone())
             done.insert(chunk.idx, move chunk)
-            Tasks.set_progress(task.id, done.len().to_f64() / count.to_f64())?
+            let _ = try Tasks.set_progress(task.id, done.len().to_f64() / count.to_f64())
         }
         let .Some(chunk) = done.lookup(index.to_i64()) else { continue }
         let text = py_strip(chunk.text)

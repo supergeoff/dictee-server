@@ -1,0 +1,279 @@
+/// Le modèle des parts de fils : la règle, pas le code. Il est exploré en entier, puis cassé à dessein.
+///
+/// Trois demandeurs et deux parts de deux fils. Le demandeur `0` est une requête simple (un fil de la part `0`), le `1`
+/// un flux (les deux fils de la part `0`) et le `2` une requête simple de la part `1`. Un demandeur rend ce qu'il a pris
+/// puis peut redemander. `free0` et `free1` sont les fils libres. La règle attend d'un client parti ou annulé qu'il ne
+/// prenne rien.
+namespace dictee
+
+@derive(Eq, Hash, Copy)
+enum PmPhase { Idle, Waiting, Holding }
+
+@derive(Eq, Hash, Copy)
+struct PmState { a: PmPhase, b: PmPhase, c: PmPhase, free0: u8, free1: u8 }
+
+@derive(Eq, Hash, Copy)
+enum PmAct { Ask(u8), Get(u8), Leave(u8), Cancel(u8), Release(u8) }
+
+@derive(Eq, Copy)
+enum PmBug { None, DoubleGive, LeakOnLeave, LeakOnCancel, Forgotten, NoCheck, SharedLane }
+
+@derive(Copy)
+struct PmModel {
+    bug: PmBug = .None
+    /// La capacité de chaque part.
+    cap: u8 = 2
+    /// Les fils que prend chaque demandeur, et sa part.
+    n0: u8 = 1
+    n1: u8 = 2
+    n2: u8 = 1
+    lane2: u8 = 1
+    /// Un demandeur qui attend le plus de fils passe avant les autres de sa part.
+    ordered: bool = false
+    safety: bool = true
+}
+
+fn pm_phase(s: PmState, i: u8) -> PmPhase { if i == 0 { s.a } else if i == 1 { s.b } else { s.c } }
+
+fn pm_count(m: PmModel, i: u8) -> u8 { if i == 0 { m.n0 } else if i == 1 { m.n1 } else { m.n2 } }
+
+fn pm_lane(m: PmModel, i: u8) -> u8 { if i == 2 { m.lane2 } else { 0 } }
+
+fn pm_free(s: PmState, lane: u8) -> u8 { if lane == 0 { s.free0 } else { s.free1 } }
+
+fn pm_set(mut s: PmState, i: u8, p: PmPhase) {
+    if i == 0 { s.a = p } else if i == 1 { s.b = p } else { s.c = p }
+}
+
+fn pm_put(mut s: PmState, lane: u8, free: u8) {
+    if lane == 0 { s.free0 = free } else { s.free1 = free }
+}
+
+fn pm_blank(m: PmModel) -> PmState {
+    PmState { a: .Idle, b: .Idle, c: .Idle, free0: m.cap, free1: m.cap }
+}
+
+/// La part que le demandeur touche : la variante `SharedLane` fait prendre au `2` dans la part `0`.
+fn pm_used(m: PmModel, i: u8) -> u8 { if m.bug == .SharedLane { 0 } else { pm_lane(m, i) } }
+
+/// Vrai si un demandeur plus gourmand de la même part attend : la règle `ordered` le sert d'abord.
+fn pm_behind(m: PmModel, s: PmState, i: u8) -> bool {
+    if !m.ordered { return false }
+    for j in 0u8..3u8 {
+        if j != i && pm_lane(m, j) == pm_lane(m, i) && pm_phase(s, j) == .Waiting && pm_count(m, j) > pm_count(m, i) {
+            return true
+        }
+    }
+    false
+}
+
+fn pm_next(m: PmModel, s: PmState, a: PmAct) -> Option<PmState> {
+    let n = pm_blank(m)
+    n = s
+    match a {
+        .Ask(i) => {
+            if pm_phase(s, i) != .Idle { return .None }
+            pm_set(mut n, i, .Waiting)
+        },
+        .Get(i) => {
+            let lane = pm_used(m, i)
+            let free = pm_free(s, lane)
+            if pm_phase(s, i) != .Waiting || pm_behind(m, s, i) { return .None }
+            if free < pm_count(m, i) && m.bug != .NoCheck { return .None }
+            pm_set(mut n, i, .Holding)
+            pm_put(mut n, lane, if free < pm_count(m, i) { 0 } else { free - pm_count(m, i) })
+        },
+        .Leave(i) | .Cancel(i) => {
+            // Un demandeur servi aussitôt n'attend pas.
+            if pm_phase(s, i) != .Waiting || pm_free(s, pm_used(m, i)) >= pm_count(m, i) { return .None }
+            pm_set(mut n, i, .Idle)
+            let leak = (a is .Leave(_) && m.bug == .LeakOnLeave) || (a is .Cancel(_) && m.bug == .LeakOnCancel)
+            if leak { pm_put(mut n, pm_used(m, i), 0) }
+        },
+        .Release(i) => {
+            if pm_phase(s, i) != .Holding { return .None }
+            pm_set(mut n, i, .Idle)
+            let lane = pm_used(m, i)
+            let back: u8 = if m.bug == .DoubleGive {
+                2 * pm_count(m, i)
+            } else if m.bug == .Forgotten {
+                0
+            } else {
+                pm_count(m, i)
+            }
+            pm_put(mut n, lane, pm_free(s, lane) + back)
+        },
+    }
+    .Some(n)
+}
+
+fn pm_acts(m: PmModel, s: PmState, mut out: Vec<PmAct>) {
+    for i in 0u8..3u8 {
+        for a in [PmAct.Ask(i), .Get(i), .Leave(i), .Cancel(i), .Release(i)] {
+            if pm_next(m, s, a) is .Some(_) { out.push(a) }
+        }
+    }
+}
+
+fn pm_broke(mut broken: Vec<verify.FailureId>, op: str, what: str) {
+    broken.push(verify.FailureId.invariant(op, verify.FailureKind.Custom(what.clone())))
+}
+
+impl verify.Model<PmState, PmAct> for PmModel {
+    fn init(m: Self, mut out: Vec<PmState>) { out.push(pm_blank(m)) }
+    fn actions(m: Self, s: PmState, mut out: Vec<PmAct>) { pm_acts(m, s, mut out) }
+    fn step(m: Self, s: PmState, a: PmAct) -> Option<PmState> {
+        // Les variantes qui rendent trop sont arrêtées dès le premier excès.
+        if s.free0 > 4 || s.free1 > 4 { return .None }
+        pm_next(m, s, a)
+    }
+    fn check(m: Self, s: PmState, mut broken: Vec<verify.FailureId>) {
+        if !m.safety { return }
+        for lane in 0u8..2u8 {
+            let held: u8 = 0
+            for i in 0u8..3u8 {
+                if pm_phase(s, i) == .Holding && pm_lane(m, i) == lane { held += pm_count(m, i) }
+            }
+            // La somme prise tient dans la part, et chaque fil pris est rendu une fois : libres et pris la font.
+            if held > m.cap { pm_broke(mut broken, "limite", "depassee") }
+            if held <= m.cap && pm_free(s, lane) != m.cap - held { pm_broke(mut broken, "compte", "faux") }
+        }
+    }
+}
+
+fn pm_name(a: PmAct) -> str {
+    match a {
+        .Ask(i) => "demande-$i",
+        .Get(i) => "prend-$i",
+        .Leave(i) => "client-parti-$i",
+        .Cancel(i) => "annule-$i",
+        .Release(i) => "rend-$i",
+    }
+}
+
+impl verify.Named<PmAct> for PmModel {
+    fn action_name(_m: Self, a: PmAct) -> str { pm_name(a) }
+}
+
+fn pm_proof(m: PmModel) -> verify.Proof<PmAct> {
+    verify.spec<PmModel, PmState, PmAct>(m).try_explore(.{ name: "parts" }).verdict
+}
+
+test "le modèle des parts est prouvé : rien ne se perd, rien ne déborde" {
+    match pm_proof(PmModel {}) {
+        verify.Proof.Proved { stats: .Graph { states, edges, depth, .. } } => {
+            assert states == 24 && edges == 78 && depth == 6
+        },
+        _ => assert false,
+    }
+}
+
+fn pm_broken(bug: PmBug, name: str, op: str, what: str) -> verify.BreakVerdict {
+    verify.breaks(name, pm_proof(PmModel { bug }), op: .Some(op.clone()), kind: .Some(verify.FailureKind.Custom(what.clone())))
+}
+
+test "chaque règle des parts a une variante fautive détectée" {
+    verify.assert_all_break([
+        pm_broken(.DoubleGive, "un fil est rendu deux fois", "compte", "faux"),
+        pm_broken(.Forgotten, "un fil n'est pas rendu", "compte", "faux"),
+        pm_broken(.LeakOnLeave, "un client parti garde des fils", "compte", "faux"),
+        pm_broken(.LeakOnCancel, "une annulation garde des fils", "compte", "faux"),
+        pm_broken(.NoCheck, "on prend sans assez de fils libres", "limite", "depassee"),
+        pm_broken(.SharedLane, "un usage entame la part d'un autre", "compte", "faux"),
+    ])
+}
+
+test "les situations importantes des parts sont atteintes" {
+    let m = PmModel {}
+    let rt = verify.ReachTracker.new()
+    let names = ["flux qui attend", "client parti", "annulation", "part 0 pleine et part 1 libre", "tout est rendu"]
+    for name in names { rt.expect(.Sometimes, name) }
+    let found = verify.spec<PmModel, PmState, PmAct>(m).try_explore(.{ name: "parts" })
+    let acts: Vec<PmAct> = []
+    for i in 0..found.space.states_len() {
+        let .Some(s) = found.space.get_cloned(i) else { continue }
+        acts.clear()
+        pm_acts(m, s, mut acts)
+        for a in acts {
+            let .Some(n) = pm_next(m, s, a) else { continue }
+            let _ = rt.sometimes("flux qui attend", s.b == .Waiting && s.free0 == 1)
+            let _ = rt.sometimes("client parti", a is .Leave(_))
+            let _ = rt.sometimes("annulation", a is .Cancel(_))
+            let _ = rt.sometimes("part 0 pleine et part 1 libre", s.free0 == 0 && a is .Get(2))
+            let _ = rt.sometimes("tout est rendu", a is .Release(_) && n == pm_blank(m))
+        }
+    }
+    rt.assert_all()
+}
+
+// La famine : des petites demandes qui se relaient gardent toujours au moins un fil, et le flux, qui en veut deux, n'est
+// jamais servi. `Lane.wait` n'a pas d'ordre : il essaie toutes les 20 ms.
+
+@derive(Eq, Copy)
+enum PmPred { BigWaits, BigDone }
+
+@derive(Eq, Copy)
+enum PmLaw { GetBig, End0, End1, End2 }
+
+impl verify.Temporal<PmState, PmAct, PmPred, PmLaw> for PmModel {
+    fn holds(_m: Self, p: PmPred, s: PmState) -> bool {
+        match p {
+            .BigWaits => s.c == .Waiting,
+            // Servi, parti ou annulé : il n'attend plus.
+            .BigDone => s.c != .Waiting,
+        }
+    }
+    fn law(_m: Self, a: PmAct) -> Option<PmLaw> {
+        match a {
+            .Get(i) => if i == 2 { .Some(.GetBig) } else { .None },
+            .Release(i) => .Some(if i == 0 { .End0 } else if i == 1 { .End1 } else { .End2 }),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: PmLaw) -> u8 {
+        match law { .GetBig => 0, .End0 => 1, .End1 => 2, .End2 => 3 }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<PmPred>>, mut fair: Vec<verify.Fairness<PmLaw>>) {
+        props.push(verify.Property.LeadsTo { trigger: PmPred.BigWaits, response: PmPred.BigDone })
+        // Équité forte sur la prise du flux et faible sur les rendus : même ainsi, le code ne le sert pas.
+        fair.push(verify.Fairness.Strong { law: PmLaw.GetBig })
+        for law in [PmLaw.End0, .End1, .End2] { fair.push(verify.Fairness.Weak { law }) }
+    }
+}
+
+/// Deux requêtes d'un fil (`0`, `1`) et un flux de deux (`2`) dans la même part.
+fn pm_hungry(ordered: bool) -> PmModel {
+    PmModel { n0: 1, n1: 1, n2: 2, lane2: 0, ordered }
+}
+
+test "le flux finit par être servi si les demandes passent dans l'ordre" {
+    let sp = verify.spec<PmModel, PmState, PmAct>(pm_hungry(true))
+    let found = sp.try_explore(.{ name: "famine" })
+    assert found.verdict is .Proved { .. }
+    assert sp.try_liveness(found.space, .{ name: "famine" }) is .Proved { .. }
+}
+
+// `try_liveness` ne compte que les cycles : un état bloqué, où plus rien n'avance, lui échappe. Tant que quelqu'un attend,
+// une étape garantie par l'équité doit donc rester possible.
+test "un flux qui attend n'est jamais bloqué" {
+    let m = pm_hungry(true)
+    let found = verify.spec<PmModel, PmState, PmAct>(m).try_explore(.{ name: "bloque" })
+    assert found.verdict is .Proved { .. }
+    let waited = false
+    for i in 0..found.space.states_len() {
+        let .Some(s) = found.space.get_cloned(i) else { continue }
+        if !(s.c == .Waiting) { continue }
+        waited = true
+        let acts: Vec<PmAct> = []
+        verify.Model.actions(m, s, mut acts)
+        assert acts.any { a => verify.Temporal.law(m, a) is .Some(_) }
+    }
+    assert waited
+}
+
+test "sans ordre, des petites demandes relayées retardent sans fin le flux" {
+    let sp = verify.spec<PmModel, PmState, PmAct>(pm_hungry(false))
+    let found = sp.try_explore(.{ name: "famine" })
+    assert found.verdict is .Proved { .. }
+    assert sp.try_liveness(found.space, .{ name: "famine" }) is .Violated { .. }
+}

@@ -1,0 +1,1094 @@
+/// Le lien entre les modèles « qui voit quoi » et le vrai code, puis les défauts reproduits par les vraies routes.
+///
+/// `conform` compare un modèle à une table jouée d'avance : chaque chemin est rejoué sur une base vidée.
+///
+/// Tâches et clés : la lecture et l'annulation passent par `get_task` et `cancel_task`, la recherche par
+/// `require_caller` puis `Runner.identical`. La création et la révocation des clés sont des étapes internes, par les
+/// appels au registre que font les routes de la page.
+///
+/// Session : `/login` et le retour passent par les fonctions des routes (`login`, `callback`), avec un faux le fournisseur d'identité
+/// local qui signe de vrais jetons, et l'ouverture du compte par `session_user`. La déconnexion est une étape interne qui
+/// fait ce que fait sa route : `session_user` puis `Session.clear`. Le temps passe en avançant l'heure donnée à
+/// `Session.read` et `Session.set_cookie`, et en reculant l'échéance du `state` dans le cookie, resigné à sa date.
+namespace dictee
+
+fn vr_wipe(path: str) needs { std.sys.Fs, std.sys.Clock } {
+    let done: Option<()> = try {
+        let db = open_store(path)?
+        defer db.close()
+        let _ = db.exec("delete from api_keys; delete from tasks; delete from settings; delete from users")?
+    }
+    assert done is .Some(_)
+}
+
+fn vr_request(key: str, email: Option<str>, query: str) -> Request {
+    let headers: Vec<(str, str)> = [("authorization", "Bearer $key")]
+    if email is .Some(e) { headers.push(("x-openwebui-user-email", e.clone())) }
+    Request {
+        method: "GET", target: "/", path: "/", query: query.clone(), headers, content_length: 0, chunked: false,
+        keep_alive: true, upgrade: false,
+    }
+}
+
+/// Les clés en clair que le test a vues : la courante et la précédente de chaque compte.
+struct VrKeys {
+    a: str = "dk_absente"
+    b: str = "dk_absente"
+    old_a: str = "dk_absente"
+    old_b: str = "dk_absente"
+    old_a_is: bool = false
+    old_b_is: bool = false
+    stolen: bool = false
+    foreign: bool = false
+}
+
+fn vr_caller(k: VrKeys, c: u8) -> (str, Option<str>) {
+    if c == 0 { (k.a.clone(), .None) }
+    else if c == 1 { (k.b.clone(), .None) }
+    else if c == 2 { (k.old_a.clone(), .None) }
+    else if c == 3 { (k.old_b.clone(), .None) }
+    else if c == 4 { ("x", .Some("a@example.com")) }
+    else if c == 5 { ("x", .Some("b@example.com")) }
+    else if c == 6 { ("x", .Some("inconnu@example.com")) }
+    else if c == 7 { ("x", .Some("")) }
+    else if c == 8 { ("x", .None) }
+    else { ("dk_inventee", .None) }
+}
+
+fn vr_read(app: App, k: VrKeys, c: u8, t: u8) -> u64 needs { Accounts, Tasks, std.sys.Clock, std.tasks.Tasks } {
+    let (key, email) = vr_caller(k, c)
+    try {
+        let reply = get_task(vr_request(key, email, ""), "t$t", app)?
+        if reply.status == 200 { 2u64 } else { 9 }
+    } catch {
+        ApiError { status, .. } => if status == 401 { 0u64 } else if status == 404 { 1 } else { 9 },
+        StoreError { .. } => 9,
+    }
+}
+
+/// Le compte que désigne l'appelant : `.None` s'il est refusé, et `.Some(.None)` pour l'espace sans compte.
+fn vr_who(app: App, k: VrKeys, c: u8) -> Option<Option<i64>> needs { Accounts } {
+    let (key, email) = vr_caller(k, c)
+    let found: Option<Caller> = try require_caller(vr_request(key, email, ""), app.settings)
+    match found {
+        .Some(caller) => .Some(caller.user_id),
+        .None => .None,
+    }
+}
+
+fn vr_join(app: App, k: VrKeys, c: u8) -> u64 needs { Accounts, Tasks, std.sys.Clock, std.tasks.Tasks } fails { StoreError } {
+    let .Some(owner) = vr_who(app, k, c) else { return 0 }
+    match app.runner.identical(owner, "ab", sample("x", .None, .Raw).params)? {
+        .Some(t) => if t.id == "t0" { 2 } else if t.id == "t1" { 3 } else { 4 },
+        .None => 1,
+    }
+}
+
+fn vr_user(account: u8) -> (str, str) {
+    if account == 0 { ("sub-a", "a@example.com") } else { ("sub-b", "b@example.com") }
+}
+
+fn vr_id_of(account: u8) -> i64 needs { Accounts } fails { StoreError } {
+    Accounts.user_by_email(vr_user(account).1)? ?? 0
+}
+
+/// L'état d'une clé, lu au registre.
+fn vr_key_state(account: u8) -> VmKeyState needs { Accounts } fails { StoreError } {
+    let keys = Accounts.list_keys(vr_id_of(account)?)?
+    if keys.is_empty() { return .Absent }
+    for i in 0..keys.len() {
+        if keys[i].revoked_at is .None { return .Active }
+    }
+    .Revoked
+}
+
+fn vr_new_key(mut k: VrKeys, account: u8) needs { Accounts } fails { StoreError } {
+    let user = vr_id_of(account)?
+    let keys = Accounts.list_keys(user)?
+    if !keys.is_empty() {
+        // La clé révoquée est effacée, et sa valeur gardée pour la rejouer.
+        if account == 0 {
+            k.old_a = k.a.clone()
+            k.old_a_is = true
+        } else {
+            k.old_b = k.b.clone()
+            k.old_b_is = true
+        }
+        assert Accounts.delete_key(user, keys[keys.len() - 1].id)?
+    }
+    let made = Accounts.create_key(user, "cle")?
+    if account == 0 { k.a = made } else { k.b = made }
+}
+
+fn vr_status(t: u8) -> bool needs { Tasks } fails { StoreError } {
+    let found = Tasks.find("t$t")?
+    match found {
+        .Some(task) => task.status == .Cancelled,
+        .None => false,
+    }
+}
+
+fn vr_do(app: App, a: VmAct, mut k: VrKeys) needs { World } fails { StoreError } {
+    match a {
+        .Create(i) => vr_new_key(mut k, i)?,
+        .Revoke(by, target) => {
+            let keys = Accounts.list_keys(vr_id_of(target)?)?
+            let done = Accounts.revoke_key(vr_id_of(by)?, keys[keys.len() - 1].id)?
+            if done && by != target { k.foreign = true }
+        },
+        .Cancel(c, t) => {
+            let (key, email) = vr_caller(k, c)
+            let who = vr_who(app, k, c)
+            let before = vr_status(t)?
+            let _: Option<Reply> = try cancel_task(vr_request(key, email, ""), "t$t", app)
+            if !before && vr_status(t)? {
+                // Le propriétaire de la tâche `2` est l'espace sans compte.
+                let wanted: Option<i64> = if t == 2 { .None } else { .Some(vr_id_of(t)?) }
+                if who != .Some(wanted) { k.stolen = true }
+            }
+        },
+    }
+}
+
+fn vr_look(app: App, k: VrKeys) -> VmState needs { Accounts, Tasks, std.sys.Clock, std.tasks.Tasks } fails { StoreError } {
+    let read: u64 = 0
+    let join: u64 = 0
+    for c in 0u8..10u8 {
+        for t in 0u8..3u8 { read = read * 3 + vr_read(app, k, c, t) }
+        join = join * 5 + vr_join(app, k, c)?
+    }
+    let cancelled: u8 = 0
+    for t in 0u8..3u8 {
+        if vr_status(t)? { cancelled = cancelled | vm_bit(t) }
+    }
+    VmState {
+        a: VmKey { cur: vr_key_state(0)?, old: k.old_a_is }, b: VmKey { cur: vr_key_state(1)?, old: k.old_b_is },
+        cancelled, read, join, stolen: k.stolen, foreign: k.foreign,
+    }
+}
+
+fn vr_run(app: App, m: VmModel, path: Vec<VmAct>) -> VmState needs { World } fails { StoreError } {
+    vr_wipe(app.settings.db_path)
+    for i in 0u8..2u8 {
+        let (sub, email) = vr_user(i)
+        let _ = Accounts.upsert_user(sub, email, "n")?
+    }
+    let k = VrKeys {}
+    if !m.move_a { vr_new_key(mut k, 0)? }
+    if !m.move_b { vr_new_key(mut k, 1)? }
+    let _ = Tasks.create(sample("t0", .Some(vr_id_of(0)?), .Raw), now_unix())?
+    let _ = Tasks.create(sample("t1", .Some(vr_id_of(1)?), .Raw), now_unix())?
+    let _ = Tasks.create(sample("t2", .None, .Raw), now_unix())?
+    for a in path { vr_do(app, a, mut k)? }
+    vr_look(app, k)?
+}
+
+fn vr_path(path: Vec<VmAct>) -> str {
+    let name = ""
+    for a in path { name = "$name/${vm_name(a)}" }
+    name
+}
+
+struct VrSut { table: Map<str, VmState>, path: str, seen: VmState }
+
+impl verify.Sut<VmState, VmAct> for VrSut {
+    fn reset(mut sut: Self) {
+        sut.path = ""
+        if sut.table.lookup("") is .Some(s) { sut.seen = s }
+    }
+    fn apply(mut sut: Self, a: VmAct) fails { verify.Refused } {
+        sut.path = "${sut.path}/${vm_name(a)}"
+        let .Some(s) = sut.table.lookup(sut.path) else { fail verify.Refused {} }
+        sut.seen = s
+    }
+    fn observe(sut: Self) -> VmState { sut.seen }
+}
+
+fn vr_conform(app: App, m: VmModel) -> (u64, u64) needs { World, std.test.Asserts } fails { StoreError } {
+    let table = Map.new<str, VmState>()
+    let states: Vec<VmState> = [vm_start(m)]
+    let paths: Vec<Vec<VmAct>> = [[]]
+    let seen = Set.new<VmState>()
+    let _ = seen.insert(vm_start(m))
+    table.insert("", vr_run(app, m, [])?)
+    let runs: u64 = 1
+    let at: u64 = 0
+    while at < states.len() {
+        let s = states[at]
+        let offered: Vec<VmAct> = []
+        vm_acts(m, s, mut offered)
+        for a in offered {
+            let longer = paths[at].clone()
+            longer.push(a)
+            table.insert(vr_path(longer), vr_run(app, m, longer)?)
+            runs += 1
+            if vm_next(m, s, a) is .Some(after) {
+                if seen.insert(after) {
+                    states.push(after)
+                    paths.push(longer.clone())
+                }
+            }
+        }
+        at += 1
+    }
+    let sp = verify.spec<VmModel, VmState, VmAct>(m)
+    let found = sp.try_explore(.{ name: "conform" })
+    assert found.verdict is .Proved { .. }
+    let sut = VrSut { table, path: "", seen: vm_start(m) }
+    sp.conform(found.space, mut sut, .{ name: "conform" })
+    (found.space.states_len(), runs)
+}
+
+test "qui voit quoi : les vraies clés suivent le modèle, créées, révoquées et remplacées" {
+    provide { AppHost, std.sys.Stdio.Null } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-acces")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide {
+            Store.File(settings.db_path), RnFake, WebCache.Memory,
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+        } {
+            let app = App.new(settings, dir.path(), rn_tuning())
+            defer app.close()
+            let (states, runs) = vr_conform(app, VmModel { cancel: false })?
+            assert states == 25 && runs == 61
+        }
+    }
+}
+
+test "qui voit quoi : la vraie annulation suit le modèle, par les clés de A et la clé de service de B" {
+    provide { AppHost, std.sys.Stdio.Null } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-acces")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide {
+            Store.File(settings.db_path), RnFake, WebCache.Memory,
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+        } {
+            let app = App.new(settings, dir.path(), rn_tuning())
+            defer app.close()
+            // Les appelants `0`, `2` et `5`. La clé de B reste active.
+            let (states, runs) = vr_conform(app, VmModel { move_b: false, cancellers: 1 + 4 + 32 })?
+            assert states == 18 && runs == 134
+        }
+    }
+}
+
+test "qui voit quoi : la vraie annulation suit le modèle, par un email inconnu et une clé inventée" {
+    provide { AppHost, std.sys.Stdio.Null } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-acces")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide {
+            Store.File(settings.db_path), RnFake, WebCache.Memory,
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+        } {
+            let app = App.new(settings, dir.path(), rn_tuning())
+            defer app.close()
+            // Les appelants `6` et `9`. La clé de B reste active.
+            let (states, runs) = vr_conform(app, VmModel { move_b: false, cancellers: 64 + 512 })?
+            assert states == 10 && runs == 63
+        }
+    }
+}
+
+/// La réponse entière d'une route, sans sa date.
+fn vr_out(a: Answer) -> str {
+    let out = "${a.status}|"
+    for h in a.headers {
+        if h.0 != "date" { out.push("${h.0}: ${h.1}|") }
+    }
+    out.push(std.text.from_utf8_lossy(a.body))
+    out
+}
+
+test "qui voit quoi : la tâche d'un autre répond octet pour octet comme une tâche inconnue, lue ou annulée" {
+    provide { AppHost, std.sys.Stdio.Null } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-acces")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide {
+            Store.File(settings.db_path), RnFake, WebCache.Memory,
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+        } {
+            let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let app = App.new(settings, dir.path(), rn_tuning())
+            defer app.close()
+            let a = Accounts.upsert_user("sub-a", "a@example.com", "A")?
+            let b = Accounts.upsert_user("sub-b", "b@example.com", "B")?
+            let key_b = Accounts.create_key(b, "cle")?
+            let other = "trn_0000000000000000000000000A"
+            let unknown = "trn_00000000000000000000000000"
+            let _ = Tasks.create(sample(other, .Some(a), .Raw), now_unix())?
+            let callers: Vec<(str, str)> = [(key_b, "-"), ("x", "b@example.com"), ("x", "inconnu@example.com"), ("x", "-")]
+            for (key, email) in callers {
+                let headers: Vec<(str, str)> = [("authorization", "Bearer $key")]
+                if email != "-" { headers.push(("x-openwebui-user-email", email.clone())) }
+                for (method, tail) in [("GET", ""), ("POST", "/cancel")] {
+                    let path = "/v1/audio/transcriptions/"
+                    let missing = vr_out(app_ask(listener, app, method, "$path$unknown$tail", headers, []))
+                    let foreign = vr_out(app_ask(listener, app, method, "$path$other$tail", headers, []))
+                    assert missing.starts_with("404|")
+                    assert foreign == missing.replace(unknown, other)
+                }
+            }
+            assert rn_status(other)? == "queued:-"
+        }
+    }
+}
+
+test "qui voit quoi : deux comptes qui envoient le même audio ne se rejoignent pas, par la vraie route" {
+    provide { TrHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-acces")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide {
+            Store.File(settings.db_path), RnFake, WebCache.Memory,
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+        } {
+            let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            // Le lanceur ne sert pas : les tâches restent en file, donc rejoignables.
+            let app = App.new(settings, dir.path(), rn_tuning())
+            defer app.close()
+            let a = Accounts.upsert_user("sub-a", "a@example.com", "A")?
+            let b = Accounts.upsert_user("sub-b", "b@example.com", "B")?
+            assert a == 1 && b == 2
+            let body = std.bytes.Bytes.new()
+            body.push_str("--b\r\ncontent-disposition: form-data; name=\"background\"\r\n\r\ntrue\r\n")
+            body.push_str("--b\r\ncontent-disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n")
+            body.push_bytes(wav_header(32000).view_of())
+            for _ in 0..32000 { body.push_byte(0) }
+            body.push_str("\r\n--b--\r\n")
+            let sent = std.bytes.Bytes.into_vec(move body)
+            let ids: Vec<str> = []
+            for user in [a, b, a] {
+                let key = Accounts.create_key(user, "cle")?
+                let got = app_ask(listener, app, "POST", "/v1/audio/transcriptions",
+                    [("authorization", "Bearer $key"), ("content-type", "multipart/form-data; boundary=b")], sent.clone())
+                assert got.status == 200
+                let text = app_text(got)
+                let at = text.find("trn_") ?? 0
+                ids.push(text[at..at + 30].clone())
+            }
+            assert ids[0] != ids[1] && ids[0] == ids[2] && tr_count() == 2
+        }
+    }
+}
+
+// La session et la connexion.
+
+const VS_KEY: str = "secret-de-session"
+/// Un pas de temps du modèle.
+const VS_STEP: i64 = 10 * 24 * 3600
+const VS_SEED: [u8; 32] = [7u8; 32]
+
+fn vs_b64(text: str) -> str { std.enc.base64_str(text, .UrlNoPad) }
+
+/// Un jeton d'identité signé en Ed25519.
+fn vs_id_token(issuer: str, nonce: str, now: i64) -> str {
+    vs_signed_token("{\"iss\":\"$issuer\",\"sub\":\"sub-a\",\"email\":\"a@example.com\",\"name\":\"A\",\"aud\":\"dictee\",\"iat\":$now,\"exp\":${now + 3600},\"nonce\":\"$nonce\"}")
+}
+
+/// Ces champs, signés en Ed25519.
+fn vs_signed_token(claims: str) -> str {
+    let signed = "${vs_b64("{\"alg\":\"EdDSA\"}")}.${vs_b64(claims)}"
+    let mark = std.crypto.ed25519_sign_bytes(VS_SEED, std.bytes.of_str(signed))
+    "$signed.${std.enc.base64_str(mark, .UrlNoPad)}"
+}
+
+/// Le jeu de clés qui vérifie `vs_signed_token`.
+fn vs_keys() -> str {
+    let public = std.crypto.ed25519_public(VS_SEED)
+    "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"${std.enc.base64_str(public, .UrlNoPad)}\"}]}"
+}
+
+/// La réponse du faux le fournisseur d'identité à une demande. Un code a la forme `sorte.nonce.parcours.connexion` et ne sert qu'une
+/// fois : `used` garde `parcours.connexion`.
+fn vs_provider(issuer: str, head: str, body: str, used: std.sync.Mutex<Vec<str>>) -> (u16, str) needs { std.sys.Clock } {
+    if head.contains("/.well-known/openid-configuration") {
+        return (200, "{\"issuer\":\"$issuer\",\"authorization_endpoint\":\"$issuer/authorize\",\"token_endpoint\":\"$issuer/token\",\"jwks_uri\":\"$issuer/jwks\",\"id_token_signing_alg_values_supported\":[\"EdDSA\"]}")
+    }
+    if head.contains("/jwks") {
+        return (200, vs_keys())
+    }
+    let fields = form_pairs(body)
+    let code: str = last_value(fields, "code") ?? ""
+    let parts = std.text.split(code, ".")
+    if parts.len() != 4 { return (400, "{\"error\":\"invalid_grant\"}") }
+    let mark = "${parts[2]}.${parts[3]}"
+    let fresh = used.with { mut seen =>
+        if seen.contains(mark) { return false }
+        seen.push(mark.clone())
+        true
+    }
+    if !fresh { return (400, "{\"error\":\"invalid_grant\"}") }
+    let base = "\"access_token\":\"j\",\"token_type\":\"Bearer\""
+    if parts[0] == "n" {
+        return (200, "{$base,\"userinfo\":{\"sub\":\"sub-a\",\"email\":\"a@example.com\"}}")
+    }
+    let nonce: str = if parts[0] == "g" { parts[1].clone() } else { "faux" }
+    (200, "{$base,\"id_token\":\"${vs_id_token(issuer, nonce, now_unix())}\"}")
+}
+
+/// Sert le faux le fournisseur d'identité jusqu'à l'annulation de la tâche, une requête à la fois.
+fn vs_serve(listener: std.os.Fd, issuer: str, used: std.sync.Mutex<Vec<str>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let .Ok(fd) = move try std.sys.Net.accept(listener) else { break }
+        vs_answer(fd, issuer, used)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+fn vs_answer(fd: std.os.Fd, issuer: str, used: std.sync.Mutex<Vec<str>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Ok(poll) = move try watch(fd) else { return }
+    defer unwatch(mut poll)
+    let rx = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    let head_len: u64 = 0
+    let want: u64 = 0
+    loop {
+        if head_len == 0 {
+            let end = std.bytes.find(rx, 0, rx.len(), b"\r\n\r\n")
+            if end < rx.len() {
+                head_len = end + 4
+                let head = std.text.from_utf8_lossy(rx.view_range(0, end)).lower()
+                let at = head.find("content-length: ") ?? head.len()
+                let tail: str = if at < head.len() { head[at + 16..].clone() } else { "0" }
+                let stop = tail.find("\r") ?? tail.len()
+                want = head_len + (std.num.parse_u64(tail[0..stop]) ?? 0)
+            }
+        }
+        if head_len > 0 && rx.len() >= want { break }
+        let got: Option<u64> = try read_fd(fd, mut poll, mut rx, 65536, deadline)
+        if (got ?? 0) == 0 { return }
+    }
+    let (status, body) = vs_provider(
+        issuer, std.text.from_utf8_lossy(rx.view_range(0, head_len)),
+        std.text.from_utf8_lossy(rx.view_range(head_len, rx.len())), used,
+    )
+    let reply = std.bytes.Bytes.new()
+    reply.push_str("HTTP/1.1 $status X\r\nconnection: close\r\ncontent-length: ${body.len()}\r\n\r\n$body")
+    let _ = try write_fd(fd, mut poll, reply, deadline)
+}
+
+fn vs_free(move used: std.sync.Mutex<Vec<str>>) {
+    let _ = std.sync.Mutex.into_inner(move used)
+}
+
+/// Un cookie gardé par le navigateur : sa valeur signée, la date de sa signature et s'il a été modifié.
+struct VsJar {
+    value: str = ""
+    stamp: i64 = 0
+    forged: bool = false
+}
+
+/// Ce que le navigateur et le test gardent d'un parcours.
+struct VsHand {
+    cur: VsJar = VsJar {}
+    copy: VsJar = VsJar {}
+    has_copy: bool = false
+    now: i64
+    logins: u8 = 0
+    states: Vec<str> = []
+    nonces: Vec<str> = []
+    /// Le jeton anti-CSRF de chaque session, qui la désigne, avec sa connexion, sa base et sa date.
+    tokens: Vec<str> = []
+    sids: Vec<u8> = []
+    epochs: Vec<u8> = []
+    dates: Vec<i64> = []
+    out: u8 = 0
+    epoch: u8 = 0
+    bad: u8 = 0
+}
+
+fn vs_header(j: VsJar) -> str {
+    if j.value.is_empty() { return "" }
+    if !j.forged { return "session=${j.value}" }
+    let first: str = if j.value.byte(0) == 'A' { "B" } else { "A" }
+    "session=$first${j.value[1..]}"
+}
+
+/// Les champs du cookie tel qu'il a été signé, quel que soit son âge.
+fn vs_fields(j: VsJar) -> Vec<(str, J)> {
+    if j.value.is_empty() { return [] }
+    Session.read("session=${j.value}", VS_KEY, j.stamp).fields.clone()
+}
+
+fn vs_text(fields: Vec<(str, J)>, name: str) -> str {
+    for f in fields {
+        if f.0 == name {
+            if f.1 is .Str(value) { return value.clone() }
+        }
+    }
+    ""
+}
+
+/// La connexion en cours du cookie, `0` sans elle, avec son `state` et le fait qu'il soit échu.
+fn vs_pending(h: VsHand, j: VsJar) -> (u8, str, bool) needs { std.sys.Clock } {
+    for f in vs_fields(j) {
+        if !f.0.starts_with("_state_oidc_") { continue }
+        let state: str = f.0.replace("_state_oidc_", "")
+        for i in 0..h.states.len() {
+            if h.states[i] == state {
+                let until: f64 = match member(f.1, "exp") {
+                    .Some(.Float(x)) => x,
+                    .Some(.Int(n)) => n.to_f64(),
+                    _ => 0.0,
+                }
+                return ((i + 1).to_u8(), state, until < now_seconds())
+            }
+        }
+    }
+    (0, "", false)
+}
+
+/// La date signée d'un cookie, sa deuxième partie.
+fn vs_stamp(value: str) -> i64 {
+    let decoded: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.text.split(value, ".")[1], .UrlNoPad)
+    let at: i64 = 0
+    for b in decoded ?? [] { at = at * 256 + b.to_i64() }
+    at
+}
+
+/// Ce que fait la réponse de la route au cookie du navigateur.
+fn vs_keep(mut h: VsHand, session: Session) {
+    let .Some(set) = session.set_cookie(VS_KEY, h.now) else { return }
+    if set.starts_with("session=null") {
+        h.cur = VsJar {}
+    } else {
+        let end = set.find(";") ?? set.len()
+        let value: str = set[8..end].clone()
+        // La date est celle que le cookie porte, qui n'est pas forcément celle de la réponse.
+        h.cur = VsJar { value: value.clone(), stamp: vs_stamp(value) }
+    }
+}
+
+/// Le temps passe : l'échéance des `state` recule d'autant, dans le cookie resigné à sa date.
+fn vs_aged(j: VsJar) -> VsJar {
+    if j.value.is_empty() { return j.clone() }
+    let fields = vs_fields(j)
+    let changed = false
+    for i in 0..fields.len() {
+        if !fields[i].0.starts_with("_state_oidc_") { continue }
+        let data = member(fields[i].1, "data") ?? .Null
+        let until: f64 = match member(fields[i].1, "exp") {
+            .Some(.Float(x)) => x,
+            .Some(.Int(n)) => n.to_f64(),
+            _ => 0.0,
+        }
+        fields[i].1 = .Obj([("data", data), ("exp", .Float(until - VS_STEP.to_f64()))])
+        changed = true
+    }
+    if !changed { return j.clone() }
+    VsJar { value: sign(dump(.Obj(fields), .SpacedAscii), VS_KEY, j.stamp), stamp: j.stamp, forged: j.forged }
+}
+
+fn vs_param(url: str, name: str) -> str {
+    let at = url.find("&$name=") ?? return ""
+    let tail: str = url[at + name.len() + 2..].clone()
+    tail[0..tail.find("&") ?? tail.len()].clone()
+}
+
+/// Le compte que le cookie courant ouvre : `0` aucun, `1` A, `2` un autre.
+fn vs_seen(h: VsHand) -> u8 needs { Accounts } fails { StoreError } {
+    let session = Session.read(vs_header(h.cur), VS_KEY, h.now)
+    let found: Option<i64> = session_user(mut session)?
+    let .Some(id) = found else { return 0 }
+    if (Accounts.user_sub(id)? ?? "") == "sub-a" { 1 } else { 2 }
+}
+
+fn vs_login(settings: Settings, mut h: VsHand) needs { WebCalls } {
+    let session = Session.read(vs_header(h.cur), VS_KEY, h.now)
+    let reply: Option<Reply> = try login(settings, mut session)
+    assert reply is .Some(_)
+    let location = ""
+    if reply is .Some(r) {
+        for header in r.headers {
+            if header.0 == "location" { location = header.1.clone() }
+        }
+    }
+    h.logins += 1
+    h.states.push(vs_param(location, "state"))
+    h.nonces.push(vs_param(location, "nonce"))
+    vs_keep(mut h, session)
+}
+
+fn vs_back(settings: Settings, mut h: VsHand, run: u64, wrong: bool, token: VsToken)
+    needs { WebCalls } {
+    let (pend, state, stale) = vs_pending(h, h.cur)
+    let session = Session.read(vs_header(h.cur), VS_KEY, h.now)
+    let sent: str = if wrong || pend == 0 { "faux" } else { state }
+    let code = if pend == 0 {
+        "x"
+    } else {
+        let kind = match token { .Good => "g", .BadNonce => "b", .NoIdToken => "n" }
+        "$kind.${h.nonces[pend.to_u64() - 1]}.$run.$pend"
+    }
+    let request = Request {
+        method: "GET", target: "/auth/callback", path: "/auth/callback", query: "state=$sent&code=$code", headers: [],
+        content_length: 0, chunked: false, keep_alive: true, upgrade: false,
+    }
+    let done: Option<Reply> = try callback(request, settings, mut session)
+    vs_keep(mut h, session)
+    if done is .Some(reply) {
+        assert reply.status == 303
+        let csrf = session.text("csrf") ?? ""
+        h.tokens.push(csrf)
+        h.sids.push(pend)
+        h.epochs.push(h.epoch)
+        h.dates.push(h.now)
+        if wrong { h.bad = 1 }
+        if stale { h.bad = 2 }
+        if token != .Good { h.bad = 3 }
+    }
+}
+
+fn vs_do(settings: Settings, mut h: VsHand, run: u64, a: VsAct) needs { WebCalls } fails { StoreError } {
+    match a {
+        .Login => vs_login(settings, mut h),
+        .Back(wrong, token) => vs_back(settings, mut h, run, wrong, token),
+        .Logout => {
+            let session = Session.read(vs_header(h.cur), VS_KEY, h.now)
+            let csrf: str = session.text("csrf") ?? ""
+            let user: Option<i64> = session_user(mut session)?
+            if user is .Some(_) {
+                session.clear()
+                for i in 0..h.tokens.len() {
+                    if h.tokens[i] == csrf { h.out = h.out | vs_mask(h.sids[i]) }
+                }
+            }
+            vs_keep(mut h, session)
+        },
+        .Save => {
+            h.copy = h.cur.clone()
+            h.has_copy = true
+        },
+        .Replay => h.cur = h.copy.clone(),
+        .Age => {
+            h.now += VS_STEP
+            h.cur = vs_aged(h.cur)
+            h.copy = vs_aged(h.copy)
+        },
+        .Forge => h.cur.forged = true,
+        .PostDate => {
+            let fields = vs_fields(h.cur)
+            // La session redatée commence à sa nouvelle date.
+            for i in 0..h.tokens.len() {
+                if h.tokens[i] == vs_text(fields, "csrf") { h.dates[i] = h.now + VS_STEP }
+            }
+            h.cur = VsJar {
+                value: sign(dump(.Obj(fields), .SpacedAscii), VS_KEY, h.now + VS_STEP), stamp: h.now + VS_STEP,
+                forged: h.cur.forged,
+            }
+        },
+        .Reset => {
+            vr_wipe(settings.db_path)
+            let _ = Accounts.upsert_user("sub-b", "b@example.com", "B")?
+            h.epoch = 1
+        },
+    }
+}
+
+/// Les pas écoulés, plafonnés à deux.
+fn vs_steps(now: i64, from: i64) -> u8 {
+    if now - from >= 2 * VS_STEP { 2 } else if now - from >= VS_STEP { 1 } else { 0 }
+}
+
+fn vs_cookie(h: VsHand, j: VsJar) -> VsCookie needs { std.sys.Clock } {
+    if j.value.is_empty() { return vs_no_cookie() }
+    let future = j.stamp > h.now
+    let csrf = vs_text(vs_fields(j), "csrf")
+    let sid: u8 = 0
+    let epoch: u8 = 0
+    let since: u8 = 0
+    for i in 0..h.tokens.len() {
+        if h.tokens[i] == csrf && !csrf.is_empty() {
+            sid = h.sids[i]
+            epoch = h.epochs[i]
+            since = vs_steps(h.now, h.dates[i])
+        }
+    }
+    let (pend, _, stale) = vs_pending(h, j)
+    VsCookie {
+        present: true, sid, epoch, age: if future { 0 } else { vs_steps(h.now, j.stamp) }, future, forged: j.forged, since, pend,
+        stale,
+    }
+}
+
+/// `used` sont les codes que le faux le fournisseur d'identité a reçus.
+fn vs_look(h: VsHand, run: u64, used: Vec<str>) -> VsState needs { Accounts, std.sys.Clock } fails { StoreError } {
+    let codes: u8 = 0
+    for sid in 1u8..3u8 {
+        if used.contains("$run.$sid") { codes = codes | vs_mask(sid) }
+    }
+    VsState {
+        cur: vs_cookie(h, h.cur), copy: if h.has_copy { vs_cookie(h, h.copy) } else { vs_no_cookie() }, logins: h.logins,
+        codes, out: h.out, epoch: h.epoch, bad: h.bad, seen: vs_seen(h)?,
+    }
+}
+
+fn vs_run(settings: Settings, path: Vec<VsAct>, run: u64, used: std.sync.Mutex<Vec<str>>) -> VsState
+    needs { WebCalls } fails { StoreError } {
+    vr_wipe(settings.db_path)
+    let h = VsHand { now: now_unix() }
+    for a in path { vs_do(settings, mut h, run, a)? }
+    let seen = used.with { mut v => v.clone() }
+    vs_look(h, run, seen)?
+}
+
+fn vs_path(path: Vec<VsAct>) -> str {
+    let name = ""
+    for a in path { name = "$name/${vs_name(a)}" }
+    name
+}
+
+struct VsSut { table: Map<str, VsState>, path: str, seen: VsState }
+
+impl verify.Sut<VsState, VsAct> for VsSut {
+    fn reset(mut sut: Self) {
+        sut.path = ""
+        if sut.table.lookup("") is .Some(s) { sut.seen = s }
+    }
+    fn apply(mut sut: Self, a: VsAct) fails { verify.Refused } {
+        sut.path = "${sut.path}/${vs_name(a)}"
+        let .Some(s) = sut.table.lookup(sut.path) else { fail verify.Refused {} }
+        sut.seen = s
+    }
+    fn observe(sut: Self) -> VsState { sut.seen }
+}
+
+/// Joue le modèle sur le vrai code et le compare. Rend le nombre d'états et de parcours.
+fn vs_conform(settings: Settings, m: VsModel, used: std.sync.Mutex<Vec<str>>) -> (u64, u64)
+    needs { WebCalls, std.test.Asserts } fails { StoreError } {
+    let table = Map.new<str, VsState>()
+    let states: Vec<VsState> = [vs_blank()]
+    let paths: Vec<Vec<VsAct>> = [[]]
+    let seen = Set.new<VsState>()
+    let _ = seen.insert(vs_blank())
+    table.insert("", vs_run(settings, [], 0, used)?)
+    let runs: u64 = 1
+    let at: u64 = 0
+    while at < states.len() {
+        let s = states[at]
+        let offered: Vec<VsAct> = []
+        vs_acts(m, s, mut offered)
+        for a in offered {
+            let longer = paths[at].clone()
+            longer.push(a)
+            table.insert(vs_path(longer), vs_run(settings, longer, runs, used)?)
+            runs += 1
+            if vs_next(m, s, a) is .Some(after) {
+                if seen.insert(after) {
+                    states.push(after)
+                    paths.push(longer.clone())
+                }
+            }
+        }
+        at += 1
+    }
+    let sp = verify.spec<VsModel, VsState, VsAct>(m)
+    let found = sp.try_explore(.{ name: "conform" })
+    assert found.verdict is .Proved { .. }
+    let sut = VsSut { table, path: "", seen: vs_blank() }
+    sp.conform(found.space, mut sut, .{ name: "conform" })
+    (found.space.states_len(), runs)
+}
+
+test "session : le vrai code suit la règle, avec deux connexions à la suite" {
+    provide { AppHost, std.sys.Stdio.Null } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-session")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = "${dir.path()}/dictee.db"
+        prepare_store(db)?
+        let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener) ?? 0
+        let issuer = "http://127.0.0.1:$port"
+        let used: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+        defer vs_free(move used)
+        provide {
+            Store.File(db), Crispasr("http://127.0.0.1:1", "x", "sortformer"),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}), WebCache.Memory,
+        } {
+            let settings = app_settings(db, issuer)?
+            scope {
+                let serving = fork { vs_serve(listener, issuer, used) }
+                // Deux connexions, sans copie du cookie ni remise à zéro.
+                let got: Option<(u64, u64)> = try vs_conform(settings, VsModel { copy: false, reset: false }, used)
+                std.tasks.Task.cancel(move serving)
+                assert got == .Some((46, 179))
+            }
+        }
+    }
+}
+
+test "session : le vrai code suit la règle, avec un cookie modifié ou daté du futur" {
+    provide { AppHost, std.sys.Stdio.Null } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-session")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = "${dir.path()}/dictee.db"
+        prepare_store(db)?
+        let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener) ?? 0
+        let issuer = "http://127.0.0.1:$port"
+        let used: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+        defer vs_free(move used)
+        provide {
+            Store.File(db), Crispasr("http://127.0.0.1:1", "x", "sortformer"),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}), WebCache.Memory,
+        } {
+            let settings = app_settings(db, issuer)?
+            scope {
+                let serving = fork { vs_serve(listener, issuer, used) }
+                // Une connexion, avec un cookie modifié ou daté du futur.
+                let got: Option<(u64, u64)> = try vs_conform(settings, VsModel { copy: false, forge: true, logins: 1 }, used)
+                std.tasks.Task.cancel(move serving)
+                assert got == .Some((56, 201))
+            }
+        }
+    }
+}
+
+test "session : le vrai code suit la règle sauf la révocation des copies, avec une copie du cookie et la déconnexion" {
+    provide { AppHost, std.sys.Stdio.Null } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-session")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = "${dir.path()}/dictee.db"
+        prepare_store(db)?
+        let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener) ?? 0
+        let issuer = "http://127.0.0.1:$port"
+        let used: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+        defer vs_free(move used)
+        provide {
+            Store.File(db), Crispasr("http://127.0.0.1:1", "x", "sortformer"),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}), WebCache.Memory,
+        } {
+            let settings = app_settings(db, issuer)?
+            scope {
+                let serving = fork { vs_serve(listener, issuer, used) }
+                // Une connexion, avec une copie du cookie, la déconnexion et la remise à zéro.
+                let got: Option<(u64, u64)> = try vs_conform(settings, VsModel { bug: .NoRevoke, logins: 1, safety: false }, used)
+                std.tasks.Task.cancel(move serving)
+                assert got == .Some((96, 416))
+            }
+        }
+    }
+}
+
+/// Ouvre `/login` avec ce cookie et rend le `state`, le `nonce` et le cookie de la réponse.
+fn vs_ask_login(listener: std.os.Fd, app: App, cookie: str) -> (str, str, str) needs { World } {
+    let got = app_ask(listener, app, "GET", "/login", [("cookie", cookie.clone())], [])
+    let location = app_header(got, "location")
+    (vs_param(location, "state"), vs_param(location, "nonce"), vs_pair(app_header(got, "set-cookie")))
+}
+
+/// La paire `nom=valeur` d'un `Set-Cookie`.
+fn vs_pair(set: str) -> str { set[0..set.find(";") ?? set.len()].clone() }
+
+fn vs_get(listener: std.os.Fd, app: App, target: str, cookie: str) -> Answer needs { World } {
+    app_ask(listener, app, "GET", target, [("cookie", cookie.clone())], [])
+}
+
+test "un retour du fournisseur d'identité sans id_token, ou d'une demande sans nonce, n'ouvre pas de session" {
+    provide { AppHost, std.sys.Stdio.Null } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-session")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = "${dir.path()}/dictee.db"
+        prepare_store(db)?
+        let provider = std.sys.Net.listen(app_loopback(), .{ backlog: 8 })?
+        defer std.sys.Net.close_quiet(move provider)
+        let issuer = "http://127.0.0.1:${std.sys.Net.local_port(provider) ?? 0}"
+        let used: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+        defer vs_free(move used)
+        provide {
+            Store.File(db), Crispasr("http://127.0.0.1:1", "x", "sortformer"),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}), WebCache.Memory,
+        } {
+            let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let app = App.new(app_settings(db, issuer)?, "/tmp")
+            defer app.close()
+            scope {
+                let serving = fork { vs_serve(provider, issuer, used) }
+                let (state, _, before) = vs_ask_login(listener, app, "")
+                let back = vs_get(listener, app, "/auth/callback?state=$state&code=n.x.1.1", before)
+                assert back.status == 400
+                assert vs_get(listener, app, "/", vs_pair(app_header(back, "set-cookie"))).status == 302
+                let data = J.Obj([("redirect_uri", .Str("x")), ("code_verifier", .Str("v"))])
+                let entry = J.Obj([("data", data), ("exp", .Float((now_unix() + 3600).to_f64()))])
+                let bare = sign(dump(.Obj([("_state_oidc_s", entry)]), .SpacedAscii), VS_KEY, now_unix())
+                assert vs_get(listener, app, "/auth/callback?state=s&code=g.x.2.1", "session=$bare").status == 400
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "le /login d'une session presque finie ne la prolonge pas au-delà de quatorze jours" {
+    provide { AppHost, std.sys.Stdio.Null } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-session")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = "${dir.path()}/dictee.db"
+        prepare_store(db)?
+        let provider = std.sys.Net.listen(app_loopback(), .{ backlog: 8 })?
+        defer std.sys.Net.close_quiet(move provider)
+        let issuer = "http://127.0.0.1:${std.sys.Net.local_port(provider) ?? 0}"
+        let used: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+        defer vs_free(move used)
+        provide {
+            Store.File(db), Crispasr("http://127.0.0.1:1", "x", "sortformer"),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}), WebCache.Memory,
+        } {
+            let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let app = App.new(app_settings(db, issuer)?, "/tmp")
+            defer app.close()
+            scope {
+                let serving = fork { vs_serve(provider, issuer, used) }
+                let (state, nonce, before) = vs_ask_login(listener, app, "")
+                let back = vs_get(listener, app, "/auth/callback?state=$state&code=g.$nonce.1.1", before)
+                assert back.status == 303
+                let opened = Session.read(vs_pair(app_header(back, "set-cookie")), VS_KEY, now_unix())
+                let aged = sign(dump(.Obj(opened.fields.clone()), .SpacedAscii), VS_KEY, now_unix() - SESSION_SECONDS + 3600)
+                let (_, _, renewed) = vs_ask_login(listener, app, "session=$aged")
+                let held = Session.read(renewed, VS_KEY, now_unix())
+                assert held.text("sub") == .Some("sub-a")
+                assert Session.read(renewed, VS_KEY, now_unix() + 3700).fields.is_empty()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "un retour refusé ne prolonge pas la session" {
+    provide { AppHost, std.sys.Stdio.Null } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-session")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = "${dir.path()}/dictee.db"
+        prepare_store(db)?
+        let provider = std.sys.Net.listen(app_loopback(), .{ backlog: 8 })?
+        defer std.sys.Net.close_quiet(move provider)
+        let issuer = "http://127.0.0.1:${std.sys.Net.local_port(provider) ?? 0}"
+        let used: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+        defer vs_free(move used)
+        provide {
+            Store.File(db), Crispasr("http://127.0.0.1:1", "x", "sortformer"),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}), WebCache.Memory,
+        } {
+            let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let app = App.new(app_settings(db, issuer)?, "/tmp")
+            defer app.close()
+            scope {
+                let serving = fork { vs_serve(provider, issuer, used) }
+                let (state, nonce, before) = vs_ask_login(listener, app, "")
+                let back = vs_get(listener, app, "/auth/callback?state=$state&code=g.$nonce.1.1", before)
+                let opened = Session.read(vs_pair(app_header(back, "set-cookie")), VS_KEY, now_unix())
+                let aged = sign(dump(.Obj(opened.fields.clone()), .SpacedAscii), VS_KEY, now_unix() - SESSION_SECONDS + 3600)
+                let (again, _, pending) = vs_ask_login(listener, app, "session=$aged")
+                let refused = vs_get(listener, app, "/auth/callback?state=$again&code=b.x.1.2", pending)
+                assert refused.status == 400
+                let kept = vs_pair(app_header(refused, "set-cookie"))
+                let held = Session.read(kept, VS_KEY, now_unix())
+                assert held.text("sub") == .Some("sub-a")
+                assert Session.read(kept, VS_KEY, now_unix() + 3700).fields.is_empty()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+// Règle (f). C'est une propriété des sessions portées par un cookie signé, sans registre côté serveur : au mainteneur de
+// trancher. Si la déconnexion doit révoquer les copies, inverser : la copie doit être renvoyée vers `/login`.
+test "DÉFAUT : une copie du cookie reste valable après la déconnexion" {
+    provide { AppHost, std.sys.Stdio.Null } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-session")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = "${dir.path()}/dictee.db"
+        prepare_store(db)?
+        let provider = std.sys.Net.listen(app_loopback(), .{ backlog: 8 })?
+        defer std.sys.Net.close_quiet(move provider)
+        let issuer = "http://127.0.0.1:${std.sys.Net.local_port(provider) ?? 0}"
+        let used: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+        defer vs_free(move used)
+        provide {
+            Store.File(db), Crispasr("http://127.0.0.1:1", "x", "sortformer"),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}), WebCache.Memory,
+        } {
+            let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let app = App.new(app_settings(db, issuer)?, "/tmp")
+            defer app.close()
+            scope {
+                let serving = fork { vs_serve(provider, issuer, used) }
+                let (state, nonce, before) = vs_ask_login(listener, app, "")
+                let back = vs_get(listener, app, "/auth/callback?state=$state&code=g.$nonce.1.1", before)
+                let copy = vs_pair(app_header(back, "set-cookie"))
+                let held = Session.read(copy, VS_KEY, now_unix())
+                let form = form_encode([("csrf", held.text("csrf") ?? "")])
+                let out = app_ask(listener, app, "POST", "/logout",
+                    [("cookie", copy.clone()), ("content-type", "application/x-www-form-urlencoded")], std.bytes.of_str(form))
+                assert out.status == 200 && app_header(out, "set-cookie").starts_with("session=null")
+                assert vs_get(listener, app, "/", copy).status == 200
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "un state échu depuis des jours est refusé au retour du fournisseur d'identité, comme un state inconnu" {
+    provide { AppHost, std.sys.Stdio.Null } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-session")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = "${dir.path()}/dictee.db"
+        prepare_store(db)?
+        let provider = std.sys.Net.listen(app_loopback(), .{ backlog: 8 })?
+        defer std.sys.Net.close_quiet(move provider)
+        let issuer = "http://127.0.0.1:${std.sys.Net.local_port(provider) ?? 0}"
+        let used: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+        defer vs_free(move used)
+        provide {
+            Store.File(db), Crispasr("http://127.0.0.1:1", "x", "sortformer"),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}), WebCache.Memory,
+        } {
+            let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let app = App.new(app_settings(db, issuer)?, "/tmp")
+            defer app.close()
+            scope {
+                let serving = fork { vs_serve(provider, issuer, used) }
+                let (state, nonce, before) = vs_ask_login(listener, app, "")
+                let held = Session.read(before, VS_KEY, now_unix())
+                let entry = held.get("_state_oidc_$state") ?? .Null
+                let data = member(entry, "data") ?? .Null
+                let old = sign(
+                    dump(.Obj([("_state_oidc_$state", .Obj([("data", data), ("exp", .Float(1000.0))]))]), .SpacedAscii),
+                    VS_KEY, now_unix() - 13 * 86400,
+                )
+                assert vs_get(listener, app, "/auth/callback?state=$state&code=g.$nonce.1.1", "session=$old").status == 400
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+

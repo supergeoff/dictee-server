@@ -1,0 +1,110 @@
+/// Données générées sur les points de coupe d'un audio long : les morceaux couvrent l'audio sans trou ni doublon, pour
+/// une durée et des silences finis (CUT-01 à CUT-03).
+namespace dictee
+
+/// La graine commune aux propriétés de ce fichier.
+const GP_CUT_SEED: u64 = 20_261_231
+
+/// Un instant fini : sur une grille grossière pour que les égalités et les bords soient fréquents, ou quelconque,
+/// y compris négatif et au-delà de la durée.
+fn gp_instant(mut t: std.Tape, duration: f64, max: f64) -> f64 {
+    match t.pick(5) {
+        // Les quarts du maximum tombent sur la moitié, la cible et le maximum de la fenêtre.
+        0 => t.pick(40).to_f64() * max / 4.0,
+        1 => t.pick(1000).to_f64() / 1000.0 * duration,
+        2 => duration + t.int_span(-3, 3).to_f64(),
+        3 => -t.pick(100).to_f64(),
+        _ => t.pick(100_000).to_f64() / 10.0,
+    }
+}
+
+/// L'oracle : CUT-01 et CUT-02 écrits au plus court, sans tri ni drapeau.
+fn gp_expected(duration: f64, silences: Vec<Silence>, max: f64) -> Vec<f64> {
+    let cuts: Vec<f64> = []
+    let start = 0.0
+    while duration - start > max {
+        let target = max * 0.75
+        let best: Option<f64> = .None
+        for s in silences {
+            let middle = (s.start + s.end) / 2.0
+            let since = middle - start
+            if since < max * 0.5 || since > max { continue }
+            let better = match best {
+                .None => true,
+                .Some(b) => {
+                    let gap = (since - target).abs()
+                    let kept = (b - start - target).abs()
+                    gap < kept || (gap == kept && middle < b)
+                },
+            }
+            if better { best = .Some(middle) }
+        }
+        start = best ?? start + target
+        cuts.push(start)
+    }
+    cuts
+}
+
+test "gp : des durées et des silences finis donnent des morceaux bout à bout, bornés et conformes à CUT-01 et CUT-02" {
+    let rt = verify.ReachTracker.new()
+    for name in ["un morceau", "plusieurs", "coupe dans un silence", "coupe à la cible", "durée nulle", "silence inversé"] {
+        rt.expect(.Sometimes, name)
+    }
+    verify.property(seed: GP_CUT_SEED, trials: 3000) { mut t =>
+        let max: f64 = match t.pick(3) {
+            0 => MAX_CHUNK_S,
+            1 => 15.0,
+            _ => (1 + t.pick(1000)).to_f64() / 7.0,
+        }
+        // Au plus quelques centaines de morceaux.
+        let duration: f64 = match t.pick(6) {
+            0 => 0.0,
+            1 => max,
+            2 => max * t.pick(12).to_f64() / 2.0,
+            _ => t.pick(1_000_000).to_f64() / 1_000_000.0 * max * 60.0,
+        }
+        let silences: Vec<Silence> = []
+        for _ in 0..t.pick(24) {
+            let a = gp_instant(mut t, duration, max)
+            let b = if t.bool() { a + t.pick(20).to_f64() / 10.0 } else { gp_instant(mut t, duration, max) }
+            if b < a { let _ = rt.sometimes("silence inversé", true) }
+            silences.push(Silence { start: a, end: b })
+        }
+        let cuts = plan_cuts(duration, silences.view_of(), max)
+        let bounds = chunk_bounds(duration, cuts.view_of())
+        let _ = rt.sometimes("un morceau", bounds.len() == 1)
+        let _ = rt.sometimes("plusieurs", bounds.len() > 2)
+        let _ = rt.sometimes("durée nulle", duration == 0.0)
+        for i in 0..cuts.len() {
+            let found = silences.any { s => s.middle() == cuts[i] }
+            let _ = rt.sometimes("coupe dans un silence", found)
+            let _ = rt.sometimes("coupe à la cible", !found)
+        }
+        let good = bounds[0].0 == 0.0 && bounds[bounds.len() - 1].1 == duration && cuts == gp_expected(duration, silences, max)
+        for i in 0..bounds.len() {
+            let length = bounds[i].1 - bounds[i].0
+            if length > max || length < 0.0 || (length == 0.0 && duration != 0.0) { good = false }
+            if i + 1 < bounds.len() && (length < max * 0.5 || bounds[i].1 != bounds[i + 1].0) { good = false }
+        }
+        good
+    }
+    rt.assert_all()
+}
+
+// DÉFAUT : un silence dont une borne n'est pas un nombre casse la couverture. Son milieu n'est pas un nombre, il passe
+// les deux comparaisons de la fenêtre et devient la coupe, puis la boucle s'arrête : un seul morceau dépasse le maximum.
+// ffmpeg n'a pas été vu émettre une telle borne, mais `read_line` la lirait. Une durée infinie n'est pas jouée ici :
+// elle ferait tourner `plan_cuts` sans fin.
+test "DÉFAUT : un silence qui n'est pas un nombre laisse un morceau de plus du maximum" {
+    let nan = std.f64.INFINITY - std.f64.INFINITY
+    let bounds = chunk_bounds(100.0, plan_cuts(100.0, [Silence { start: nan, end: 31.0 }], 40.0))
+    let broken = false
+    for b in bounds {
+        if !(b.1 - b.0 <= 40.0) { broken = true }
+    }
+    assert broken
+    let scan = Scan {}
+    read_line(mut scan, "[silencedetect @ 0x1] silence_start: nan")
+    read_line(mut scan, "[silencedetect @ 0x1] silence_end: 31.0 | silence_duration: 1")
+    assert scan.silences.len() == 1 && scan.silences[0].start != scan.silences[0].start
+}

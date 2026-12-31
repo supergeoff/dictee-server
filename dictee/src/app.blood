@@ -18,17 +18,22 @@ pub struct App {
     pub temp: str
     /// Les fils que les usages lourds se partagent.
     pub lanes: Lanes
+    /// Les travailleurs qui attendent la suite d'un corps.
+    pub stalls: Stalls
 }
 
 pub fn App.new(settings: Settings, temp: str, tuning: Tuning = Tuning {}) -> App needs { std.tasks.Tasks } {
     App {
         settings: settings.clone(), runner: Runner.new(settings, tuning), stopping: std.sync.Atomic.new(false),
         temp: temp.clone(), lanes: Lanes.new(),
+        // Le nombre de travailleurs que `serve` lance, en deux groupes égaux.
+        stalls: Stalls.new(request_workers() / 2 * 2),
     }
 }
 
 pub fn App.close(move app: App) {
-    let App { runner, stopping, lanes, .. } = move app
+    let App { runner, stopping, lanes, stalls, .. } = move app
+    stalls.close()
     lanes.close()
     runner.close()
     let _ = std.sync.Atomic.into_inner(move stopping)

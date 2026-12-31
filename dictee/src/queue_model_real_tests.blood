@@ -1,0 +1,630 @@
+/// Le lien entre le modèle de la file et le vrai lanceur, puis les courses réelles.
+///
+/// `conform` compare le modèle à une table jouée d'avance : chaque chemin est rejoué avec un lanceur neuf et des tâches
+/// d'identifiants neufs. Passent par le vrai chemin public : la réservation (`Runner.reserve`), la soumission et la
+/// reprise (`Runner.submit`), le rendu (`Runner.release`), l'attente du tour (`Runner.wait_turn`) et l'annulation
+/// (`Runner.cancel`). Sont jouées par des étapes internes, avec ce que fait `run_job` : la prise d'une tâche par son
+/// travailleur et la fin d'un passage (`Tasks.complete`, `release`, `conclude`). La demande de tour d'un flux qui n'a pas
+/// la tête est un `wait_turn` lancé puis annulé une fois sa place entrée dans la ligne.
+namespace dictee
+
+/// Ce que ni la base ni le lanceur ne disent. `tickets` vaut `0` sans place.
+@derive(Copy)
+struct QrHand {
+    t0: u64 = 0
+    t1: u64 = 0
+    tf: u64 = 0
+    p0: QmPhase = .Absent
+    p1: QmPhase = .Absent
+    pf: QmPhase = .Absent
+    held0: bool = false
+    held1: bool = false
+    heldf: bool = false
+    given0: u8 = 0
+    given1: u8 = 0
+    givenf: u8 = 0
+    resumed0: bool = false
+    resumed1: bool = false
+    short_arrived: bool = false
+}
+
+fn qr_ticket(h: QrHand, i: u8) -> u64 { if i == 0 { h.t0 } else if i == 1 { h.t1 } else { h.tf } }
+
+fn qr_phase(h: QrHand, i: u8) -> QmPhase { if i == 0 { h.p0 } else if i == 1 { h.p1 } else { h.pf } }
+
+fn qr_set_phase(mut h: QrHand, i: u8, p: QmPhase) {
+    if i == 0 { h.p0 = p } else if i == 1 { h.p1 = p } else { h.pf = p }
+}
+
+fn qr_set_ticket(mut h: QrHand, i: u8, t: u64) {
+    if i == 0 { h.t0 = t } else if i == 1 { h.t1 = t } else { h.tf = t }
+}
+
+fn qr_places(r: Runner) -> Vec<u64> {
+    r.board.with { mut b => b.places.clone() }
+}
+
+fn qr_line(r: Runner) -> Vec<u64> {
+    r.board.with { mut b => b.line.clone() }
+}
+
+/// Attend, cinq secondes au plus, que la ligne compte `count` places.
+fn qr_until_line(r: Runner, count: u64) needs { std.tasks.Tasks } {
+    for _ in 0..2500 {
+        if qr_line(r).len() == count { return }
+        rn_pause(2)
+    }
+    assert qr_line(r).len() == count
+}
+
+fn qr_until_places(r: Runner, count: u64) needs { std.tasks.Tasks } {
+    for _ in 0..2500 {
+        if qr_places(r).len() == count { return }
+        rn_pause(2)
+    }
+    assert qr_places(r).len() == count
+}
+
+fn qr_id(prefix: str, i: u8) -> str { "$prefix-$i" }
+
+/// Une tâche enregistrée sans audio : le lanceur n'en lit que l'identifiant et la durée.
+fn qr_task(id: str, seconds: f64) -> Task needs { Tasks } fails { StoreError } {
+    Tasks.create(NewTask {
+        id: id.clone(), owner: .Some(1), model: "dictee",
+        params: TaskParams { language: "fr", mode: .Raw, glossary: [], instructions: .None },
+        response_format: "json", granularities: [], upload_sha256: "ab", duration: seconds,
+    }, 100)?
+}
+
+fn qr_result() -> TaskResult {
+    TaskResult { text: "a", words: [], segments: .None, duration: 20.0, language: "fr" }
+}
+
+/// Comme `run_job` : le travailleur prend la tâche.
+fn qr_claim(r: Runner, id: str) {
+    r.board.with { mut b =>
+        if b.jobs.lookup(id) is .Some(job) { b.jobs.insert(id.clone(), Job { ticket: job.ticket, running: true }) }
+    }
+}
+
+/// Comme la fin de `run_job` : la place rendue, puis la tâche réglée.
+fn qr_end(r: Runner, id: str, ticket: u64) needs { Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { StoreError } {
+    r.release(ticket)
+    let found = Tasks.find(id)?
+    conclude(r, id, found, RunStats {})
+}
+
+fn qr_request_turn(r: Runner, ticket: u64) needs { std.tasks.Tasks } {
+    scope {
+        let waiting = fork { r.wait_turn(ticket) }
+        for _ in 0..2500 {
+            if qr_line(r).contains(ticket) { break }
+            rn_pause(1)
+        }
+        std.tasks.Task.cancel(move waiting)
+    }
+    assert qr_line(r).contains(ticket)
+}
+
+fn qr_cancel_passing(r: Runner, id: str, ticket: u64) needs { TaskWorld } {
+    scope {
+        let cancelling = fork {
+            let done: Option<Option<Task>> = try r.cancel(id)
+            done.is_some()
+        }
+        for _ in 0..2500 {
+            let marked = r.board.with { mut b =>
+                match b.jobs.lookup(id) {
+                    .Some(job) => job.cancelled,
+                    .None => false,
+                }
+            }
+            if marked { break }
+            rn_pause(1)
+        }
+        let ended: Option<()> = try { qr_end(r, id, ticket)? }
+        assert std.tasks.Task.join_ok(move cancelling) && ended is .Some(_)
+    }
+}
+
+fn qr_do(r: Runner, a: QmAct, prefix: str, mut h: QrHand) needs { TaskWorld } fails { StoreError } {
+    match a {
+        .Reserve(i) => {
+            match r.reserve() {
+                .Some(t) => {
+                    qr_set_ticket(mut h, i, t)
+                    qr_set_phase(mut h, i, .Decoding)
+                },
+                .None => qr_set_phase(mut h, i, .Refused),
+            }
+        },
+        .Ask(i) => {
+            if i == 2 {
+                qr_request_turn(r, h.tf)
+            } else {
+                r.submit(qr_task(qr_id(prefix, i), 20.0)?, .Some(qr_ticket(h, i)))
+            }
+            qr_set_phase(mut h, i, .InLine)
+        },
+        .Resume(i) => {
+            let id = qr_id(prefix, i)
+            r.submit(qr_task(id, 20.0)?, .None)
+            let found: Option<u64> = r.board.with { mut b =>
+                match b.jobs.lookup(id) {
+                    .Some(job) => job.ticket,
+                    .None => .None,
+                }
+            }
+            qr_set_ticket(mut h, i, found ?? 0)
+            qr_set_phase(mut h, i, .InLine)
+            if i == 0 { h.resumed0 = true } else { h.resumed1 = true }
+        },
+        .Pass(i) => {
+            if i < 2 {
+                qr_claim(r, qr_id(prefix, i))
+                let _ = Tasks.start(qr_id(prefix, i), now_unix())?
+            }
+            assert r.wait_turn(qr_ticket(h, i))
+            qr_set_phase(mut h, i, .Passing)
+        },
+        .Finish(i) => {
+            if i < 2 {
+                let now = now_unix()
+                let _ = Tasks.complete(qr_id(prefix, i), qr_result(), now, now + 86400)?
+                qr_end(r, qr_id(prefix, i), qr_ticket(h, i))?
+            } else {
+                r.release(h.tf)
+            }
+            qr_set_phase(mut h, i, .Done)
+        },
+        .DecodeFail(i) | .Depart(i) => {
+            r.release(qr_ticket(h, i))
+            qr_set_phase(mut h, i, .Done)
+        },
+        .CancelQueued(i) => {
+            let _ = r.cancel(qr_id(prefix, i))?
+            qr_set_phase(mut h, i, .Done)
+        },
+        .CancelPassing(i) => {
+            qr_cancel_passing(r, qr_id(prefix, i), qr_ticket(h, i))
+            qr_set_phase(mut h, i, .Done)
+        },
+        .Again(i) => r.release(qr_ticket(h, i)),
+        .ShortArrive => {
+            r.submit(qr_task("$prefix-c", 1.0)?, .None)
+            h.short_arrived = true
+        },
+        .ShortStart => qr_claim(r, "$prefix-c"),
+        .ShortFinish => {
+            let found = Tasks.find("$prefix-c")?
+            conclude(r, "$prefix-c", found, RunStats {})
+        },
+    }
+    // Les places rendues se comptent à chaque disparition d'une place.
+    let places = qr_places(r)
+    let has0 = h.t0 != 0 && places.contains(h.t0)
+    let has1 = h.t1 != 0 && places.contains(h.t1)
+    let hasf = h.tf != 0 && places.contains(h.tf)
+    if h.held0 && !has0 { h.given0 += 1 }
+    if h.held1 && !has1 { h.given1 += 1 }
+    if h.heldf && !hasf { h.givenf += 1 }
+    h.held0 = has0
+    h.held1 = has1
+    h.heldf = hasf
+}
+
+/// L'ordre réel de la ligne ; `9` marque une place qui n'est à personne.
+fn qr_order(r: Runner, h: QrHand) -> QmOrder {
+    let ids: Vec<u8> = []
+    for t in qr_line(r) {
+        ids.push(if t == h.t0 { 1u8 } else if t == h.t1 { 2u8 } else if t == h.tf { 3u8 } else { 9u8 })
+    }
+    QmOrder {
+        a: if ids.len() > 0 { ids[0] } else { 0 }, b: if ids.len() > 1 { ids[1] } else { 0 },
+        c: if ids.len() > 2 { ids[2] } else { 0 },
+    }
+}
+
+fn qr_long(r: Runner, h: QrHand, i: u8) -> QmLong {
+    let said = qr_phase(h, i)
+    let ticket = qr_ticket(h, i)
+    let in_line = ticket != 0 && qr_line(r).contains(ticket)
+    let held = ticket != 0 && qr_places(r).contains(ticket)
+    let phase: QmPhase = match said {
+        .Passing => if in_line && qr_line(r)[0] == ticket { .Passing } else { .InLine },
+        .Decoding | .InLine => if in_line { .InLine } else { .Decoding },
+        other => other,
+    }
+    let given: u8 = if i == 0 { h.given0 } else if i == 1 { h.given1 } else { h.givenf }
+    let resumed = if i == 0 { h.resumed0 } else if i == 1 { h.resumed1 } else { false }
+    QmLong { phase, held, given, resumed }
+}
+
+fn qr_look(r: Runner, h: QrHand, prefix: str) -> QmState {
+    let job: Option<Job> = r.board.with { mut b => b.jobs.lookup("$prefix-c") }
+    let short: QmShort = match job {
+        .Some(j) => if j.running { .Passing } else { .Waiting },
+        .None => if h.short_arrived { .Done } else { .Absent },
+    }
+    let order = qr_order(r, h)
+    QmState {
+        l0: qr_long(r, h, 0), l1: qr_long(r, h, 1), f: qr_long(r, h, 2), short, line: order, asked: order,
+        reserved: qm_no_order(),
+    }
+}
+
+fn qr_run(settings: Settings, path: Vec<QmAct>, run: u64) -> QmState needs { TaskWorld } fails { StoreError } {
+    let r = Runner.new(settings, rn_tuning())
+    defer r.close()
+    let h = QrHand {}
+    let prefix = "p$run"
+    for a in path { qr_do(r, a, prefix, mut h)? }
+    qr_look(r, h, prefix)
+}
+
+fn qr_name(path: Vec<QmAct>) -> str {
+    let name = ""
+    for a in path { name = "$name/${qm_name(a)}" }
+    name
+}
+
+fn qr_record(settings: Settings, m: QmModel, mut table: Map<str, QmState>) -> u64 needs { TaskWorld } fails { StoreError } {
+    let states: Vec<QmState> = [qm_blank()]
+    let paths: Vec<Vec<QmAct>> = [[]]
+    let seen = Set.new<QmState>()
+    let _ = seen.insert(qm_blank())
+    table.insert("", qr_run(settings, [], 0)?)
+    let runs: u64 = 1
+    let at: u64 = 0
+    while at < states.len() {
+        let s = states[at]
+        let offered: Vec<QmAct> = []
+        qm_acts(m, s, mut offered)
+        for a in offered {
+            let longer = paths[at].clone()
+            longer.push(a)
+            table.insert(qr_name(longer), qr_run(settings, longer, runs)?)
+            runs += 1
+            if qm_next(m, s, a) is .Some(after) {
+                if seen.insert(after) {
+                    states.push(after)
+                    paths.push(longer.clone())
+                }
+            }
+        }
+        at += 1
+    }
+    runs
+}
+
+struct QrSut { table: Map<str, QmState>, path: str, seen: QmState }
+
+impl verify.Sut<QmState, QmAct> for QrSut {
+    fn reset(mut sut: Self) {
+        sut.path = ""
+        if sut.table.lookup("") is .Some(s) { sut.seen = s }
+    }
+    fn apply(mut sut: Self, a: QmAct) fails { verify.Refused } {
+        sut.path = "${sut.path}/${qm_name(a)}"
+        let .Some(s) = sut.table.lookup(sut.path) else { fail verify.Refused {} }
+        sut.seen = s
+    }
+    fn observe(sut: Self) -> QmState { sut.seen }
+}
+
+/// Joue le modèle `m` sur le vrai lanceur, puis le compare. Rend le nombre d'états et de chemins.
+fn qr_conform(settings: Settings, m: QmModel) -> (u64, u64) needs { TaskWorld, std.test.Asserts } fails { StoreError } {
+    let table = Map.new<str, QmState>()
+    let runs = qr_record(settings, m, mut table)?
+    let sp = verify.spec<QmModel, QmState, QmAct>(m)
+    let found = sp.try_explore(.{ name: "conform" })
+    assert found.verdict is .Proved { .. }
+    let sut = QrSut { table, path: "", seen: qm_blank() }
+    sp.conform(found.space, mut sut, .{ name: "conform" })
+    (found.space.states_len(), runs)
+}
+
+test "le vrai lanceur suit le modèle : deux tâches longues, dont les reprises" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-file")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path(), 1)?
+        provide { Store.File(settings.db_path), RnFake } {
+            let (states, runs) = qr_conform(settings, QmModel { tasks: 2, flux: false, short: false, bug: .None })?
+            assert states == 64 && runs == 209
+        }
+    }
+}
+
+test "le vrai lanceur suit le modèle : une tâche longue et un flux" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-file")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path(), 1)?
+        provide { Store.File(settings.db_path), RnFake } {
+            let (states, runs) = qr_conform(settings, QmModel { tasks: 1, flux: true, short: false, bug: .None })?
+            assert states == 40 && runs == 135
+        }
+    }
+}
+
+test "le vrai lanceur suit le modèle : une seule place pour une tâche longue et un flux, et une courte" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-file")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path(), 0)?
+        provide { Store.File(settings.db_path), RnFake } {
+            let (states, runs) = qr_conform(settings, QmModel { tasks: 1, flux: true, short: true, bug: .None, limit: 1 })?
+            assert states == 168 && runs == 603
+        }
+    }
+}
+
+fn qr_running(r: Runner, id: str) -> bool {
+    r.board.with { mut b =>
+        match b.jobs.lookup(id) {
+            .Some(job) => job.running,
+            .None => false,
+        }
+    }
+}
+
+/// Vrai si exactement `limit` places sont encore libres ; elles sont rendues ensuite.
+fn qr_all_free(r: Runner, limit: u64) -> bool {
+    let taken: Vec<u64> = []
+    for _ in 0..limit {
+        if r.reserve() is .Some(t) { taken.push(t) }
+    }
+    let full = taken.len() == limit && r.reserve() is .None
+    for t in taken { r.release(t) }
+    full
+}
+
+test "concurrence : la longue, puis le flux, puis la seconde longue passent dans cet ordre, une à la fois" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-file")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    // Le premier appel est retenu : la tête garde le tour.
+                    RnControl.hold(true)
+                    r.submit(rn_task(r, "l1", 20.0)?, r.reserve())
+                    rn_until_calls(1)
+                    let stream = r.reserve() ?? 0
+                    let second = rn_task(r, "l2", 20.0)?
+                    scope {
+                        let turn = fork { r.wait_turn(stream) }
+                        qr_until_line(r, 2)
+                        r.submit(second, r.reserve())
+                        qr_until_line(r, 3)
+                        assert qr_line(r)[1] == stream
+                        RnControl.hold(false)
+                        assert std.tasks.Task.join_ok(move turn)
+                    }
+                    assert rn_status("l1")? == "completed:-" && rn_status("l2")? == "queued:-"
+                    r.release(stream)
+                    assert rn_end(r, "l2") == "completed:-"
+                    assert qr_all_free(r, 4)
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "concurrence : une courte finit pendant qu'une longue est chez le moteur et qu'un flux attend son tour" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-file")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    RnControl.delay(2000)
+                    r.submit(rn_task(r, "l1", 20.0)?, r.reserve())
+                    rn_until_calls(1)
+                    RnControl.delay(0)
+                    let stream = r.reserve() ?? 0
+                    let short = rn_task(r, "c1", 1.0)?
+                    qr_request_turn(r, stream)
+                    r.submit(short, .None)
+                    assert rn_end(r, "c1") == "completed:-"
+                    assert rn_status("l1")? == "in_progress:-" && qr_line(r).len() == 2
+                    assert r.wait_turn(stream)
+                    r.release(stream)
+                    assert rn_end(r, "l1") == "completed:-"
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "concurrence : dix réservations simultanées n'accordent jamais plus que la limite" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-file")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path(), 1)?
+        let r = Runner.new(settings, rn_tuning())
+        defer r.close()
+        for _ in 0..20 {
+            let gate = std.sync.Atomic.new(0u64)
+            let got = std.sync.Channel.unbounded<u64>()
+            let _ = std.tasks.run_workers(10) { _i =>
+                let _ = gate.fetch_add(1, .AcqRel)
+                while gate.load(.Acquire) < 10 { rn_pause(1) }
+                if r.reserve() is .Some(t) { let _ = got.send(t) }
+            }
+            std.sync.Channel.close(got)
+            let taken: Vec<u64> = []
+            loop {
+                let next: Option<u64> = try got.recv()
+                let .Some(t) = next else { break }
+                taken.push(t)
+            }
+            std.sync.Channel.release(move got)
+            let _ = std.sync.Atomic.into_inner(move gate)
+            assert taken.len() == 2 && qr_places(r).len() == 2
+            for t in taken { r.release(t) }
+        }
+    }
+}
+
+test "concurrence : un flux annulé pendant l'attente du tour, puis sa place rendue, laisse passer la suivante" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-file")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    let head = r.reserve() ?? 0
+                    assert r.wait_turn(head)
+                    let stream = r.reserve() ?? 0
+                    let first = rn_task(r, "l1", 20.0)?
+                    scope {
+                        let turn = fork { r.wait_turn(stream) }
+                        qr_until_line(r, 2)
+                        r.submit(first, r.reserve())
+                        qr_until_line(r, 3)
+                        std.tasks.Task.cancel(move turn)
+                    }
+                    r.release(stream)
+                    r.release(stream)
+                    assert rn_status("l1")? == "queued:-" && qr_line(r).len() == 2
+                    r.release(head)
+                    assert rn_end(r, "l1") == "completed:-"
+                    assert qr_all_free(r, 4)
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "concurrence : après un succès, un échec du moteur et deux annulations, toutes les places sont libres" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-file")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    r.submit(rn_task(r, "l1", 20.0)?, r.reserve())
+                    assert rn_end(r, "l1") == "completed:-"
+                    assert qr_all_free(r, 4)
+
+                    RnControl.says(["!failed"])
+                    r.submit(rn_task(r, "l2", 20.0)?, r.reserve())
+                    assert rn_end(r, "l2").starts_with("failed:")
+                    assert qr_all_free(r, 4)
+
+                    // Annulée pendant le moteur, avec une seconde annulée en file derrière elle, puis une troisième
+                    // annulée pendant que son travailleur attend le tour, derrière un flux.
+                    RnControl.says(["a"])
+                    RnControl.hold(true)
+                    let calls = RnControl.calls()
+                    r.submit(rn_task(r, "l3", 20.0)?, r.reserve())
+                    rn_until_calls(calls + 1)
+                    r.submit(rn_task(r, "l4", 20.0)?, r.reserve())
+                    assert r.cancel("l4")? is .Some(_)
+                    assert qr_places(r).len() == 1
+                    assert r.cancel("l3")? is .Some(_)
+                    RnControl.hold(false)
+                    assert qr_all_free(r, 4)
+
+                    let stream = r.reserve() ?? 0
+                    assert r.wait_turn(stream)
+                    r.submit(rn_task(r, "l5", 20.0)?, r.reserve())
+                    for _ in 0..2500 {
+                        if qr_running(r, "l5") { break }
+                        rn_pause(2)
+                    }
+                    assert qr_running(r, "l5")
+                    assert r.cancel("l5")? is .Some(_)
+                    r.release(stream)
+                    assert qr_all_free(r, 4)
+                    assert rn_status("l5")? == "cancelled:-" && !rn_audio_left(r, "l5")
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+/// Envoie un audio long en flux et raccroche après `idle_s` secondes sans réponse. Rend vrai si aucune réponse n'est
+/// venue.
+fn qr_stream_and_leave(listener: std.os.Fd, idle_s: f64) -> bool needs { World } {
+    let body = std.bytes.Bytes.new()
+    body.push_str("--b\r\ncontent-disposition: form-data; name=\"stream\"\r\n\r\ntrue\r\n")
+    body.push_str("--b\r\ncontent-disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n")
+    let size: u64 = 11 * 32000
+    body.push_bytes(wav_header(size).view_of())
+    for _ in 0..size { body.push_byte(0) }
+    body.push_str("\r\n--b--\r\n")
+    let port: u16 = std.sys.Net.local_port(listener) ?? 0
+    let got: Option<Answer> = try exchange(Call {
+        method: "POST",
+        url: "http://127.0.0.1:$port/v1/audio/transcriptions",
+        headers: [("authorization", "Bearer x"), ("content-type", "multipart/form-data; boundary=b")],
+        body: [.Bytes(std.bytes.Bytes.into_vec(move body))],
+        idle_s: .Some(idle_s),
+    })
+    got.is_none()
+}
+
+test "concurrence : par la vraie route, un client qui part pendant l'attente de son tour rend sa place" {
+    provide { TrHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-file")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide {
+            Store.File(settings.db_path), RnFake, WebCache.Memory,
+            OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
+            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+        } {
+            let any: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(2130706433), port: 0 }
+            let listener = std.sys.Net.listen(any, .{ backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let app = App.new(settings, dir.path(), rn_tuning())
+            let head = app.runner.reserve() ?? 0
+            assert app.runner.wait_turn(head)
+            scope {
+                let serving = fork { tr_serve_one(listener, app) }
+                let client = fork { qr_stream_and_leave(listener, 3.0) }
+                qr_until_line(app.runner, 2)
+                assert qr_places(app.runner).len() == 2
+                assert std.tasks.Task.join_ok(move client)
+                qr_until_places(app.runner, 1)
+                assert qr_line(app.runner).len() == 1
+                std.tasks.Task.join_ok(move serving)
+            }
+            assert RnControl.calls() == 0
+            app.runner.release(head)
+            assert qr_all_free(app.runner, 4)
+            app.close()
+        }
+    }
+}

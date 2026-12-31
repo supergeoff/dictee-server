@@ -8,6 +8,9 @@ namespace gate
 pub const CALLS_PATH: str = "/v1/realtime/calls"
 /// La taille du corps, au plus.
 pub const MAX_OFFER: u64 = 1_048_576
+/// Le nombre de sections `m=` d'une offre, au plus. Une offre d'appel en a quelques-unes, et chaque section de quelques
+/// octets en coûte des centaines dans la réponse.
+const MAX_SECTIONS: u64 = 64
 const MAX_BOUNDARY: u64 = 70
 /// La longueur d'un en-tête de partie, au plus.
 const MAX_PART_HEADER: u64 = 8190
@@ -16,11 +19,12 @@ const TOKEN_LETTERS: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ
 const KEPT: [str; 5] = ["a=rtcp-fb:", "a=fmtp:", "a=rtpmap:", "a=rtcp-mux", "a=rtcp-rsize"]
 
 /// Construit la réponse à une offre. Chaque section `m=` est reprise, avec des valeurs ICE et une empreinte tirées au sort.
-/// Rend `None` si l'offre n'a aucune section.
+/// Rend `None` si l'offre n'a aucune section, ou plus de `MAX_SECTIONS`.
 pub fn sdp_answer(offer: str) -> Option<str> needs { std.sys.Random } {
     let sections: Vec<Vec<str>> = []
     for line in offer.replace("\r\n", "\n").split("\n") {
         if line.starts_with("m=") {
+            if sections.len() == MAX_SECTIONS { return .None }
             sections.push([line.clone()])
         } else if sections.len() > 0 {
             sections[sections.len() - 1].push(line.clone())

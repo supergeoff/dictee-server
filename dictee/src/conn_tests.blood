@@ -80,3 +80,57 @@ test "le statut d'une réponse se lit sur ses octets, même abîmés" {
         assert status_of(std.bytes.of_str(head)) is .None
     }
 }
+
+const STALL_HEAD: str = "POST / HTTP/1.1\r\nHost: x\r\ncontent-length: 4\r\n\r\n"
+
+/// Lit une fois le corps d'une requête. Vrai si des octets sont arrivés, faux si la connexion est abandonnée.
+fn read_once(listener: std.os.Fd, stalls: Stalls) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+    let .Some(fd) = move accepted else { return false }
+    let .Some(c) = move Conn.open(move fd, std.bytes.Bytes.new(), .Some(stalls.share())) else {
+        return false
+    }
+    defer c.close()
+    let _ = first_request(mut c)
+    let seen = std.bytes.Bytes.new()
+    let more: Option<bool> = try c.read_body(mut seen)
+    more == .Some(true)
+}
+
+/// Attend au plus deux secondes que `count` travailleurs attendent.
+fn waiting_reaches(stalls: Stalls, count: u64) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..400 {
+        if stalls.count() == count { return true }
+        let _ = try std.tasks.sleep(std.time.millis(5))
+    }
+    false
+}
+
+test "le compteur des attentes revient à zéro après des octets, un départ et une annulation" {
+    provide { WireHost, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let stalls = Stalls.new(4)
+        defer stalls.close()
+        for ending in ["octets", "depart", "annulation"] {
+            let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            defer std.sys.Net.close_quiet(move client)
+            std.sys.Net.send(client, std.bytes.of_str(STALL_HEAD))?
+            scope {
+                let reading = fork { read_once(listener, stalls) }
+                assert waiting_reaches(stalls, 1)
+                if ending == "octets" {
+                    let _ = try std.sys.Net.send(client, b"abcd")
+                    assert std.tasks.Task.join_ok(move reading)
+                } else if ending == "depart" {
+                    let _ = try std.sys.Net.shutdown_write(client)
+                    assert !std.tasks.Task.join_ok(move reading)
+                } else {
+                    std.tasks.Task.cancel(move reading)
+                }
+            }
+            assert stalls.count() == 0
+        }
+    }
+}

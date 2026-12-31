@@ -1,0 +1,708 @@
+/// Le lien entre le modèle de la vie d'une tâche et le vrai lanceur, sur une vraie base dans un fichier temporaire.
+///
+/// `conform` compare le modèle à une table jouée d'avance : pour chaque état de l'espace, le plus court chemin puis
+/// chaque action offerte sont rejoués sur une base remise à zéro. La distribution est d'une tâche longue, avec un arrêt
+/// brutal et sans panne de base, selon la règle elle-même.
+///
+/// Passent par le vrai chemin public : la soumission et la seconde soumission (`Runner.submit`), la reprise
+/// (`Runner.resume`), le ménage (`Runner.cleanup`) et l'arrêt brutal (un nouveau `Runner` sur la même base). Sont jouées
+/// par des étapes internes, avec les mêmes fonctions que `run_job` et `Runner.cancel` : l'arrivée (dossier et audio), le
+/// départ (prise sur le tableau, `wait_turn`, `Tasks.start`), la fin et l'échec (`Tasks.complete`, `Tasks.mark_failed`),
+/// l'annulation (`Tasks.cancel` et le marquage du tableau, pour garder l'effacement comme étape séparée),
+/// l'effacement (`conclude`) et l'expiration (`Tasks.delete_expired`). Le flux et les pannes n'y sont pas joués.
+namespace dictee
+
+/// Ce que le test sait et que ni la base ni le lanceur ne disent.
+@derive(Copy)
+struct RcHand { arriving: bool, crashes: u8, server: bool }
+
+fn rc_model(bug: TmBug) -> TmModel {
+    TmModel { longs: 1, short: false, flux: false, crashes: 1, pannes: 0, bug }
+}
+
+fn rc_result() -> TaskResult {
+    TaskResult { text: "a", words: [], segments: .None, duration: 20.0, language: "fr" }
+}
+
+fn rc_wipe(settings: Settings) needs { Tasks, std.sys.Fs } {
+    let _ = try Tasks.cancel("t1", 0, 0)
+    let _ = try Tasks.delete_expired(4000000000)
+    remove_folder(task_dir(settings, "t1"))
+}
+
+fn rc_create(r: Runner) -> Option<Task> needs { Tasks } fails { StoreError } {
+    let task = Tasks.create(NewTask {
+        id: "t1", owner: .Some(1), model: "dictee",
+        params: TaskParams { language: "fr", mode: .Raw, glossary: [], instructions: .None },
+        response_format: "json", granularities: [], upload_sha256: "ab", duration: 20.0,
+    }, 100)?
+    .Some(task)
+}
+
+fn rc_status(t: Task) -> TmStatus {
+    if t.error_code is .Some(code) {
+        if code == "interrupted" { return .Interrupted }
+    }
+    match t.status {
+        .Queued => .Queued,
+        .InProgress => .Running,
+        .Completed => .Done,
+        .Failed => .Failed,
+        .Cancelled => .Cancelled,
+    }
+}
+
+/// L'état du modèle lu dans la base, le tableau du lanceur et le dossier de la tâche.
+fn rc_look(r: Runner, hand: RcHand) -> TmState needs { Tasks, std.sys.Fs } fails { StoreError } {
+    let found = Tasks.find("t1")?
+    let job: Option<Job> = r.board.with { mut b => b.jobs.lookup("t1") }
+    let held: TmHeld = match job {
+        .Some(j) => if !j.running { .Waiting } else if j.ticket is .Some(_) { .Worker } else { .Closer },
+        .None => .No,
+    }
+    let status: TmStatus = match found {
+        .Some(t) => rc_status(t),
+        .None => if hand.arriving { .Arriving } else { .Absent },
+    }
+    let starts: u8 = match found {
+        .Some(t) => if status == .Running || status == .Interrupted { t.attempts.to_u8() } else { 0 },
+        .None => 0,
+    }
+    let a = TmTask {
+        status, first: if tm_final(status) { status } else { .Absent }, held, starts,
+        passes: if held == .Worker { 1 } else { 0 }, audio: rn_audio_left(r, "t1"),
+    }
+    TmState {
+        a, b: tm_blank(), c: tm_blank(), flux: .Absent, server: hand.server, base: true,
+        crashes: hand.crashes, pannes: 0,
+    }
+}
+
+/// Joue une action, autre que l'arrêt brutal, sur le vrai code.
+fn rc_do(r: Runner, a: TmAct, mut hand: RcHand) needs { TaskWorld } fails { StoreError } {
+    let now = now_unix()
+    match a {
+        .Arrive(_) => {
+            let _ = try std.sys.Fs.make_dir_all(task_dir(r.settings, "t1"))
+            let _ = try std.sys.Fs.write(task_audio(r.settings, "t1"), wav_header(0))
+            hand.arriving = true
+        },
+        .Register(_) => {
+            hand.arriving = false
+            if rc_create(r)? is .Some(task) { r.submit(task, .None) }
+        },
+        .Start(_) => {
+            let place: Option<u64> = r.board.with { mut b =>
+                match b.jobs.lookup("t1") {
+                    .Some(job) => {
+                        b.jobs.insert("t1", Job { ticket: job.ticket, running: true })
+                        job.ticket
+                    },
+                    .None => .None,
+                }
+            }
+            if place is .Some(p) { let _ = r.wait_turn(p) }
+            let _ = Tasks.start("t1", now)?
+        },
+        .Finish(_) => { let _ = Tasks.complete("t1", rc_result(), now, expiry(r, now))? },
+        .Fail(_) => { let _ = Tasks.mark_failed("t1", "engine_failed", "x", now, expiry(r, now))? },
+        .Cancel(_) => {
+            let _ = Tasks.cancel("t1", now, expiry(r, now))?
+            r.board.with { mut b =>
+                if b.jobs.lookup("t1") is .Some(job) {
+                    if job.running {
+                        b.jobs.insert("t1", Job { ticket: job.ticket, running: true, cancelled: true })
+                    } else {
+                        if job.ticket is .Some(p) { drop_place(mut b, p) }
+                        b.jobs.insert("t1", Job { ticket: .None, running: true, cancelled: true })
+                    }
+                }
+            }
+        },
+        .Erase(_) => {
+            let found = Tasks.find("t1")?
+            conclude(r, "t1", found, RunStats {})
+        },
+        .LateEnd(_) => { let _ = Tasks.complete("t1", rc_result(), now, expiry(r, now))? },
+        .LateCancel(_) => { let _ = Tasks.cancel("t1", now, expiry(r, now))? },
+        .Resubmit(_) => {
+            let found = Tasks.find("t1")?
+            if found is .Some(task) { r.submit(task, .None) }
+        },
+        .Expire(_) => { let _ = Tasks.delete_expired(4000000000)? },
+        .Cleanup => {
+            // L'âge d'un dossier vaut « pas encore » pendant une arrivée, et « expiré » pour un reste.
+            // Un lanceur réglé à part, qui tient la tâche quand le vrai la tient : le ménage ne lit du tableau que cela.
+            let cleaner = Runner.new(r.settings, Tuning { orphan_age_s: if hand.arriving { 3600.0 } else { -1.0 } })
+            defer cleaner.close()
+            if has_job(r, "t1") { let _ = claim(cleaner, "t1") }
+            cleaner.cleanup()?
+        },
+        .Restart => {
+            r.resume()?
+            hand.server = true
+        },
+        _ => assert false,
+    }
+}
+
+fn rc_play(r: Runner, settings: Settings, path: Vec<TmAct>, from: u64, mut hand: RcHand) -> TmState
+    needs { TaskWorld } fails { StoreError } {
+    for i in from..path.len() {
+        if path[i] is .Crash {
+            hand.arriving = false
+            hand.server = false
+            hand.crashes += 1
+            let next = Runner.new(settings, rn_tuning())
+            defer next.close()
+            return rc_play(next, settings, path, i + 1, mut hand)?
+        }
+        rc_do(r, path[i], mut hand)?
+    }
+    rc_look(r, hand)?
+}
+
+fn rc_run(settings: Settings, path: Vec<TmAct>) -> TmState needs { TaskWorld } fails { StoreError } {
+    rc_wipe(settings)
+    let r = Runner.new(settings, rn_tuning())
+    defer r.close()
+    let hand = RcHand { arriving: false, crashes: 0, server: true }
+    rc_play(r, settings, path, 0, mut hand)?
+}
+
+fn rc_name(path: Vec<TmAct>) -> str {
+    let name = ""
+    for a in path { name = "$name/${tm_name(a)}" }
+    name
+}
+
+/// Parcourt l'espace en largeur, dans l'ordre de `explore`, et remplit la table des états réellement observés.
+fn rc_record(settings: Settings, m: TmModel, mut table: Map<str, TmState>) -> u64 needs { TaskWorld } fails { StoreError } {
+    let starts: Vec<TmState> = []
+    verify.Model.init(m, mut starts)
+    let states: Vec<TmState> = [starts[0]]
+    let paths: Vec<Vec<TmAct>> = [[]]
+    let seen = Set.new<TmState>()
+    let _ = seen.insert(starts[0])
+    table.insert("", rc_run(settings, [])?)
+    let runs: u64 = 1
+    let at: u64 = 0
+    while at < states.len() {
+        let s = states[at]
+        let offered: Vec<TmAct> = []
+        verify.Model.actions(m, s, mut offered)
+        for a in offered {
+            let longer = paths[at].clone()
+            longer.push(a)
+            table.insert(rc_name(longer), rc_run(settings, longer)?)
+            runs += 1
+            if tm_next(m, s, a) is .Some(after) {
+                if seen.insert(after) {
+                    states.push(after)
+                    paths.push(longer.clone())
+                }
+            }
+        }
+        at += 1
+    }
+    runs
+}
+
+struct RcSut { table: Map<str, TmState>, path: str, seen: TmState }
+
+impl verify.Sut<TmState, TmAct> for RcSut {
+    fn reset(mut sut: Self) {
+        sut.path = ""
+        if sut.table.lookup("") is .Some(s) { sut.seen = s }
+    }
+    fn apply(mut sut: Self, a: TmAct) fails { verify.Refused } {
+        sut.path = "${sut.path}/${tm_name(a)}"
+        let .Some(s) = sut.table.lookup(sut.path) else { fail verify.Refused {} }
+        sut.seen = s
+    }
+    fn observe(sut: Self) -> TmState { sut.seen }
+}
+
+test "le vrai lanceur suit la règle" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-conform")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let ideal = rc_model(.None)
+            let table = Map.new<str, TmState>()
+            let runs = rc_record(settings, ideal, mut table)?
+            let sp = verify.spec<TmModel, TmState, TmAct>(ideal)
+            let found = sp.try_explore(.{ name: "conform" })
+            assert found.verdict is .Proved { .. }
+            let sut = RcSut { table, path: "", seen: tm_blank_state() }
+            sp.conform(found.space, mut sut, .{ name: "conform" })
+            assert runs == 126 && found.space.states_len() == 38
+        }
+    }
+}
+
+fn tm_blank_state() -> TmState {
+    TmState {
+        a: tm_blank(), b: tm_blank(), c: tm_blank(), flux: .Absent, server: true, base: true,
+        crashes: 0, pannes: 0,
+    }
+}
+
+test "concurrence : annuler pendant le moteur garde l'annulation après sa libération" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-conc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    RnControl.hold(true)
+                    r.submit(rn_task(r, "t1", 20.0)?, .None)
+                    rn_until_calls(1)
+                    let ended = r.cancel("t1")?
+                    assert ended is .Some(_)
+                    RnControl.hold(false)
+                    rn_pause(100)
+                    assert rn_status("t1")? == "cancelled:-"
+                    assert !rn_audio_left(r, "t1")
+                    assert RnControl.calls() == 1
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "concurrence : une seconde soumission d'une tâche en cours ne la relance pas" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-conc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    RnControl.hold(true)
+                    let task = rn_task(r, "t1", 1.0)?
+                    r.submit(task, .None)
+                    rn_until_calls(1)
+                    r.submit(task, .None)
+                    rn_pause(100)
+                    assert RnControl.calls() == 1
+                    RnControl.hold(false)
+                    assert rn_end(r, "t1") == "completed:-"
+                    assert RnControl.calls() == 1
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "concurrence : une courte finit pendant qu'une longue est chez le moteur" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-conc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    // Le premier appel dure deux secondes ; le second répond aussitôt.
+                    RnControl.delay(2000)
+                    r.submit(rn_task(r, "l1", 20.0)?, .None)
+                    rn_until_calls(1)
+                    RnControl.delay(0)
+                    r.submit(rn_task(r, "c1", 1.0)?, .None)
+                    assert rn_end(r, "c1") == "completed:-"
+                    assert RnControl.calls() == 2 && rn_status("l1")? == "in_progress:-"
+                    assert rn_end(r, "l1") == "completed:-"
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "concurrence : annuler au moment où le moteur répond laisse une seule fin" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-conc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let r = Runner.new(settings, rn_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    for n in 0..20 {
+                        let id = "t$n"
+                        RnControl.hold(true)
+                        r.submit(rn_task(r, id, 1.0)?, .None)
+                        rn_until_calls(n + 1)
+                        let said: str = scope {
+                            // Le moteur est libéré d'abord, puis l'annulation part après un délai qui change à chaque
+                            // tour, pour tomber avant, pendant et après sa réponse.
+                            RnControl.hold(false)
+                            let cancelling = fork {
+                                rn_pause((n % 10).to_i64())
+                                let got: Option<Option<Task>> = try r.cancel(id)
+                                match got {
+                                    .Some(.Some(t)) => "${t.status.name()}:${t.error_code ?? "-"}",
+                                    _ => "?",
+                                }
+                            }
+                            std.tasks.Task.join_ok(move cancelling)
+                        }
+                        let ended = rn_end(r, id)
+                        assert ended == "completed:-" || ended == "cancelled:-"
+                        assert said == ended
+                        rn_pause(10)
+                        assert rn_status(id)? == ended
+                        assert !rn_audio_left(r, id)
+                    }
+                    assert RnControl.calls() == 20
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "concurrence : arrêter pendant le moteur puis reprendre finit la tâche, une exécution à la fois" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-conc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let first = Runner.new(settings, rn_tuning())
+            defer first.close()
+            scope {
+                let serving = fork { first.serve() }
+                let body: Option<()> = try {
+                    RnControl.hold(true)
+                    first.submit(rn_task(first, "t1", 1.0)?, .None)
+                    rn_until_calls(1)
+                }
+                assert body is .Some(_)
+                first.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+            assert rn_status("t1")? == "in_progress:-" && !has_job(first, "t1")
+            let next = Runner.new(settings, rn_tuning())
+            defer next.close()
+            next.resume()?
+            next.cleanup()?
+            assert rn_audio_left(next, "t1")
+            scope {
+                let serving = fork { next.serve() }
+                rn_until_calls(2)
+                rn_pause(100)
+                assert RnControl.calls() == 2
+                RnControl.hold(false)
+                assert rn_end(next, "t1") == "completed:-"
+                next.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+            let found = Tasks.find("t1")?
+            assert found is .Some(_)
+            if found is .Some(task) { assert task.attempts == 2 }
+            assert !rn_audio_left(next, "t1")
+        }
+    }
+}
+
+/// Démarre un nouveau lanceur sur la base laissée, puis dit si l'audio est resté après la reprise et le ménage.
+fn rc_audio_after_restart(settings: Settings) -> bool needs { TaskWorld } fails { StoreError } {
+    let after = Runner.new(settings, Tuning { orphan_age_s: -1.0 })
+    defer after.close()
+    after.resume()?
+    after.cleanup()?
+    rn_audio_left(after, "t1")
+}
+
+test "le ménage efface l'audio laissé par un arrêt entre la fin et l'effacement" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-defaut")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let before = Runner.new(settings, rn_tuning())
+            defer before.close()
+            let _ = rn_task(before, "t1", 1.0)?
+            let now = now_unix()
+            let _ = Tasks.start("t1", now)?
+            let _ = Tasks.complete("t1", rc_result(), now, now + 86400)?
+            assert !rc_audio_after_restart(settings)?
+            assert rn_status("t1")? == "completed:-"
+        }
+    }
+}
+
+test "le ménage efface l'audio laissé par un arrêt entre l'annulation et l'effacement" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-defaut")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let before = Runner.new(settings, rn_tuning())
+            defer before.close()
+            let _ = rn_task(before, "t1", 1.0)?
+            let now = now_unix()
+            let _ = Tasks.cancel("t1", now, now + 86400)?
+            assert !rc_audio_after_restart(settings)?
+            assert rn_status("t1")? == "cancelled:-"
+        }
+    }
+}
+
+test "le ménage efface l'audio laissé par un arrêt entre l'échec interrupted et l'effacement" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-defaut")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let before = Runner.new(settings, rn_tuning())
+            defer before.close()
+            let _ = rn_task(before, "t1", 1.0)?
+            let now = now_unix()
+            for _ in 0..3 { let _ = Tasks.start("t1", now)? }
+            // La reprise écrit cet échec puis s'arrête avant `conclude`.
+            let _ = Tasks.mark_failed("t1", "interrupted", INTERRUPTED_MESSAGE, now, now + 86400)?
+            assert !rc_audio_after_restart(settings)?
+            assert rn_status("t1")? == "failed:interrupted"
+        }
+    }
+}
+
+test "le ménage efface l'audio d'une tâche dont l'expiration est atteinte" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-menage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let before = Runner.new(settings, rn_tuning())
+            defer before.close()
+            let _ = rn_task(before, "t1", 1.0)?
+            let now = now_unix()
+            let _ = Tasks.complete("t1", rc_result(), now - 10, now - 1)?
+            // À l'expiration, le dossier est ancien : l'âge des restes vaut « expiré ».
+            assert !rc_audio_after_restart(settings)?
+            assert rn_status("t1")? == "?"
+        }
+    }
+}
+
+/// Met un dossier à la place de la base : chaque accès échoue jusqu'à `rc_base_up`.
+fn rc_base_down(settings: Settings) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.rename(settings.db_path, "${settings.db_path}.away")
+    let _ = try std.sys.Fs.make_dir_all(settings.db_path)
+}
+
+fn rc_base_up(settings: Settings) needs { std.sys.Fs } {
+    remove_folder(settings.db_path)
+    let _ = try std.sys.Fs.rename("${settings.db_path}.away", settings.db_path)
+}
+
+/// Les réglages courts, sans ménage périodique : il journaliserait lui aussi la panne.
+fn rc_quiet_tuning() -> Tuning {
+    let tuning = rn_tuning()
+    tuning.cleanup_every_ms = 600000
+    tuning
+}
+
+bundle RcLogged = {
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, tls.Unaudited,
+    std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Dns.Live, http.DnsLookup,
+    std.tasks.PoolTasks,
+}
+
+test "concurrence : une base en panne à la fin ne perd pas le résultat, et un envoi identique reçoit la fin" {
+    provide { RcLogged } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-panne")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let r = Runner.new(settings, rc_quiet_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    RnControl.hold(true)
+                    let task = rn_task(r, "t1", 1.0)?
+                    r.submit(task, .None)
+                    rn_until_calls(1)
+                    rn_pause(100)
+                    rc_base_down(settings)
+                    RnControl.hold(false)
+                    // Plusieurs essais échouent : la tâche reste tenue.
+                    rn_pause(1300)
+                    assert has_job(r, "t1")
+                    rc_base_up(settings)
+                    let same = r.identical(.Some(1), "ab", task.params)?
+                    assert same is .Some(_)
+                    assert rn_end(r, "t1") == "completed:-"
+                    assert RnControl.calls() == 1 && !has_job(r, "t1") && !rn_audio_left(r, "t1")
+                    let journal = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
+                    assert std.text.split(journal, "unexpected error class=OperationalError").len() == 2
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "concurrence : une base en panne au départ écrit l'échec à son retour, sans appeler le moteur" {
+    provide { RcLogged } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-panne")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let r = Runner.new(settings, rc_quiet_tuning())
+            defer r.close()
+            let task = rn_task(r, "t1", 1.0)?
+            scope {
+                let serving = fork { r.serve() }
+                {
+                    // Le ménage du démarrage passe avant la panne : lui aussi la journaliserait.
+                    rn_pause(100)
+                    rc_base_down(settings)
+                    r.submit(task, .None)
+                    rn_pause(1300)
+                    assert has_job(r, "t1")
+                    rc_base_up(settings)
+                    assert rn_end(r, "t1") == "failed:server_error"
+                    assert RnControl.calls() == 0 && !rn_audio_left(r, "t1")
+                    let journal = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
+                    assert std.text.split(journal, "unexpected error class=OperationalError").len() == 2
+                }
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "concurrence : annuler après le retour de la base gagne sur l'écriture de la fin" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-panne")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let r = Runner.new(settings, rc_quiet_tuning())
+            defer r.close()
+            scope {
+                let serving = fork { r.serve() }
+                let body: Option<()> = try {
+                    RnControl.hold(true)
+                    r.submit(rn_task(r, "t1", 1.0)?, .None)
+                    rn_until_calls(1)
+                    rc_base_down(settings)
+                    RnControl.hold(false)
+                    // Le premier essai vient d'échouer : le suivant est loin.
+                    rn_pause(100)
+                    rc_base_up(settings)
+                    let ended = r.cancel("t1")?
+                    assert ended is .Some(task) && task.status == .Cancelled
+                    rn_pause(700)
+                    assert rn_status("t1")? == "cancelled:-" && !has_job(r, "t1") && !rn_audio_left(r, "t1")
+                }
+                assert body is .Some(_)
+                r.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+        }
+    }
+}
+
+test "concurrence : l'arrêt pendant une panne de base rend la main et laisse la tâche au démarrage suivant" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-panne")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let first = Runner.new(settings, rc_quiet_tuning())
+            defer first.close()
+            let asked: u64 = 0
+            scope {
+                let serving = fork { first.serve() }
+                let body: Option<()> = try {
+                    RnControl.hold(true)
+                    first.submit(rn_task(first, "t1", 1.0)?, .None)
+                    rn_until_calls(1)
+                    rc_base_down(settings)
+                    RnControl.hold(false)
+                    rn_pause(100)
+                    assert has_job(first, "t1")
+                }
+                assert body is .Some(_)
+                asked = std.sys.Clock.now()
+                first.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+            // L'attente entre deux essais s'interrompt : l'arrêt ne la subit pas.
+            assert (std.sys.Clock.now() - asked) / 1_000_000 < 300
+            assert !has_job(first, "t1")
+            rc_base_up(settings)
+            assert rn_status("t1")? == "in_progress:-" && rn_audio_left(first, "t1")
+            let next = Runner.new(settings, rn_tuning())
+            defer next.close()
+            next.resume()?
+            scope {
+                let serving = fork { next.serve() }
+                assert rn_end(next, "t1") == "completed:-"
+                next.stop()
+                std.tasks.Task.cancel(move serving)
+            }
+            assert RnControl.calls() == 2 && !rn_audio_left(next, "t1")
+        }
+    }
+}
+
+test "le ménage garde l'audio d'une tâche finie encore tenue, en file, en cours ou en arrivée" {
+    provide { RnHost } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-menage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = rn_prepare(dir.path())?
+        provide { Store.File(settings.db_path), RnFake } {
+            let r = Runner.new(settings, Tuning { orphan_age_s: -1.0 })
+            defer r.close()
+            let now = now_unix()
+            let _ = rn_task(r, "held", 1.0)?
+            let _ = Tasks.complete("held", rc_result(), now, now + 86400)?
+            assert claim(r, "held")
+            // En file et en cours sans que le lanceur les tienne, comme après un arrêt.
+            let _ = rn_task(r, "queued", 1.0)?
+            let _ = rn_task(r, "running", 1.0)?
+            let _ = Tasks.start("running", now)?
+            r.cleanup()?
+            assert rn_audio_left(r, "held") && rn_audio_left(r, "queued") && rn_audio_left(r, "running")
+            forget(r, "held")
+            r.cleanup()?
+            assert !rn_audio_left(r, "held") && rn_audio_left(r, "queued") && rn_audio_left(r, "running")
+            // Une arrivée n'a pas encore de ligne : son dossier récent reste.
+            let _ = try std.sys.Fs.make_dir_all(task_dir(settings, "arriving"))
+            r.tuning.orphan_age_s = 3600.0
+            r.cleanup()?
+            assert rn_audio_left(r, "arriving")
+        }
+    }
+}

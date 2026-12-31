@@ -1,0 +1,255 @@
+/// Le modèle des envois identiques : la règle, pas le code. Il est exploré en entier, puis cassé à dessein.
+///
+/// Les propriétaires sont `0`, le propriétaire inconnu, puis `1` et `2`. Un réglage vaut `0` (texte brut) ou `1`
+/// (reformulation), et seul le second peut finir en repli du LLM. Tous les envois portent le même audio. Une recherche
+/// porte sur le couple `who`, soit `propriétaire * 2 + réglage`. `newest` est la tâche créée la dernière.
+namespace dictee
+
+@derive(Eq, Hash, Copy)
+enum ImStatus { Absent, Queued, Running, Done, Fallback, Failed, Cancelled, Expired }
+
+@derive(Eq, Hash, Copy)
+struct ImTask { status: ImStatus, owner: u8, setting: u8 }
+
+/// Un envoi : il n'a pas cherché, n'a rien trouvé, a rejoint la tâche ou l'a créée.
+@derive(Eq, Hash, Copy)
+enum ImSend { Idle, Missed(u8), Joined(u8), Created(u8) }
+
+@derive(Eq, Hash, Copy)
+struct ImState { t0: ImTask, t1: ImTask, s0: ImSend, s1: ImSend, newest: u8 }
+
+@derive(Eq, Hash, Copy)
+enum ImAct {
+    Search(u8, u8), Create(u8), Make(u8), Start(u8), Finish(u8), Fall(u8), Fail(u8), Cancel(u8), Expire(u8),
+}
+
+/// Les variantes fautives de la recherche.
+@derive(Eq, Copy)
+enum ImBug { None, AnyOwner, UnknownMatchesAll, IgnoreSetting, JoinFailed, JoinCancelled, JoinExpired, JoinFallback, Oldest }
+
+@derive(Copy)
+struct ImModel {
+    bug: ImBug
+    owners: u8 = 3
+    settings: u8 = 2
+    /// Deux envois cherchent puis créent.
+    senders: bool = true
+    /// Des tâches se créent sans envoi, pour `conform`.
+    direct: bool = false
+    /// Sous `direct`, le seul couple permis à la première tâche ; `255` les permet tous. `conform` partage ainsi son
+    /// parcours en deux tests, dont chacun tient dans le délai.
+    first: u8 = 255
+}
+
+fn im_blank_task() -> ImTask { ImTask { status: .Absent, owner: 0, setting: 0 } }
+
+fn im_blank() -> ImState {
+    ImState { t0: im_blank_task(), t1: im_blank_task(), s0: .Idle, s1: .Idle, newest: 0 }
+}
+
+fn im_task(s: ImState, k: u8) -> ImTask { if k == 0 { s.t0 } else { s.t1 } }
+
+/// Les propriétaires du modèle, dans l'ordre : le premier compte, l'inconnu, le second compte.
+fn im_owner(n: u8) -> u8 { if n == 0 { 1 } else if n == 1 { 0 } else { 2 } }
+
+/// Les réglages du modèle : le seul réglage d'un modèle à un est la reformulation.
+fn im_setting(m: ImModel, n: u8) -> u8 { if m.settings == 1 { 1 } else { n } }
+
+fn im_whos(m: ImModel, mut out: Vec<u8>) {
+    for o in 0..m.owners {
+        for g in 0..m.settings { out.push(im_owner(o) * 2 + im_setting(m, g)) }
+    }
+}
+
+fn im_live(status: ImStatus) -> bool { status == .Queued || status == .Running || status == .Done }
+
+fn im_matches(m: ImModel, t: ImTask, who: u8) -> bool {
+    if t.status == .Absent { return false }
+    let owner = who / 2
+    let same = t.owner == owner || m.bug == .AnyOwner || (m.bug == .UnknownMatchesAll && owner == 0)
+    let setting = t.setting == who % 2 || m.bug == .IgnoreSetting
+    let state = im_live(t.status)
+        || (m.bug == .JoinFailed && t.status == .Failed)
+        || (m.bug == .JoinCancelled && t.status == .Cancelled)
+        || (m.bug == .JoinExpired && t.status == .Expired)
+        || (m.bug == .JoinFallback && t.status == .Fallback)
+    same && setting && state
+}
+
+/// La tâche que rend la recherche : la plus récente des tâches rejoignables.
+fn im_find(m: ImModel, s: ImState, who: u8) -> Option<u8> {
+    let first: u8 = if m.bug == .Oldest { 1 - s.newest } else { s.newest }
+    if im_matches(m, im_task(s, first), who) { return .Some(first) }
+    if im_matches(m, im_task(s, 1 - first), who) { return .Some(1 - first) }
+    .None
+}
+
+fn im_send(s: ImState, n: u8) -> ImSend { if n == 0 { s.s0 } else { s.s1 } }
+
+fn im_add(mut n: ImState, who: u8) -> u8 {
+    let k: u8 = if n.t0.status == .Absent { 0 } else { 1 }
+    let task = ImTask { status: .Queued, owner: who / 2, setting: who % 2 }
+    if k == 0 { n.t0 = task } else { n.t1 = task }
+    n.newest = k
+    k
+}
+
+fn im_next(m: ImModel, s: ImState, a: ImAct) -> Option<ImState> {
+    let n = im_blank()
+    n = s
+    match a {
+        .Search(e, who) => if m.senders && im_send(s, e) == .Idle {
+            let got: ImSend = match im_find(m, s, who) {
+                .Some(k) => .Joined(k),
+                .None => .Missed(who),
+            }
+            if e == 0 { n.s0 = got } else { n.s1 = got }
+            return .Some(n)
+        },
+        .Create(e) => if m.senders && im_send(s, e) is .Missed(who) {
+            let k = im_add(mut n, who)
+            if e == 0 { n.s0 = .Created(k) } else { n.s1 = .Created(k) }
+            return .Some(n)
+        },
+        .Make(who) => if m.direct && (s.t0.status == .Absent || s.t1.status == .Absent)
+            && (m.first == 255 || s.t0.status != .Absent || who == m.first) {
+            let _ = im_add(mut n, who)
+            return .Some(n)
+        },
+        .Start(k) | .Finish(k) | .Fall(k) | .Fail(k) | .Cancel(k) | .Expire(k) => {
+            let t = im_task(s, k)
+            let live = t.status == .Queued || t.status == .Running
+            let to: ImStatus = match a {
+                .Start(_) => if t.status == .Queued { .Running } else { return .None },
+                .Finish(_) => if t.status == .Running { .Done } else { return .None },
+                .Fall(_) => if t.status == .Running && t.setting == 1 { .Fallback } else { return .None },
+                .Fail(_) => if t.status == .Running { .Failed } else { return .None },
+                .Cancel(_) => if live { .Cancelled } else { return .None },
+                _ => if t.status == .Done || t.status == .Fallback { .Expired } else { return .None },
+            }
+            let task = ImTask { status: to, owner: t.owner, setting: t.setting }
+            if k == 0 { n.t0 = task } else { n.t1 = task }
+            return .Some(n)
+        },
+    }
+    .None
+}
+
+fn im_acts(m: ImModel, s: ImState, mut out: Vec<ImAct>) {
+    let whos: Vec<u8> = []
+    im_whos(m, mut whos)
+    for e in [0u8, 1u8] {
+        for who in whos {
+            if im_next(m, s, .Search(e, who)) is .Some(_) { out.push(.Search(e, who)) }
+        }
+        if im_next(m, s, .Create(e)) is .Some(_) { out.push(.Create(e)) }
+    }
+    for who in whos {
+        if im_next(m, s, .Make(who)) is .Some(_) { out.push(.Make(who)) }
+    }
+    for k in [0u8, 1u8] {
+        for a in [ImAct.Start(k), .Finish(k), .Fall(k), .Fail(k), .Cancel(k), .Expire(k)] {
+            if im_next(m, s, a) is .Some(_) { out.push(a) }
+        }
+    }
+}
+
+fn im_broke(mut broken: Vec<verify.FailureId>, op: str, what: str) {
+    broken.push(verify.FailureId.invariant(op, verify.FailureKind.Custom(what.clone())))
+}
+
+impl verify.Model<ImState, ImAct> for ImModel {
+    fn init(_m: Self, mut out: Vec<ImState>) { out.push(im_blank()) }
+    fn actions(m: Self, s: ImState, mut out: Vec<ImAct>) { im_acts(m, s, mut out) }
+    fn step(m: Self, s: ImState, a: ImAct) -> Option<ImState> { im_next(m, s, a) }
+    /// Les règles portent sur ce que la recherche rendrait à chaque envoi possible, dans chaque état : c'est le moment où
+    /// l'on rejoint.
+    fn check(m: Self, s: ImState, mut broken: Vec<verify.FailureId>) {
+        let whos: Vec<u8> = []
+        im_whos(m, mut whos)
+        for who in whos {
+            let .Some(k) = im_find(m, s, who) else { continue }
+            let t = im_task(s, k)
+            if t.owner != who / 2 { im_broke(mut broken, "proprietaire", "autre") }
+            if t.setting != who % 2 { im_broke(mut broken, "reglages", "autres") }
+            if t.status == .Failed { im_broke(mut broken, "rejoignable", "echouee") }
+            if t.status == .Cancelled { im_broke(mut broken, "rejoignable", "annulee") }
+            if t.status == .Expired { im_broke(mut broken, "rejoignable", "expiree") }
+            if t.status == .Fallback { im_broke(mut broken, "rejoignable", "repli") }
+            let other = im_task(s, 1 - k)
+            if k != s.newest && other.owner == who / 2 && other.setting == who % 2 && im_live(other.status) {
+                im_broke(mut broken, "recente", "ancienne")
+            }
+        }
+    }
+}
+
+fn im_name(a: ImAct) -> str {
+    match a {
+        .Search(e, who) => "cherche-$e-$who",
+        .Create(e) => "cree-$e",
+        .Make(who) => "tache-$who",
+        .Start(k) => "part-$k",
+        .Finish(k) => "finit-$k",
+        .Fall(k) => "repli-$k",
+        .Fail(k) => "echoue-$k",
+        .Cancel(k) => "annule-$k",
+        .Expire(k) => "expire-$k",
+    }
+}
+
+impl verify.Named<ImAct> for ImModel {
+    fn action_name(_m: Self, a: ImAct) -> str { im_name(a) }
+}
+
+fn im_proof(m: ImModel) -> verify.Proof<ImAct> {
+    verify.spec<ImModel, ImState, ImAct>(m).try_explore(.{ name: "envois" }).verdict
+}
+
+test "le modèle des envois identiques est prouvé avec deux comptes, l'inconnu et deux réglages" {
+    match im_proof(ImModel { bug: .None }) {
+        verify.Proof.Proved { stats: .Graph { states, edges, depth, .. } } => {
+            assert states == 3715 && edges == 8328 && depth == 10
+        },
+        _ => assert false,
+    }
+}
+
+fn im_broken(bug: ImBug, name: str, op: str, what: str) -> verify.BreakVerdict {
+    verify.breaks(name, im_proof(ImModel { bug }), op: .Some(op.clone()), kind: .Some(verify.FailureKind.Custom(what.clone())))
+}
+
+test "chaque règle des envois identiques a une variante fautive détectée" {
+    verify.assert_all_break([
+        im_broken(.AnyOwner, "la recherche ignore le propriétaire", "proprietaire", "autre"),
+        im_broken(.UnknownMatchesAll, "l'inconnu rejoint tout le monde", "proprietaire", "autre"),
+        im_broken(.IgnoreSetting, "la recherche ignore les réglages", "reglages", "autres"),
+        im_broken(.JoinFailed, "une tâche échouée est rejointe", "rejoignable", "echouee"),
+        im_broken(.JoinCancelled, "une tâche annulée est rejointe", "rejoignable", "annulee"),
+        im_broken(.JoinExpired, "une tâche expirée est rejointe", "rejoignable", "expiree"),
+        im_broken(.JoinFallback, "un repli du LLM est rejoint", "rejoignable", "repli"),
+        im_broken(.Oldest, "la plus ancienne est rendue", "recente", "ancienne"),
+    ])
+}
+
+test "les deux envois simultanés peuvent créer deux tâches, ce qui est accepté" {
+    let m = ImModel { bug: .None }
+    let rt = verify.ReachTracker.new()
+    let names = ["deux tâches pour les mêmes envois", "un envoi rejoint l'autre", "recherche après une fin non rejoignable"]
+    for name in names { rt.expect(.Sometimes, name) }
+    let found = verify.spec<ImModel, ImState, ImAct>(m).try_explore(.{ name: "envois" })
+    for i in 0..found.space.states_len() {
+        let .Some(s) = found.space.get_cloned(i) else { continue }
+        let both = s.s0 is .Created(_) && s.s1 is .Created(_)
+        let _ = rt.sometimes(
+            "deux tâches pour les mêmes envois",
+            both && s.t0.owner == s.t1.owner && s.t0.setting == s.t1.setting && im_live(s.t0.status) && im_live(s.t1.status),
+        )
+        let _ = rt.sometimes("un envoi rejoint l'autre", s.s0 is .Created(_) && s.s1 is .Joined(_))
+        let _ = rt.sometimes(
+            "recherche après une fin non rejoignable",
+            s.s0 is .Created(_) && s.s1 is .Missed(_) && s.t0.status != .Absent && !im_live(s.t0.status),
+        )
+    }
+    rt.assert_all()
+}

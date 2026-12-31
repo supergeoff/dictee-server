@@ -1,0 +1,27 @@
+/// Données générées sur l'expiration du jeton reçu du fournisseur OIDC.
+namespace dictee
+
+/// La graine commune aux propriétés de ce fichier.
+const GP_OIDC_SEED: u64 = 20_270_102
+
+test "gp : un jeton bearer n'est présenté que s'il expire dans 60 secondes au moins, quel que soit l'entier" {
+    let rt = verify.ReachTracker.new()
+    for name in ["accepté", "refusé", "borne basse"] { rt.expect(.Sometimes, name) }
+    verify.property(seed: GP_OIDC_SEED, trials: 3000) { mut t =>
+        let now: i64 = 1_700_000_000 + t.int_span(0, 1000)
+        let at: i64 = match t.pick(5) {
+            0 => std.i64.MIN + t.int_span(0, 61),
+            1 => std.i64.MAX - t.int_span(0, 3),
+            2 => now + t.int_span(-200, 200),
+            _ => t.draw<i64>(),
+        }
+        let written: J = if t.bool() { .Int(at) } else { .Str("$at") }
+        let token = J.Obj([("token_type", .Str("Bearer")), ("expires_at", move written)])
+        let accepted: bool = (try check_presentable(token, now.to_f64())).is_ok()
+        let _ = rt.sometimes("accepté", accepted)
+        let _ = rt.sometimes("refusé", !accepted)
+        let _ = rt.sometimes("borne basse", at == std.i64.MIN)
+        accepted == (at >= now + 60)
+    }
+    rt.assert_all()
+}
