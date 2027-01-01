@@ -39,11 +39,9 @@ test "de longues suites d'espaces ou de parenthèses se lisent vite" {
     assert std.perf.now_ns() - start < 1_000_000_000
 }
 
-test "le bloc donné au LLM" {
+test "les termes seuls, tels qu'un moteur les reçoit" {
     let entries = parse_glossary("Nemotron (souvent entendu : némo trône, nemo tron)\nMagpie")
     assert std.text.join(glossary_terms(entries.view_of()), ",") == "Nemotron,Magpie"
-    assert glossary_prompt(entries.view_of()) == "Glossary:\n- Nemotron (often heard as: némo trône, nemo tron)\n- Magpie"
-    assert glossary_prompt([]) == ""
 }
 
 test "les consignes par défaut tiennent sur une ligne sans espace de bord" {

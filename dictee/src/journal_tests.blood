@@ -80,8 +80,8 @@ test "gp : LOG-09 une transcription réussie, échouée, annulée ou en flux n'�
                 let working = fork { app.runner.serve() }
                 RnControl.says(["GPTEXTE7Q"])
                 let cases: Vec<(Vec<(str, str)>, u8)> = [
-                    ([("model", "dictee")], 1u8), ([("model", "dictee-clean")], 2), ([("model", "dictee-diarize")], 3),
-                    ([("stream", "true")], 4), ([("model", "dictee-clean"), ("stream", "true")], 5),
+                    ([("model", "dictee")], 1u8), ([("model", "whisper-1")], 2), ([("model", "dictee-diarize")], 3),
+                    ([("stream", "true")], 4), ([("model", "dictee-diarize"), ("stream", "true")], 5),
                     ([("response_format", "verbose_json")], 6),
                 ]
                 for case in cases {
@@ -159,7 +159,7 @@ test "gp : les lignes de tâche et de requête tiennent sur une ligne et ne repr
         let task = Task {
             id: "t1", owner: if t.bool() { .Some(t.int_span(1, 1000)) } else { .None }, model: secret.clone(),
             params: TaskParams {
-                language: secret.clone(), mode: .Clean, glossary: [], instructions: .Some(secret.clone()),
+                language: secret.clone(), mode: .Diarize, glossary: [GlossaryEntry { term: secret.clone() }],
             },
             response_format: secret.clone(), granularities: [secret.clone()], upload_sha256: secret.clone(),
             status: .Failed, error_code: if failed { .Some("failed") } else { .None },
@@ -172,7 +172,7 @@ test "gp : les lignes de tâche et de requête tiennent sur une ligne et ne repr
         let absent = t.bool()
         let _ = rt.sometimes("nombres absents", absent)
         let stats = RunStats {
-            chunks: if absent { .None } else { .Some(3) }, llm_ms: if absent { .None } else { .Some(5) },
+            chunks: if absent { .None } else { .Some(3) },
             retries: 0, engine_ms: 1,
         }
         let line = task_line(task, stats)

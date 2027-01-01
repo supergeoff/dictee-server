@@ -2,8 +2,6 @@
 namespace dictee
 
 pub struct Settings {
-    pub litellm_url: str
-    pub litellm_api_key: str
     pub openwebui_service_key: str
     pub oidc_issuer: str
     pub oidc_client_id: str
@@ -24,7 +22,6 @@ pub struct Settings {
     pub tts_url: str
     pub tts_sample_rate: i64
     pub tts_max_concurrent: u64
-    pub cleanup_model: str
     pub default_voice: str
     pub long_audio_seconds: f64
     pub max_upload_mb: i64
@@ -36,10 +33,9 @@ pub struct Settings {
 }
 
 /// Toutes les variables que dictee lit.
-pub const SETTING_NAMES: [str; 30] = [
-    "CLEANUP_MODEL", "CRISPASR_API_KEY", "CRISPASR_URL", "DB_PATH", "DEFAULT_VOICE", "DIAR_METHOD", "LITELLM_API_KEY",
-    "LITELLM_URL", "LIVE_COMMAND", "LIVE_ENGINE", "LIVE_MAX_SESSIONS", "LIVE_MODEL_PATH", "LIVE_STREAM_ARGS",
-    "LIVE_THREADS", "LIVE_VAD_MODEL_PATH", "LONG_AUDIO_SECONDS", "MAX_QUEUED_LONG", "MAX_UPLOAD_MB", "OIDC_CLIENT_ID",
+pub const SETTING_NAMES: [str; 27] = [
+    "CRISPASR_API_KEY", "CRISPASR_URL", "DB_PATH", "DEFAULT_VOICE", "DIAR_METHOD", "LIVE_COMMAND", "LIVE_ENGINE",
+    "LIVE_MAX_SESSIONS", "LIVE_MODEL_PATH", "LIVE_STREAM_ARGS", "LIVE_THREADS", "LIVE_VAD_MODEL_PATH", "LONG_AUDIO_SECONDS", "MAX_QUEUED_LONG", "MAX_UPLOAD_MB", "OIDC_CLIENT_ID",
     "OIDC_CLIENT_SECRET", "OIDC_ISSUER", "OPENWEBUI_SERVICE_KEY", "PUBLIC_URL", "SESSION_SECRET", "STT_ENGINE",
     "TASK_RETENTION_HOURS", "TTS_ENGINE", "TTS_MAX_CONCURRENT", "TTS_SAMPLE_RATE", "TTS_URL",
 ]
@@ -66,7 +62,7 @@ pub fn read_settings(env: Map<str, str>) -> Settings fails { BadSettings } {
     choose(env, "TTS_ENGINE", "openai")?
     let missing: Vec<str> = []
     for name in [
-        "LITELLM_URL", "LITELLM_API_KEY", "OPENWEBUI_SERVICE_KEY", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET",
+        "OPENWEBUI_SERVICE_KEY", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET",
         "PUBLIC_URL", "SESSION_SECRET", "CRISPASR_API_KEY",
     ] {
         if given(env, name) is .None { missing.push(name.clone()) }
@@ -85,8 +81,6 @@ pub fn read_settings(env: Map<str, str>) -> Settings fails { BadSettings } {
     Settings {
         tts_max_concurrent: at_least_one("TTS_MAX_CONCURRENT", tts_max_concurrent)?,
         live_max_sessions: at_least_one("LIVE_MAX_SESSIONS", live_max_sessions)?,
-        litellm_url: text_of(env, "LITELLM_URL", ""),
-        litellm_api_key: text_of(env, "LITELLM_API_KEY", ""),
         openwebui_service_key: text_of(env, "OPENWEBUI_SERVICE_KEY", ""),
         oidc_issuer: text_of(env, "OIDC_ISSUER", ""),
         oidc_client_id: text_of(env, "OIDC_CLIENT_ID", ""),
@@ -103,7 +97,6 @@ pub fn read_settings(env: Map<str, str>) -> Settings fails { BadSettings } {
         live_stream_args: shell_words(text_of(env, "LIVE_STREAM_ARGS", ""))?,
         tts_url: text_of(env, "TTS_URL", "http://phonon:8880"),
         tts_sample_rate,
-        cleanup_model: text_of(env, "CLEANUP_MODEL", "simple"),
         default_voice: text_of(env, "DEFAULT_VOICE", "Lucien"),
         long_audio_seconds,
         max_upload_mb,

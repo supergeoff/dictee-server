@@ -197,16 +197,6 @@ pub fn check_stream(state: RunState) -> str needs { RunWorld } fails { RunFail }
     "$count deltas pour ${fixed(seconds, 0)} s d'audio, dont la concaténation égale le texte de transcript.text.done aux espaces près ; premier delta après ${fixed(streamed.first_delta, 1)} s, fin après ${fixed(streamed.seconds, 1)} s"
 }
 
-pub fn check_clean(state: RunState) -> str needs { RunWorld } fails { RunFail } {
-    let result = run_result(state.key, "dictee-clean", state.dialogue.view_of())?
-    run_expect(result.status == 200, "HTTP ${result.status} ${result.body}")?
-    run_expect(
-        result.text == state.rest_text,
-        "${py_repr(result.text)} au lieu du texte de `dictee` ${py_repr(state.rest_text)}",
-    )?
-    "200 et le même texte que dictee, en ${fixed(result.seconds, 1)} s"
-}
-
 /// Le début de chaque format de synthèse ; le `pcm` n'a pas de signature.
 pub fn run_signatures(format: str) -> Vec<Vec<u8>> {
     match format {

@@ -147,7 +147,7 @@ pub shareable service Tasks {
     /// La tâche de ce propriétaire ; `None` aussi pour un autre propriétaire ou une tâche effacée à `now`.
     fn visible(id: str, owner: Option<i64>, now: i64) -> Option<Task> fails { StoreError };
     /// La plus récente des tâches du propriétaire qu'un même envoi peut rejoindre : en file, en cours, ou réussie et pas
-    /// effacée à `now`. Une reformulation qui s'est repliée sur le texte brut ne se rejoint pas.
+    /// effacée à `now`.
     fn find_identical(owner: Option<i64>, upload_sha256: str, params_digest: str, now: i64) -> Option<Task>
         fails { StoreError };
     /// Passe la tâche en cours et compte ce démarrage ; `started_at` garde la date du premier.
@@ -297,8 +297,7 @@ select * from tasks where id = ? and owner is ? and (expires_at is null or expir
         fails { StoreError } {
         first_task(ask(lock, path, """
 select * from tasks where owner is ? and upload_sha256 = ? and params_sha256 = ?
-and (status in ('queued', 'in_progress') or (status = 'completed' and expires_at > ?
-and (mode != 'clean' or json_extract(result, '$$.decision') in ('cleaned', 'short', 'long'))))
+and (status in ('queued', 'in_progress') or (status = 'completed' and expires_at > ?))
 order by created_at desc, id desc limit 1
 """, [maybe_int(owner), text(upload_sha256), text(params_digest), .Int(now)])?)?
     }
@@ -551,7 +550,6 @@ fn first_task(rows: bsqlite.RowSet) -> Option<Task> fails { StoreError } {
 @derive(std.Json)
 struct StoredParams {
     glossary: Vec<GlossaryEntry>
-    instructions: Option<str>
 }
 
 /// La tâche de la ligne `i`, dans l'ordre des colonnes de la table.
@@ -576,7 +574,6 @@ fn task_at(rows: bsqlite.RowSet, i: u64) -> Task fails { StoreError } {
             language: cell_text(rows, i, 4),
             mode,
             glossary: kept.glossary,
-            instructions: kept.instructions,
         },
         response_format: cell_text(rows, i, 5),
         granularities,
@@ -653,8 +650,6 @@ fn result_json(r: TaskResult) -> J {
         ("segments", segments_json(r.segments)),
         ("duration", .Float(r.duration)),
         ("language", .Str(r.language.clone())),
-        ("cleaned", opt_str(r.cleaned)),
-        ("decision", opt_str(r.decision)),
     ])
 }
 
@@ -668,9 +663,9 @@ fn names_json(names: Vec<str>) -> str {
     dump(.List(out), .Stored)
 }
 
-/// La colonne `params` : le glossaire et les consignes. La langue et le mode ont chacun leur colonne.
+/// La colonne `params` : le glossaire. La langue et le mode ont chacun leur colonne.
 fn params_json(p: TaskParams) -> str {
-    dump(.Obj([("glossary", glossary_json(p.glossary)), ("instructions", opt_str(p.instructions))]), .Stored)
+    dump(.Obj([("glossary", glossary_json(p.glossary))]), .Stored)
 }
 
 /// L'empreinte des réglages : deux envois qui la partagent se traitent de même.
@@ -679,18 +674,14 @@ pub fn TaskParams.digest(p: TaskParams) -> str {
         ("language", .Str(p.language.clone())),
         ("mode", .Str(p.mode.name())),
         ("glossary", glossary_json(p.glossary)),
-        ("instructions", opt_str(p.instructions)),
     ])
     sha256_hex(std.bytes.of_str(dump(fields, .Stored)))
 }
 
-/// La transcription à rendre : le texte reformulé quand il existe, sinon le texte brut.
+/// La transcription à rendre.
 pub fn TaskResult.transcript(r: TaskResult) -> Transcript {
     Transcript {
-        text: match r.cleaned {
-            .Some(t) => t.clone(),
-            .None => r.text.clone(),
-        },
+        text: r.text.clone(),
         words: r.words.clone(),
         duration: r.duration,
         language: r.language.clone(),

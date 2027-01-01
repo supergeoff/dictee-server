@@ -1,4 +1,4 @@
-/// Types partagés entre les moteurs audio, la reformulation, le registre et les routes.
+/// Types partagés entre les moteurs audio, le registre et les routes.
 namespace dictee
 
 @derive(std.Eq, std.Json)
@@ -36,14 +36,12 @@ pub struct Transcript {
 @derive(Copy, std.Eq)
 pub enum Mode {
     Raw,
-    Clean,
     Diarize,
 }
 
 pub fn Mode.name(m: Mode) -> str {
     match m {
         .Raw => "raw",
-        .Clean => "clean",
         .Diarize => "diarize",
     }
 }
@@ -51,7 +49,6 @@ pub fn Mode.name(m: Mode) -> str {
 pub fn mode_named(name: str) -> Option<Mode> {
     match name {
         "raw" => .Some(.Raw),
-        "clean" => .Some(.Clean),
         "diarize" => .Some(.Diarize),
         _ => .None,
     }
@@ -72,12 +69,11 @@ pub struct Profile {
 }
 
 /// Réglages figés à la création d'une tâche : une reprise travaille avec eux, pas avec ceux du compte à ce moment.
-/// `language` est le code que le moteur reçoit ; `instructions` n'est rempli que pour `Mode.Clean`.
+/// `language` est le code que le moteur reçoit .
 pub struct TaskParams {
     pub language: str
     pub mode: Mode
     pub glossary: Vec<GlossaryEntry>
-    pub instructions: Option<str>
 }
 
 /// Résultat d'une tâche sous sa forme neutre : le format de réponse se choisit à la lecture.
@@ -88,8 +84,6 @@ pub struct TaskResult {
     pub segments: Option<Vec<Segment>>
     pub duration: f64
     pub language: str
-    pub cleaned: Option<str> = .None
-    pub decision: Option<str> = .None
 }
 
 /// Un morceau d'un fichier entier : sa tranche d'audio en secondes, son texte et ses mots, déjà décalés.

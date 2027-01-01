@@ -10,9 +10,9 @@ namespace dictee
 /// même empreinte, et changer de moteur ne sépare donc pas les tâches.
 fn ir_params(setting: u8) -> TaskParams {
     if setting == 0 {
-        TaskParams { language: "fr", mode: .Raw, glossary: [], instructions: .None }
+        TaskParams { language: "fr", mode: .Raw, glossary: [] }
     } else {
-        TaskParams { language: "fr", mode: .Clean, glossary: [], instructions: .Some("Sois bref.") }
+        TaskParams { language: "fr", mode: .Raw, glossary: [GlossaryEntry { term: "Nemotron" }] }
     }
 }
 
@@ -73,22 +73,10 @@ fn ir_do(r: Runner, path: Vec<ImAct>, at: u64, run: u64, mut h: IrHand) needs { 
             h.made += 1
         },
         .Start(k) => { let _ = Tasks.start(ir_id(run, k), now)? },
-        .Finish(k) | .Fall(k) => {
-            let found = Tasks.find(ir_id(run, k))?
-            let clean_mode = match found {
-                .Some(t) => t.params.mode == .Clean,
-                .None => false,
-            }
-            let decision: Option<str> = if path[at] is .Fall(_) {
-                .Some("llm_error")
-            } else if clean_mode {
-                .Some("cleaned")
-            } else {
-                .None
-            }
+        .Finish(k) => {
             let until = if ir_expired_later(path, at, k) { now - 1 } else { now + 86400 }
             let _ = Tasks.complete(ir_id(run, k), TaskResult {
-                text: "a", words: [], segments: .None, duration: 1.0, language: "fr", decision,
+                text: "a", words: [], segments: .None, duration: 1.0, language: "fr",
             }, now, until)?
         },
         .Fail(k) => { let _ = Tasks.mark_failed(ir_id(run, k), "engine_failed", "x", now, now + 86400)? },
@@ -110,22 +98,13 @@ fn ir_look_task(run: u64, k: u8) -> (ImTask, i64) needs { Tasks, std.sys.Clock }
         .InProgress => .Running,
         .Failed => .Failed,
         .Cancelled => .Cancelled,
-        .Completed => {
-            let fell = match t.result {
-                .Some(result) => match result.decision {
-                    .Some(d) => d == "llm_error",
-                    .None => false,
-                },
-                .None => false,
-            }
-            if expired { .Expired } else if fell { .Fallback } else { .Done }
-        },
+        .Completed => if expired { .Expired } else { .Done },
     }
     let owner: u8 = match t.owner {
         .Some(n) => n.to_u8(),
         .None => 0,
     }
-    (ImTask { status, owner, setting: if t.params.mode == .Clean { 1 } else { 0 } }, t.created_at)
+    (ImTask { status, owner, setting: if t.params.glossary.is_empty() { 0 } else { 1 } }, t.created_at)
 }
 
 fn ir_run(r: Runner, m: ImModel, path: Vec<ImAct>, run: u64) -> ImState
@@ -200,27 +179,27 @@ fn ir_conform(settings: Settings, m: ImModel) -> (u64, u64) needs { TaskWorld, s
 }
 
 @tag("verify")
-test "la vraie recherche suit le modèle : avec reformulation, la première tâche d'un compte" {
+test "la vraie recherche suit le modèle : avec glossaire, la première tâche d'un compte" {
     provide { RnHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-envois")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let settings = rn_prepare(dir.path())?
         provide { Store.File(settings.db_path), RnFake } {
             let (states, runs) = ir_conform(settings, ImModel { bug: .None, owners: 2, settings: 1, senders: false, direct: true, first: 3 })?
-            assert states == 106 && runs == 248
+            assert states == 79 && runs == 164
         }
     }
 }
 
 @tag("verify")
-test "la vraie recherche suit le modèle : avec reformulation, la première tâche de l'inconnu" {
+test "la vraie recherche suit le modèle : avec glossaire, la première tâche de l'inconnu" {
     provide { RnHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-envois")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let settings = rn_prepare(dir.path())?
         provide { Store.File(settings.db_path), RnFake } {
             let (states, runs) = ir_conform(settings, ImModel { bug: .None, owners: 2, settings: 1, senders: false, direct: true, first: 1 })?
-            assert states == 106 && runs == 248
+            assert states == 79 && runs == 164
         }
     }
 }
@@ -233,20 +212,20 @@ test "la vraie recherche suit le modèle : un compte, la première tâche en tex
         let settings = rn_prepare(dir.path())?
         provide { Store.File(settings.db_path), RnFake } {
             let (states, runs) = ir_conform(settings, ImModel { bug: .None, owners: 1, senders: false, direct: true, first: 2 })?
-            assert states == 85 && runs == 182
+            assert states == 79 && runs == 164
         }
     }
 }
 
 @tag("verify")
-test "la vraie recherche suit le modèle : un compte, la première tâche reformulée" {
+test "la vraie recherche suit le modèle : un compte, la première tâche avec glossaire" {
     provide { RnHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-envois")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let settings = rn_prepare(dir.path())?
         provide { Store.File(settings.db_path), RnFake } {
             let (states, runs) = ir_conform(settings, ImModel { bug: .None, owners: 1, senders: false, direct: true, first: 3 })?
-            assert states == 99 && runs == 226
+            assert states == 79 && runs == 164
         }
     }
 }
@@ -259,23 +238,18 @@ test "la vraie recherche suit le modèle : deux envois qui cherchent puis créen
         let settings = rn_prepare(dir.path())?
         provide { Store.File(settings.db_path), RnFake } {
             let (states, runs) = ir_conform(settings, ImModel { bug: .None, owners: 1, settings: 1 })?
-            assert states == 144 && runs == 309
+            assert states == 112 && runs == 213
         }
     }
 }
 
 test "chaque champ des réglages change l'empreinte" {
-    let base = TaskParams { language: "fr", mode: .Clean, glossary: [], instructions: .Some("a") }
+    let base = TaskParams { language: "fr", mode: .Raw, glossary: [] }
     let others = [
-        TaskParams { language: "en", mode: .Clean, glossary: [], instructions: .Some("a") },
-        TaskParams { language: "fr", mode: .Raw, glossary: [], instructions: .Some("a") },
-        TaskParams { language: "fr", mode: .Clean, glossary: [GlossaryEntry { term: "x" }], instructions: .Some("a") },
-        TaskParams {
-            language: "fr", mode: .Clean, glossary: [GlossaryEntry { term: "x", heard_as: ["y"] }],
-            instructions: .Some("a"),
-        },
-        TaskParams { language: "fr", mode: .Clean, glossary: [], instructions: .Some("b") },
-        TaskParams { language: "fr", mode: .Clean, glossary: [], instructions: .None },
+        TaskParams { language: "en", mode: .Raw, glossary: [] },
+        TaskParams { language: "fr", mode: .Diarize, glossary: [] },
+        TaskParams { language: "fr", mode: .Raw, glossary: [GlossaryEntry { term: "x" }] },
+        TaskParams { language: "fr", mode: .Raw, glossary: [GlossaryEntry { term: "x", heard_as: ["y"] }] },
     ]
     let digests = Set.new<str>()
     assert digests.insert(base.digest())

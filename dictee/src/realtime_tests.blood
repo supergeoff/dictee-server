@@ -72,7 +72,7 @@ linear struct Peer {
 fn test_settings(db: str) -> Settings fails { BadSettings } {
     let env = Map.new<str, str>()
     for name in [
-        "LITELLM_URL", "LITELLM_API_KEY", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "PUBLIC_URL",
+        "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "PUBLIC_URL",
         "SESSION_SECRET", "CRISPASR_API_KEY",
     ] { env.insert(name.clone(), "x") }
     env.insert("OPENWEBUI_SERVICE_KEY", "service")

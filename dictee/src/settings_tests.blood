@@ -3,7 +3,7 @@ namespace dictee
 fn required() -> Map<str, str> {
     let env = Map.new<str, str>()
     for name in [
-        "LITELLM_URL", "LITELLM_API_KEY", "OPENWEBUI_SERVICE_KEY", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET",
+        "OPENWEBUI_SERVICE_KEY", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET",
         "PUBLIC_URL", "SESSION_SECRET", "CRISPASR_API_KEY",
     ] { env.insert(name.clone(), "x") }
     env
@@ -17,12 +17,18 @@ fn refusal(name: str, value: str) -> str {
 
 test "les valeurs par défaut" {
     let s = read_settings(required())?
-    assert s.cleanup_model == "simple" && s.default_voice == "Lucien" && s.long_audio_seconds == 600.0
+    assert s.default_voice == "Lucien" && s.long_audio_seconds == 600.0
     assert s.max_upload_mb == 300 && s.max_queued_long == 3 && s.task_retention_hours == 24.0
     assert s.db_path == "/data/dictee.db" && s.tasks_dir() == "/data/tasks"
     assert s.crispasr_url == "http://crispasr:8080" && s.diar_method == "sortformer"
     assert s.live_max_sessions == 2 && s.live_threads == 4 && s.live_stream_args.is_empty()
     assert s.tts_url == "http://phonon:8880" && s.tts_sample_rate == 24000 && s.tts_max_concurrent == 1
+}
+
+test "dictee démarre sans passerelle LLM" {
+    let env = required()
+    for name in ["LITELLM_URL", "LITELLM_API_KEY", "CLEANUP_MODEL"] { let _ = env.remove(name) }
+    assert (try read_settings(env)) is .Ok(_)
 }
 
 test "les refus nomment la variable" {
@@ -44,7 +50,7 @@ test "LIVE_STREAM_ARGS se découpe comme une ligne de shell" {
 test "CFG-04 et CFG-05 chaque variable remplace sa valeur par défaut" {
     let env = required()
     let values: Vec<(str, str)> = [
-        ("CLEANUP_MODEL", "autre"), ("DEFAULT_VOICE", "Sofia"), ("LONG_AUDIO_SECONDS", "120"), ("MAX_UPLOAD_MB", "50"),
+        ("DEFAULT_VOICE", "Sofia"), ("LONG_AUDIO_SECONDS", "120"), ("MAX_UPLOAD_MB", "50"),
         ("MAX_QUEUED_LONG", "5"), ("TASK_RETENTION_HOURS", "1.5"), ("DB_PATH", "/var/lib/dictee/main.db"),
         ("CRISPASR_URL", "http://moteur.exemple.test:9000"), ("DIAR_METHOD", "pyannote"),
         ("LIVE_COMMAND", "/opt/crispasr/crispasr"), ("LIVE_MODEL_PATH", "/m/live.gguf"),
@@ -54,7 +60,7 @@ test "CFG-04 et CFG-05 chaque variable remplace sa valeur par défaut" {
     ]
     for v in values { env.insert(v.0.clone(), v.1.clone()) }
     let s = read_settings(env)?
-    assert s.cleanup_model == "autre" && s.default_voice == "Sofia" && s.long_audio_seconds == 120.0
+    assert s.default_voice == "Sofia" && s.long_audio_seconds == 120.0
     assert s.max_upload_mb == 50 && s.max_queued_long == 5 && s.task_retention_hours == 1.5
     assert s.db_path == "/var/lib/dictee/main.db" && s.tasks_dir() == "/var/lib/dictee/tasks"
     assert s.crispasr_url == "http://moteur.exemple.test:9000" && s.diar_method == "pyannote"
@@ -68,7 +74,7 @@ test "CFG-04 et CFG-05 chaque variable remplace sa valeur par défaut" {
 test "CFG-04 les variables obligatoires sont lues, et toutes les absentes sont nommées à la fois" {
     let s = read_settings(required())?
     for value in [
-        s.litellm_url, s.litellm_api_key, s.openwebui_service_key, s.oidc_issuer, s.oidc_client_id,
+        s.openwebui_service_key, s.oidc_issuer, s.oidc_client_id,
         s.oidc_client_secret, s.public_url, s.session_secret, s.crispasr_api_key,
     ] { assert value == "x" }
     let said = try { let _ = read_settings(Map.new<str, str>())?; "" } catch { BadSettings { message } => message }

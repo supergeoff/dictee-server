@@ -9,7 +9,7 @@ bundle AppHost = {
 
 fn app_settings(db: str, issuer: str = "http://127.0.0.1:1") -> Settings fails { BadSettings } {
     let env = Map.new<str, str>()
-    for name in ["LITELLM_URL", "LITELLM_API_KEY", "OIDC_CLIENT_SECRET", "CRISPASR_API_KEY"] {
+    for name in ["OIDC_CLIENT_SECRET", "CRISPASR_API_KEY"] {
         env.insert(name.clone(), "x")
     }
     env.insert("OPENWEBUI_SERVICE_KEY", "x")

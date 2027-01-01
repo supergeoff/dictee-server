@@ -71,7 +71,7 @@ fn qr_id(prefix: str, i: u8) -> str { "$prefix-$i" }
 fn qr_task(id: str, seconds: f64) -> Task needs { Tasks } fails { StoreError } {
     Tasks.create(NewTask {
         id: id.clone(), owner: .Some(1), model: "dictee",
-        params: TaskParams { language: "fr", mode: .Raw, glossary: [], instructions: .None },
+        params: TaskParams { language: "fr", mode: .Raw, glossary: [] },
         response_format: "json", granularities: [], upload_sha256: "ab", duration: seconds,
     }, 100)?
 }

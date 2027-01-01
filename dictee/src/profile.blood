@@ -150,14 +150,3 @@ pub fn glossary_terms(entries: [GlossaryEntry]) -> Vec<str> {
     for entry in entries { terms.push(entry.term.clone()) }
     terms
 }
-
-/// Le glossaire en anglais pour le modèle de reformulation ; chaîne vide sans aucun terme.
-pub fn glossary_prompt(entries: [GlossaryEntry]) -> str {
-    if entries.len() == 0 { return "" }
-    let out = "Glossary:"
-    for entry in entries {
-        out.push("\n- ${entry.term}")
-        if !entry.heard_as.is_empty() { out.push(" (often heard as: ${std.text.join(entry.heard_as, ", ")})") }
-    }
-    out
-}

@@ -1,7 +1,7 @@
 /// Dictée en direct : `/v1/realtime?intent=transcription`, au format du Realtime d'OpenAI en mode transcription.
 ///
 /// dictee relaie l'audio du client vers une session du moteur de dictée en direct et traduit les événements dans les
-/// deux sens. La dictée en direct ne rend que le texte brut, sans reformulation ni personnes ; elle n'est pas
+/// deux sens. La dictée en direct ne rend que le texte brut, sans personnes ; elle n'est pas
 /// enregistrée et ne passe pas par la file des tâches longues.
 ///
 /// Une connexion compte trois tâches, qui se parlent par des canaux : la lecture du client, les sessions du moteur, et

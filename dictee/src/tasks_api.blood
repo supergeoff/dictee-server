@@ -107,9 +107,7 @@ pub fn get_task(r: Request, id: str, app: App) -> Reply
 fn check_reading_format(mode: Mode, format: str) fails { ApiError } {
     // Le traitement brut accepte tous les formats connus : `resolve_mode` refuse les autres.
     let _ = resolve_mode("", format)?
-    let refused = (mode == .Raw && format == "diarized_json")
-        || (mode == .Clean && format != "json" && format != "text")
-    if refused {
+    if mode == .Raw && format == "diarized_json" {
         fail ApiError {
             status: 400,
             message: "The requested format is incompatible with the task's processing mode.",

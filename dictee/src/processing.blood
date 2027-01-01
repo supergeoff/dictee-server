@@ -24,14 +24,13 @@ pub struct Tuning {
     pub short_workers: u64 = 32
 }
 
-/// Ce qu'une tâche a mesuré, pour sa ligne de journal. `chunks` manque pour une réunion, `llm_ms` sans reformulation.
+/// Ce qu'une tâche a mesuré, pour sa ligne de journal. `chunks` manque pour une réunion.
 /// `engine_ms` compte les appels de transcription, essais manqués compris, sans les pauses.
 @derive(Copy)
 pub struct RunStats {
     pub chunks: Option<u64> = .None
     pub retries: u64 = 0
     pub engine_ms: i64 = 0
-    pub llm_ms: Option<i64> = .None
 }
 
 /// Le dossier d'une tâche, où son audio attend le traitement.
@@ -221,25 +220,12 @@ pub fn process_task(task: Task, settings: Settings, tuning: Tuning, stats: std.s
         text = heard.clone()
         words = timed.clone()
     }
-    let cleaned: Option<str> = .None
-    let decision: Option<str> = .None
-    if task.params.mode == .Clean {
-        let started = std.sys.Clock.now()
-        let instructions: str = task.params.instructions ?? ""
-        let result = clean(text, instructions, glossary_prompt(task.params.glossary.view_of()), settings)
-        let spent = elapsed_ms(started)
-        stats.with { mut s => s.llm_ms = .Some(spent) }
-        cleaned = .Some(result.text.clone())
-        decision = .Some(result.decision.clone())
-    }
     TaskResult {
         text,
         words,
         segments,
         duration: task.duration,
         language: to_iso_language(.Some(task.params.language.clone()))?,
-        cleaned,
-        decision,
     }
 }
 

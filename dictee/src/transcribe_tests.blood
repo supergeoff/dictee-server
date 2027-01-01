@@ -44,13 +44,13 @@ test "SSE-05 : le glossaire corrige la phrase sans partiel, et le reste après d
 test "LOG-01 : les champs inconnus valent des tirets, et un compte de zéro contradiction s'écrit" {
     let trace = Trace {}
     assert trace_line(trace)
-        == "user=- route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=500 task=-"
+        == "user=- route=transcriptions model=- mode=- audio_s=- engine_ms=- mismatch=- status=500 task=-"
     let full = Trace {
         status: 200, user: "3", model: "dictee", mode: "raw", audio_s: .Some(3.04), engine_ms: .Some(12),
-        llm_ms: .Some(7), decision: "cleaned", mismatch: .Some(0), task: "trn_x",
+        mismatch: .Some(0), task: "trn_x",
     }
     assert trace_line(full)
-        == "user=3 route=transcriptions model=dictee mode=raw audio_s=3.0 engine_ms=12 llm_ms=7 decision=cleaned mismatch=0 status=200 task=trn_x"
+        == "user=3 route=transcriptions model=dictee mode=raw audio_s=3.0 engine_ms=12 mismatch=0 status=200 task=trn_x"
 }
 
 test "LOG-06 : une valeur du client tient sur une ligne" {
@@ -63,7 +63,7 @@ test "LOG-06 : une valeur du client tient sur une ligne" {
 fn tr_task(status: Status, code: Option<str>) -> Task {
     Task {
         id: "trn_x", owner: .None, model: "dictee",
-        params: TaskParams { language: "fr", mode: .Raw, glossary: [], instructions: .None },
+        params: TaskParams { language: "fr", mode: .Raw, glossary: [] },
         response_format: "text", granularities: ["segment"], upload_sha256: "ab", status, error_code: code.clone(),
         error_message: .Some("boom"), duration: 1.23456, progress: 0.66666, cuts: .None,
         result: .Some(TaskResult {
@@ -183,7 +183,7 @@ test "TSK-09 et SSE-08 : un moteur saturé donne 429 à la requête qui attend c
 }
 
 test "LOG-10 et LOG-07 : une requête sans statut fixé est journalisée 500, et les contradictions se comptent" {
-    assert trace_line(Trace {}) == "user=- route=transcriptions model=- mode=- audio_s=- engine_ms=- llm_ms=- decision=- mismatch=- status=500 task=-"
+    assert trace_line(Trace {}) == "user=- route=transcriptions model=- mode=- audio_s=- engine_ms=- mismatch=- status=500 task=-"
     assert trace_line(Trace { mismatch: .Some(2), status: 200, audio_s: .Some(3.04) })
-        == "user=- route=transcriptions model=- mode=- audio_s=3.0 engine_ms=- llm_ms=- decision=- mismatch=2 status=200 task=-"
+        == "user=- route=transcriptions model=- mode=- audio_s=3.0 engine_ms=- mismatch=2 status=200 task=-"
 }

@@ -16,21 +16,19 @@ fn run_failure_of(result: Result<u64, RunFail>) -> str {
     }
 }
 
-test "the eighteen checks run in order, restart last" {
+test "the seventeen checks run in order, restart last" {
     let keys: Vec<str> = []
     for check in run_checks() { keys.push(check.key.clone()) }
-    assert run_joined(keys.view_of()) == "health,voice,synthesis,transcription,language,diarize,stream,clean,formats,background,live,concurrency,rejoin,hangup,streamhangup,longstream,queued,restart"
+    assert run_joined(keys.view_of()) == "health,voice,synthesis,transcription,language,diarize,stream,formats,background,live,concurrency,rejoin,hangup,streamhangup,longstream,queued,restart"
 }
 
 test "a selection pulls the checks it depends on" {
     let none: Vec<str> = []
-    assert run_select(none.view_of()).len() == 18
+    assert run_select(none.view_of()).len() == 17
     let restart: Vec<str> = ["restart"]
     assert run_joined(run_select(restart.view_of()).view_of()) == "health,synthesis,restart"
     let two: Vec<str> = ["streamhangup", "voice"]
     assert run_joined(run_select(two.view_of()).view_of()) == "health,voice,synthesis,transcription,streamhangup"
-    let clean: Vec<str> = ["clean"]
-    assert run_joined(run_select(clean.view_of()).view_of()) == "health,synthesis,transcription,clean"
 }
 
 test "the journal tells which task each request served" {
@@ -164,7 +162,7 @@ test "the test env file carries the given values and one engine key twice" {
     assert text.ends_with("ggml-silero-v6.2.0.bin\n")
     let lines: u64 = 0
     for _ in text.lines() { lines += 1 }
-    assert lines == 31
+    assert lines == 28
 }
 
 test "a command line splits like a shell" {
