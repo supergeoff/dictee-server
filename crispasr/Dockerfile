@@ -1,4 +1,4 @@
-FROM debian:trixie-20261020-slim AS build
+FROM debian:trixie-20261218-slim AS build
 
 ARG BLOOD_VERSION=0.0.28
 ARG BLOOD_SHA256_AMD64=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
@@ -41,7 +41,7 @@ COPY src crispasr/src
 RUN blood build crispasr.main --release -o /usr/local/bin/crispasr-tools
 
 
-FROM debian:trixie-20261020-slim
+FROM debian:trixie-20261218-slim
 
 # La version vient du compose (build.args) et n'est répétée nulle part ailleurs.
 ARG CRISPASR_VERSION

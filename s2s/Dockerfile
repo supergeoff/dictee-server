@@ -1,4 +1,4 @@
-FROM python:3.13-slim
+FROM python:3.14-slim
 
 # Pas de valeur par défaut : le build échoue sans S2S_REF.
 # S2S_REF est un commit, une branche ou un tag de huggingface/speech-to-speech.
