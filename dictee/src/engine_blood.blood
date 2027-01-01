@@ -1,0 +1,73 @@
+/// L'ouverture des modèles de blood-stt (bibliothèque `ears`). Ils ne changent plus après l'ouverture et se partagent
+/// en lecture entre les requêtes.
+namespace dictee
+
+/// Les modèles qui transcrivent les fichiers : Cohere Transcribe, silero et Nemotron.
+pub struct FileModels {
+    pub asr: ears.cohere.Cohere
+    pub vad: ears.vad.Vad
+    pub who: ears.who.Who
+}
+
+/// Les modèles du direct, dans l'ordre où la langue demandée les cherche.
+pub struct LiveModels {
+    pub all: Vec<ears.session.Models>
+}
+
+/// Un modèle absent ou refusé : « <fichier> : <raison> ».
+pub struct BadModel {
+    pub message: str
+}
+
+const LIVE_FILES: [str; 2] = ["live-fr.tzf.gz", "live-en.tzf.gz"]
+
+priv fn open_file_models(dir: str) -> FileModels
+    needs { std.sys.Fs, std.tasks.Tasks, ears.card.Cards } fails { BadModel } {
+    let asr = open_cohere(dir)?
+    let vad = open_vad(dir)?
+    let path = "$dir/diar.gguf"
+    let who = ears.who.open(path) catch { e => fail bad_model("diar.gguf", path, e.why) }
+    // La mémoire des fichiers lus, aussi grande que les modèles, est rendue au système.
+    let _ = std.mem.trim_heap()
+    FileModels { asr, vad, who }
+}
+
+priv fn open_live_models(dir: str) -> LiveModels needs { std.sys.Fs, std.tasks.Tasks } fails { BadModel } {
+    let vad = unpacked(dir, "vad.onnx.gz")?
+    let all: Vec<ears.session.Models> = []
+    for name in LIVE_FILES {
+        let path = "$dir/$name"
+        all.push(ears.voice.models(path, vad) catch { e => fail bad_model(name, path, e.why) })
+    }
+    let _ = std.mem.trim_heap()
+    LiveModels { all }
+}
+
+priv fn open_cohere(dir: str) -> ears.cohere.Cohere
+    needs { std.sys.Fs, std.tasks.Tasks, ears.card.Cards } fails { BadModel } {
+    let path = "$dir/asr.gguf"
+    let file = unpacked(dir, "asr.gguf")?
+    let g = ears.gguf.Gguf.parse(file) catch { e => fail bad_model("asr.gguf", path, e.why) }
+    if g.word("general.architecture", "") != "cohere_v2" {
+        fail bad_model("asr.gguf", path, "ce modèle n'est pas un Cohere Transcribe")
+    }
+    ears.cohere.Cohere.load(g, file) catch { e => fail bad_model("asr.gguf", path, e.why) }
+}
+
+priv fn open_vad(dir: str) -> ears.vad.Vad needs { std.sys.Fs } fails { BadModel } {
+    let file = unpacked(dir, "vad.onnx.gz")?
+    ears.vad.Vad.from_onnx(file) catch { e => fail bad_model("vad.onnx.gz", "$dir/vad.onnx.gz", e.why) }
+}
+
+/// Les octets du fichier `name` de `dir`, décompressés quand son nom finit par `.gz`.
+priv fn unpacked(dir: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { BadModel } {
+    let path = "$dir/$name"
+    ears.voice.read(path) catch { e => fail bad_model(name, path, e.why) }
+}
+
+/// `ears` cite parfois le chemin au début de sa raison : seul le nom du fichier est gardé.
+priv fn bad_model(name: str, path: str, why: str) -> BadModel {
+    let prefix = "$path: "
+    let reason: str = if why.starts_with(prefix) { why[prefix.len()..].clone() } else { why.clone() }
+    BadModel { message: "$name : $reason" }
+}

@@ -1,0 +1,120 @@
+namespace dictee
+
+const HELLO_SHA: str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+
+/// Les cinq préfixes de variables et le fichier que chacun installe.
+const PULLED: [(str, str); 5] = [
+    ("ASR_MODEL", "asr.gguf"), ("DIAR_MODEL", "diar.gguf"), ("VAD_MODEL", "vad.onnx.gz"),
+    ("LIVE_FR_MODEL", "live-fr.tzf.gz"), ("LIVE_EN_MODEL", "live-en.tzf.gz"),
+]
+
+test "l'empreinte d'un fichier se calcule, et celle d'un fichier absent non" {
+    provide { std.sys.SystemFs } {
+        let dir = std.test.TempDir.new_in("/tmp", "pull")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.write_text(dir.join("f")?, "hello")?
+        assert file_sha256(dir.join("f")?) == .Some(HELLO_SHA)
+        assert file_sha256(dir.join("absent")?) is .None
+    }
+}
+
+/// Répond `answers[i]` à la i-ième connexion reçue.
+fn serve_answers(listener: std.os.Fd, answers: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    for reply in answers {
+        let .Ok(fd) = move try std.sys.Net.accept(listener) else { return }
+        let opened: Option<http.Socket> = try http.Socket.from_fd(move fd)
+        let .Some(sock) = move opened else { return }
+        let request = std.bytes.Bytes.new()
+        while std.bytes.find(request, 0, request.len(), b"\r\n\r\n") == request.len() {
+            let got: Option<u64> = try sock.read(mut request, 4096, std.u64.MAX)
+            if (got ?? 0) == 0 { break }
+        }
+        let sent: Option<()> = try sock.write_all(std.bytes.of_str(reply), std.u64.MAX)
+        assert sent is .Some(_)
+        sock.close()
+    }
+}
+
+fn hello(body: str) -> str {
+    "HTTP/1.1 200 OK\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n$body"
+}
+
+test "un modèle n'est installé qu'une fois vérifié" {
+    let address: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(2130706433), port: 0 }
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        tls.Unaudited } {
+    let listener = std.sys.Net.listen(address, .{ backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let answers: Vec<str> = [
+        "HTTP/1.1 302 Found\r\nlocation: /ailleurs\r\ncontent-length: 0\r\n\r\n",
+        "HTTP/1.1 503 Busy\r\ncontent-length: 0\r\n\r\n",
+        hello("hello"),
+        hello("autre"),
+    ]
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Capture, http.LiteralLookup, http.tls.Live, std.tasks.PoolTasks
+    } {
+        let dir = std.test.TempDir.new_in("/tmp", "pull")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let folder: str = dir.path().clone()
+        for (name, _) in PULLED {
+            std.sys.Env.Test.set("${name}_URL", "http://127.0.0.1:$port/m")
+            std.sys.Env.Test.set("${name}_SHA256", HELLO_SHA)
+        }
+        scope {
+            let server = fork { serve_answers(listener, answers) }
+            assert pull_models(folder) == 1
+            std.tasks.Task.cancel(move server)
+        }
+        assert std.sys.Fs.exists("$folder/asr.gguf")?
+        assert !std.sys.Fs.exists("$folder/diar.gguf")?
+        assert !std.sys.Fs.exists("$folder/diar.gguf.tmp")?
+        let said = std.sys.Stdio.Capture.stderr_text()?
+        assert said == "empreinte inattendue pour diar.gguf (attendu $HELLO_SHA)\n"
+    }
+    }
+}
+
+test "les cinq fichiers conformes ne sont pas retéléchargés" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, http.LiteralLookup, tls.Unaudited,
+        http.tls.Live, std.tasks.PoolTasks
+    } {
+        let dir = std.test.TempDir.new_in("/tmp", "pull")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let folder: str = dir.path().clone()
+        for (name, file) in PULLED {
+            // Personne n'écoute à cette adresse : un téléchargement échouerait.
+            std.sys.Env.Test.set("${name}_URL", "http://127.0.0.1:1/m")
+            std.sys.Env.Test.set("${name}_SHA256", HELLO_SHA)
+            std.sys.Fs.write("$folder/$file", std.bytes.of_str("hello"))?
+        }
+        assert pull_models(folder) == 0
+        assert std.sys.Fs.read_text("$folder/live-en.tzf.gz")? == "hello"
+    }
+}
+
+test "une variable manquante est nommée avant tout téléchargement" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, http.LiteralLookup, tls.Unaudited,
+        http.tls.Live, std.tasks.PoolTasks
+    } {
+        std.sys.Env.Test.set("ASR_MODEL_URL", "http://127.0.0.1:1/m")
+        assert pull_models("/tmp/jamais-cree-dictee") == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "variable d'environnement manquante : ASR_MODEL_SHA256\n"
+    }
+}
+
+test "un nom qui ne se résout pas est réessayé" {
+    let error = http.ClientError.Request { method: .Get, url: "", kind: .Dns { host: "", detail: "" } }
+    assert failure_of(error).retry
+}
+
+test "MODEL_DIR absent ou vide donne le dossier par défaut" {
+    assert model_dir_of("") == "/models/current"
+    assert model_dir_of("  ") == "/models/current"
+    assert model_dir_of("/srv/m") == "/srv/m"
+}

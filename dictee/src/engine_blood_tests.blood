@@ -1,0 +1,72 @@
+namespace dictee
+
+fn open_refusal(dir: str) -> str needs { std.sys.Fs, std.tasks.Tasks, ears.card.Cards } {
+    try {
+        let _ = open_file_models(dir)?
+        ""
+    } catch { BadModel { message } => message }
+}
+
+fn live_open_refusal(dir: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let _ = open_live_models(dir)?
+        ""
+    } catch { BadModel { message } => message }
+}
+
+/// Le nombre de modèles du direct ouverts, 0 quand l'un est refusé.
+fn live_count(dir: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let live = open_live_models(dir)?
+        live.all.len()
+    } catch { BadModel { .. } => 0 }
+}
+
+/// Les premiers octets d'un GGUF 3 sans tenseur, dont le seul réglage est l'architecture `arch`.
+fn gguf_of(arch: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.append_copy(std.bytes.of_str("GGUF"))
+    // version 3 sur 4 octets, zéro tenseur, un réglage
+    for (n, width) in [(3u64, 4u64), (0, 8), (1, 8)] { little(mut out, n, width) }
+    little(mut out, "general.architecture".len(), 8)
+    out.append_copy(std.bytes.of_str("general.architecture"))
+    little(mut out, 8, 4)
+    little(mut out, arch.len(), 8)
+    out.append_copy(std.bytes.of_str(arch))
+    out
+}
+
+fn little(mut out: Vec<u8>, n: u64, width: u64) {
+    for i in 0..width { out.push(((n >> (8 * i)) & 255).to_u8()) }
+}
+
+test "un modèle absent, tronqué ou d'une autre famille est refusé par son nom" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, ears.card.Cards.No } {
+        let dir = std.test.TempDir.new_in("/tmp", "models")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let folder: str = dir.path().clone()
+        assert open_refusal(folder).starts_with("asr.gguf : ")
+        std.sys.Fs.write("$folder/asr.gguf", Vec.filled<u8>(16, 0))?
+        assert open_refusal(folder).starts_with("asr.gguf : ")
+        std.sys.Fs.write("$folder/asr.gguf", gguf_of("sortformer"))?
+        assert open_refusal(folder) == "asr.gguf : ce modèle n'est pas un Cohere Transcribe"
+    }
+}
+
+test "le direct nomme le fichier qui manque" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new_in("/tmp", "models")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let folder: str = dir.path().clone()
+        assert live_open_refusal(folder).starts_with("vad.onnx.gz : ")
+    }
+}
+
+/// Avec les vrais fichiers, dans le dossier que nomme DICTEE_TEST_MODELS ; sans elle, ne fait rien.
+@tag("models")
+test "les vrais modèles s'ouvrent" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks, ears.card.Cards.No } {
+        let folder = std.sys.Env.var("DICTEE_TEST_MODELS") ?? ""
+        assert folder.is_empty() || (open_refusal(folder) == "" && live_count(folder) == 2)
+    }
+}

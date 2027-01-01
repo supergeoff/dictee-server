@@ -41,6 +41,11 @@ pub const SETTING_NAMES: [str; 27] = [
     "TASK_RETENTION_HOURS", "TTS_ENGINE", "TTS_MAX_CONCURRENT", "TTS_SAMPLE_RATE", "TTS_URL",
 ]
 
+/// Le dossier des modèles, réglé par `MODEL_DIR` ; `pull-models` le lit seul, sans les autres réglages.
+pub fn model_dir_of(raw: str) -> str {
+    if py_strip(raw).is_empty() { "/models/current" } else { raw.clone() }
+}
+
 /// Le réglage qui empêche dictee de démarrer, dit en une phrase.
 pub struct BadSettings {
     pub message: str

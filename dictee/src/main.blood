@@ -16,6 +16,11 @@ pub fn main() -> u8 needs {
             if healthy("http://127.0.0.1:$PORT/health") { 0u8 } else { 1u8 }
         }
     }
+    if args.len() > 0 && args[0] == "pull-models" {
+        return provide { tls.Unaudited, http.tls.Live, http.DnsLookup, std.tasks.PoolTasks } {
+            pull_models(model_dir_of(std.os.env("MODEL_DIR") ?? ""))
+        }
+    }
     let env = Map.new<str, str>()
     for name in SETTING_NAMES { env.insert(name.clone(), std.os.env(name) ?? "") }
     let settings = try { read_settings(env)? } catch {
