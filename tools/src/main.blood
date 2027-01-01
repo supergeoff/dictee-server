@@ -19,11 +19,10 @@ pub fn main() -> u8 needs {
             "voices" => run_voices(rest.view_of()),
             "compat" => compat(rest),
             "probe-litellm" | "probe" => probe(),
-            "sync-stack-ui" => sync_stack_ui(rest, "."),
             "assets" => assets("."),
             "s2s-check" => s2s_check(),
             _ => {
-                std.sys.Stdio.eprintln("usage: blood run tools.main -- integration | down | make-env | run | check-crispasr | live-words | voices | compat | probe-litellm | sync-stack-ui | assets | s2s-check")
+                std.sys.Stdio.eprintln("usage: blood run tools.main -- integration | down | make-env | run | check-crispasr | live-words | voices | compat | probe-litellm | assets | s2s-check")
                 2
             },
         }

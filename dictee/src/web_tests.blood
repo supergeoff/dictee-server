@@ -118,15 +118,8 @@ test "les fichiers embarqués sont ceux de dictee/assets" {
     provide { std.sys.SystemFs } {
         assert web_asset_bytes(ICON_SVG) == asset("icon.svg")?
         assert web_asset_bytes(TOUCH_ICON_PNG) == asset("apple-touch-icon.png")?
-        assert web_asset_bytes(FIGTREE_TTF) == asset("fonts/Figtree-Variable.ttf")?
         assert web_asset_bytes(HTMX_JS) == asset("htmx/htmx.min.js")?
-        assert web_asset_bytes(STACK_UI_CSS) == asset("stack-ui/stack-ui.css")?
-        assert std.text.from_utf8_lossy(asset("fonts/OFL.txt")?).contains("SIL OPEN FONT LICENSE")
         assert std.text.from_utf8_lossy(asset("htmx/LICENSE")?).contains("Zero-Clause BSD")
-        let version = std.text.trim(std.text.from_utf8_lossy(asset("stack-ui/VERSION")?))
-        let css = web_asset_text(STACK_UI_CSS)
-        assert std.text.split(css, "\n")[0].contains(version)
-        assert css.contains("url(\"/fonts/Figtree-Variable.ttf\")") && !css.contains("url(\"fonts/")
     }
     assert web_asset_text(HTMX_JS).contains("version:\"2.0.11\"")
     assert web_asset_text(ICON_SVG).starts_with("<svg")

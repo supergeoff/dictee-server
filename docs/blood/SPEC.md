@@ -83,7 +83,7 @@ Tous ces paquets sont officiels et verrouillés sur le tag `v0.0.28`. Aucun paqu
 - `dictee/Dockerfile`, `crispasr/Dockerfile`, `s2s/Dockerfile`, `s2s/gate/Dockerfile`, `.dockerignore` et `.gitignore`.
 - `.github/workflows/*.yml`, `compose.integration.yaml` et `s2s/conversation.yaml`.
 - `s2s/mounts-conversation.json`, et les fichiers JSON, texte, audio et `package.lock` qui servent de données.
-- `stack-ui.css` et son fichier `VERSION`, `htmx.min.js`, la police, les licences et les images.
+- `htmx.min.js`, sa licence et les images. La feuille de style et la police viennent du paquet `stack_ui_web`.
 - Les fichiers Markdown et tout `docs/`.
 - Le SQL écrit dans le code Blood, et les deux commandes Python que `tools` lance dans l'image `s2s` pour la contrôler.
 

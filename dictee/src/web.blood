@@ -201,16 +201,16 @@ pub fn web_asset_text(encoded: str) -> str {
 }
 
 fn asset_reply(asset: Asset) -> Reply {
-    let (media, encoded) = match asset {
-        .Icon => ("image/svg+xml", ICON_SVG),
-        .TouchIcon => ("image/png", TOUCH_ICON_PNG),
-        .Font => ("font/ttf", FIGTREE_TTF),
-        .Htmx => ("text/javascript; charset=utf-8", HTMX_JS),
+    let (media, body): (str, Vec<u8>) = match asset {
+        .Icon => ("image/svg+xml", web_asset_bytes(ICON_SVG)),
+        .TouchIcon => ("image/png", web_asset_bytes(TOUCH_ICON_PNG)),
+        .Font => ("font/ttf", stack_ui_web.font()),
+        .Htmx => ("text/javascript; charset=utf-8", web_asset_bytes(HTMX_JS)),
     }
     Reply {
         status: 200,
         headers: [("content-type", media.clone()), ("cache-control", "public, max-age=86400")],
-        body: web_asset_bytes(encoded),
+        body,
     }
 }
 

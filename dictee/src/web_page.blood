@@ -274,7 +274,7 @@ pub fn url_quote(text: str) -> str {
 /// contient `&quot;`, et un texte qui le contient arrive échappé en `&amp;quot;`.
 fn document(move content: html.Html) -> str {
     let body = content.into_str().replace("&quot;", "&#34;")
-    let css = web_asset_text(STACK_UI_CSS)
+    let css = stack_ui_web.sheet("/fonts/Figtree-Variable.ttf")
     let kept: str = if css.ends_with("\n") { css[0..css.len() - 1].clone() } else { css }
     "$HEAD_START<meta name=\"htmx-config\" content='$HTMX_CONFIG'>\n<script src=\"/htmx.min.js\"></script>\n<style>\n$kept\n\n$ADDITIONS</style>\n</head>\n<body>\n<main class=\"column\">\n$body\n</main>\n</body>\n</html>"
 }

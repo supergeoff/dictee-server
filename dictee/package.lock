@@ -78,6 +78,15 @@ Lock {
       caps: [.Clock]
     }
     LockedDep {
+      name: "stack_ui_web"
+      url: "https://github.com/supergeoff/stack-ui"
+      version: "1.0.1"
+      ref: "refs/tags/v1.0.1"
+      commit: "b56b6bc969b730b67746e79a8015f11948574f6f"
+      hash: "blake3:e64d0caddad5e399bd4807e9ab784391b91f4b0db3cc57ddda4b93b14939b127"
+      path: "blood/stack_ui_web"
+    }
+    LockedDep {
       name: "tls"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
