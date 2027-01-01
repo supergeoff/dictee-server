@@ -1,4 +1,4 @@
-FROM debian:trixie-20261020-slim AS build
+FROM debian:trixie-20261218-slim AS build
 
 ARG BLOOD_VERSION=0.0.28
 ARG BLOOD_SHA256_AMD64=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
@@ -43,7 +43,7 @@ RUN blood test dictee --skip-tag verify \
     && blood build dictee.main --release -o /usr/local/bin/dictee
 
 
-FROM debian:trixie-20261020-slim AS crispasr
+FROM debian:trixie-20261218-slim AS crispasr
 
 # Le binaire `crispasr` sert la dictée en direct : dictee le lance par son nom, une fois par session. La version vient
 # du compose (build.args) et n'est répétée nulle part ailleurs ; le schéma est celui de crispasr/Dockerfile.
@@ -74,7 +74,7 @@ RUN set -eu; \
     rm -f "/tmp/${ASSET}"
 
 
-FROM debian:trixie-20261020-slim AS runtime
+FROM debian:trixie-20261218-slim AS runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates ffmpeg \
