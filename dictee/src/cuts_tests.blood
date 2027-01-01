@@ -80,6 +80,13 @@ test "seules les lignes du filtre comptent" {
     assert scan.open == .Some(10.5)
 }
 
+test "ffmpeg 8 nomme le filtre autrement" {
+    let scan = Scan {}
+    read_line(mut scan, "[Parsed_silencedetect_0 @ 0x1] silence_start: 5")
+    read_line(mut scan, "[Parsed_silencedetect_0 @ 0x1] silence_end: 6.5 | silence_duration: 1.5")
+    assert scan.silences == [silence(5.0, 6.5)]
+}
+
 fn scan_silences(path: str, duration: f64) -> Vec<Silence> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let found: Result<Vec<Silence>, MediaError> = try { detect_silences(path, duration)? }
     match move found {
