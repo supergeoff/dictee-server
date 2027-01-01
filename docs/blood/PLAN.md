@@ -83,7 +83,7 @@ Un module qui n'a pas encore de route se vérifie par ses tests Blood, et ses ca
 
 - Les Dockerfiles téléchargent Blood 0.0.26, vérifient son empreinte et compilent dans une première étape. L'étape finale ne contient que le binaire et ses programmes externes.
 - La CI lance `blood check`, `blood lint`, `blood test`, le banc, puis construit les images `dictee` et `gate`.
-- `blood run tools.main -- integration`, `down`, `s2s-check` et `sync-stack-ui` remplacent le `Makefile`.
+- `blood run tools.main -- integration`, `down` et `s2s-check` remplacent le `Makefile`.
 
 ## Étape 5 : le nettoyage
 
