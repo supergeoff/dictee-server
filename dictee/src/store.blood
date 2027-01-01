@@ -374,14 +374,15 @@ status = 'failed', error_code = ?, error_message = ?, completed_at = ?, expires_
     }
 }
 
-/// Les consignes et le mode `clean` de la reformulation, disparus avec la version 3.
+/// Retire ce qui reste de la reformulation. Rejouée à chaque démarrage : une version précédente, revenue sur une base en
+/// version 3, y écrit encore des tâches `clean` et des consignes.
 const DROP_REWORDING: str = """
 update tasks set mode = 'raw' where mode = 'clean';
-update settings set instructions = '';
+update settings set instructions = '' where instructions != '';
 """
 
-/// Crée la base et son dossier s'ils manquent, et met à niveau une base plus ancienne, en une seule transaction. Une
-/// version plus récente n'est pas touchée.
+/// Crée la base et son dossier s'ils manquent, et met à niveau une base plus ancienne, en une seule transaction. Le numéro
+/// d'une version plus récente reste le sien.
 pub fn prepare_store(path: str) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let folder = std.path.parent(path) ?? "."
     if (try std.sys.Fs.make_dir_all(folder)).is_err() { fail StoreError {} }
@@ -393,9 +394,9 @@ pub fn prepare_store(path: str) needs { std.sys.Fs, std.sys.Clock } fails { Stor
             let version = tx.query("pragma user_version")?
             if (first_int(version) ?? 0) < SCHEMA_VERSION {
                 let _ = tx.exec(TASKS_SCHEMA)?
-                let _ = tx.exec(DROP_REWORDING)?
                 let _ = tx.exec("pragma user_version = $SCHEMA_VERSION")?
             }
+            let _ = tx.exec(DROP_REWORDING)?
         }?
     } catch {
         e => fail store_error(e),

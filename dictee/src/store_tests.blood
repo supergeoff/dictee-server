@@ -141,10 +141,10 @@ test "une base en version 2 garde ses tâches clean comme tâches brutes" {
 insert into users (id, sub, email, name, created_at, last_login_at) values (1, 's1', 'anna@exemple.test', 'Anna', '', '');
 insert into settings (user_id, glossary, instructions, voice) values (1, 'Némo', 'x', 'Sofia');
 insert into tasks (id, model, mode, language, response_format, granularities, upload_sha256, params_sha256, params, status,
-duration, result, created_at) values ('fini', 'dictee-clean', 'clean', 'fr', 'json', '[]', 'ab', 'cd', '{"glossary":[]}',
+duration, result, created_at) values ('fini', 'dictee-clean', 'clean', 'fr', 'json', '[]', 'ab', 'cd', '{"glossary":[],"instructions":"Court."}',
 'completed', 3.5, '{"text":"brut","cleaned":"propre","decision":"kept","words":[],"segments":null,"duration":3.5,"language":"fr"}', 1);
 insert into tasks (id, model, mode, language, response_format, granularities, upload_sha256, params_sha256, params, status,
-duration, created_at) values ('file', 'dictee-clean', 'clean', 'fr', 'json', '[]', 'ef', 'gh', '{"glossary":[]}', 'queued', 3.5, 2);
+duration, created_at) values ('file', 'dictee-clean', 'clean', 'fr', 'json', '[]', 'ef', 'gh', '{"glossary":[],"instructions":"Court."}', 'queued', 3.5, 2);
 pragma user_version = 2;
 """)?
         } catch {
@@ -159,10 +159,43 @@ pragma user_version = 2;
             assert Accounts.settings_of(1)? == StoredSettings { glossary: "Némo", voice: "Sofia" }
         }
         assert stored_instructions(path)? == "" && stored_version(path)? == 3
-        // Une base déjà migrée n'est plus touchée.
-        let _ = run(path, "update settings set instructions = 'y' returning user_id", [])?
+        // Un second démarrage ne change rien.
         prepare_store(path)?
-        assert stored_instructions(path)? == "y" && stored_version(path)? == 3
+        assert stored_instructions(path)? == "" && stored_version(path)? == 3
+    }
+}
+
+test "une base en version 3 où l'ancienne version a écrit des tâches clean redevient lisible" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "t.db")
+        prepare_store(path)?
+        try {
+            let db = open_store(path)?
+            defer db.close()
+            let _ = db.exec("""
+insert into users (id, sub, email, name, created_at, last_login_at) values (1, 's1', 'anna@exemple.test', 'Anna', '', '');
+insert into settings (user_id, instructions) values (1, 'x');
+insert into tasks (id, model, mode, language, response_format, granularities, upload_sha256, params_sha256, params, status,
+duration, result, created_at) values ('fini', 'dictee-clean', 'clean', 'fr', 'json', '[]', 'ab', 'cd',
+'{"glossary":[],"instructions":"x"}', 'completed', 3.5,
+'{"text":"brut","cleaned":"propre","decision":"kept","words":[],"segments":null,"duration":3.5,"language":"fr"}', 1);
+insert into tasks (id, model, mode, language, response_format, granularities, upload_sha256, params_sha256, params, status,
+duration, created_at) values ('file', 'dictee-clean', 'clean', 'fr', 'json', '[]', 'ef', 'gh',
+'{"glossary":[],"instructions":"x"}', 'queued', 3.5, 2);
+""")?
+        } catch {
+            e => fail store_error(e),
+        }
+        prepare_store(path)?
+        provide { Store.File(path) } {
+            let open = Tasks.unfinished()?
+            assert open.len() == 1 && open[0].id == "file" && open[0].params.mode == .Raw
+            let .Some(done) = Tasks.find("fini")? else { fail StoreError {} }
+            assert done.params.mode == .Raw && done.result is .Some(kept) && kept.text == "brut"
+        }
+        assert stored_instructions(path)? == "" && stored_version(path)? == 3
     }
 }
 
