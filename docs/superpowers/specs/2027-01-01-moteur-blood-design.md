@@ -1,7 +1,7 @@
 # Moteur de transcription intégré : blood-stt remplace CrispASR, `dictee-clean` disparaît
 
 - **Date** : 1er janvier 2027
-- **Statut** : proposition, à valider
+- **Statut** : design validé le 1er janvier 2027
 - **Spec de référence touchée** : `2026-10-31-dictee-server-design.md`, mise à jour à la fin du chantier (sections 1, 3 à 8)
 - **Plan** : `../plans/2027-01-01-moteur-blood.md`
 
@@ -150,7 +150,7 @@ L'image se compile pour AVX2 par défaut. L'argument de construction `BLOOD_CPU`
 
 ### Retrait de `dictee-clean`
 
-- `/v1/models` ne liste plus `dictee-clean`. Une requête qui l'envoie encore reçoit le texte brut, comme pour tout nom inconnu, donc un client mal réglé continue de marcher. Open WebUI a été réglé sur ce nom en novembre : il faut le passer à `dictee` si c'est encore le cas.
+- `/v1/models` ne liste plus `dictee-clean`. Une requête qui l'envoie encore reçoit le texte brut, comme pour tout nom inconnu, donc un client mal réglé continue de marcher. L'agent passe Open WebUI sur `dictee` s'il est encore réglé sur ce nom.
 - `cleanup.blood`, le mode `Clean`, les champs `instructions`, `cleaned` et `decision`, la mesure `llm_ms`, la carte de la page et la route `/settings/reset-instructions` sont supprimés. La maquette `design/dictee-server.bleed` suit.
 - `LITELLM_URL`, `LITELLM_API_KEY` et `CLEANUP_MODEL` ne sont plus lus par dictee. s2s garde son propre usage de LiteLLM.
 - Au premier démarrage, la base passe à la version 3 : les tâches `clean` encore gardées deviennent des tâches `raw`, qui rendent leur texte brut, et la colonne `instructions` est vidée. La colonne reste dans la table, non lue, pour que la version précédente puisse encore ouvrir la base.
