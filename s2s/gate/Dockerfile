@@ -1,4 +1,4 @@
-FROM debian:trixie-20261020-slim AS build
+FROM debian:trixie-20261218-slim AS build
 
 ARG BLOOD_VERSION=0.0.28
 ARG BLOOD_SHA256_AMD64=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
@@ -43,7 +43,7 @@ RUN blood test gate --skip-tag verify \
     && blood build gate.main --release --target "$(uname -m)-linux-musl" -o /usr/local/bin/gate
 
 
-FROM alpine:3.23.2 AS runtime
+FROM alpine:3.25.1 AS runtime
 
 RUN adduser -D -H -u 10001 gate
 COPY --from=build /usr/local/bin/gate /usr/local/bin/gate
