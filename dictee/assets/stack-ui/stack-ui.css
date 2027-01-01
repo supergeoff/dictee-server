@@ -1,4 +1,4 @@
-/* Stack UI, commit 29c5e45 : copie de tokens.css puis de components/bundle.css du dépôt stack-ui. Ne pas modifier à la main, `blood run tools.main -- sync-stack-ui` la refait. */
+/* Stack UI, commit 686f15f : copie de tokens.css puis de components/bundle.css du dépôt stack-ui. Ne pas modifier à la main, `blood run tools.main -- sync-stack-ui` la refait. */
 /* Stack UI - generated from tokens.json */
 :root, [data-theme="light"] {
   color-scheme: light;
