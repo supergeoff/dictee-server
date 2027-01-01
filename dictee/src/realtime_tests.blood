@@ -210,7 +210,7 @@ test "le moteur reçoit les réglages, les termes sans doublon et l'audio ; le j
         defer std.sync.Channel.release(move log)
         provide { Store.File(db), ScriptedLive(log, false, true, "normal"), std.sys.Stdio.Capture } {
             let user = Accounts.upsert_user("s", "anna@exemple.test", "Anna")?
-            Accounts.save_settings(user, .Some("Nemotron\nTarvel (souvent entendu : tarvél)"), .None, .None)?
+            Accounts.save_settings(user, .Some("Nemotron\nTarvel (souvent entendu : tarvél)"), .None)?
             let key = Accounts.create_key(user, "banc")?
             let settings = test_settings(db)?
         let app = App.new(settings, "/tmp")

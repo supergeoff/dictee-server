@@ -78,7 +78,7 @@ test "aucun POST n'agit sans le jeton de sa propre session" {
             let bob = Accounts.upsert_user("sub-bob", "bob@exemple.test", "Bob")?
             let _ = Accounts.create_key(anna, "banc")?
             let mine = session_of(anna, "sub-anna", "jeton-anna")
-            let targets = ["/keys", "/keys/1/revoke", "/keys/1/delete", "/settings", "/settings/reset-instructions", "/logout"]
+            let targets = ["/keys", "/keys/1/revoke", "/keys/1/delete", "/settings", "/logout"]
             for target in targets {
                 assert page_of(target) is .Some(found) && found.1 == "POST"
                 for body in ["label=x&glossary=x", "label=x&csrf=jeton-bob", "label=x&csrf=", "label=x&csrf=jeton-ann"] {
@@ -142,7 +142,7 @@ test "les redirections ne quittent pas le site" {
     }
 }
 
-test "WEB-14 les consignes par défaut sont rangées vides et la page les montre dans les deux cas" {
+test "la page ne propose plus de consignes, et leur remise à zéro n'existe plus" {
     provide { SiteHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-web")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -154,18 +154,9 @@ test "WEB-14 les consignes par défaut sont rangées vides et la page les montre
         } {
             let anna = Accounts.upsert_user("sub-anna", "anna@exemple.test", "Anna")?
             let mine = session_of(anna, "sub-anna", "jeton-anna")
-            let shown = "aria-label=\"Consignes de reformulation\">You clean up raw speech-to-text transcripts."
-            for (sent, stored) in [("", ""), (DEFAULT_INSTRUCTIONS, ""), ("Court.", "Court.")] {
-                let body = "csrf=jeton-anna&instructions=${form_encode([("x", sent.clone())])[2..]}"
-                assert ask_site("POST", "/settings", form_headers(mine), body)?.status == 303
-                assert Accounts.settings_of(anna)?.instructions == stored
-                let page = std.text.from_utf8_lossy(ask_site("GET", "/", [("cookie", "session=$mine")], "")?.body)
-                if stored.is_empty() {
-                    assert page.contains(shown)
-                } else {
-                    assert page.contains("aria-label=\"Consignes de reformulation\">Court.</textarea>")
-                }
-            }
+            let page = std.text.from_utf8_lossy(ask_site("GET", "/", [("cookie", "session=$mine")], "")?.body)
+            assert page.contains("id=\"glossaire\"") && !page.contains("Consignes de reformulation")
+            assert ask_site("POST", "/settings/reset-instructions", form_headers(mine), "csrf=jeton-anna")?.status == 404
         }
     }
 }

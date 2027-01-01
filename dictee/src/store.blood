@@ -8,9 +8,10 @@ pub struct StoreError {
 }
 
 /// Version du schéma, rangée dans `pragma user_version`. La version 1 porte les comptes, les clés et les réglages ; la
-/// version 2 ajoute les tâches.
-const SCHEMA_VERSION: i64 = 2
+/// version 2 ajoute les tâches ; la version 3 retire la reformulation.
+const SCHEMA_VERSION: i64 = 3
 
+/// `settings.instructions` n'est plus lue : elle reste pour que la version précédente puisse ouvrir la base.
 const SCHEMA: str = """
 create table if not exists users (
     id integer primary key,
@@ -96,7 +97,6 @@ pub struct KeyInfo {
 @derive(std.Eq)
 pub struct StoredSettings {
     pub glossary: str = ""
-    pub instructions: str = ""
     pub voice: str = ""
 }
 
@@ -132,8 +132,7 @@ pub shareable service Accounts {
     fn delete_key(user_id: i64, key_id: i64) -> bool fails { StoreError };
     fn settings_of(user_id: i64) -> StoredSettings fails { StoreError };
     /// Enregistre les réglages donnés ; ceux qui valent `None` gardent leur valeur.
-    fn save_settings(user_id: i64, glossary: Option<str>, instructions: Option<str>, voice: Option<str>)
-        fails { StoreError };
+    fn save_settings(user_id: i64, glossary: Option<str>, voice: Option<str>) fails { StoreError };
     /// Retient l'empreinte d'une session déconnectée jusqu'à `expires_at`, et efface celles échues avant `now`.
     fn close_session(digest: str, now: i64, expires_at: i64) fails { StoreError };
     fn session_closed(digest: str) -> bool fails { StoreError };
@@ -241,24 +240,17 @@ delete from api_keys where id = ? and user_id = ? and revoked_at is not null ret
     }
 
     fn settings_of(user_id: i64) -> StoredSettings fails { StoreError } {
-        let rows = ask(lock, path, "select glossary, instructions, voice from settings where user_id = ?", [.Int(user_id)])?
+        let rows = ask(lock, path, "select glossary, voice from settings where user_id = ?", [.Int(user_id)])?
         if rows.is_empty() { return StoredSettings {} }
-        StoredSettings {
-            glossary: cell_text(rows, 0, 0),
-            instructions: cell_text(rows, 0, 1),
-            voice: cell_text(rows, 0, 2),
-        }
+        StoredSettings { glossary: cell_text(rows, 0, 0), voice: cell_text(rows, 0, 1) }
     }
 
-    fn save_settings(user_id: i64, glossary: Option<str>, instructions: Option<str>, voice: Option<str>)
-        fails { StoreError } {
+    fn save_settings(user_id: i64, glossary: Option<str>, voice: Option<str>) fails { StoreError } {
         let _ = ask(lock, path, """
-insert into settings (user_id, glossary, instructions, voice)
-values (?1, coalesce(?2, ''), coalesce(?3, ''), coalesce(?4, ''))
-on conflict (user_id) do update set
-glossary = coalesce(?2, glossary), instructions = coalesce(?3, instructions), voice = coalesce(?4, voice)
+insert into settings (user_id, glossary, voice) values (?1, coalesce(?2, ''), coalesce(?3, ''))
+on conflict (user_id) do update set glossary = coalesce(?2, glossary), voice = coalesce(?3, voice)
 returning user_id
-""", [.Int(user_id), maybe(glossary), maybe(instructions), maybe(voice)])?
+""", [.Int(user_id), maybe(glossary), maybe(voice)])?
     }
 
     fn close_session(digest: str, now: i64, expires_at: i64) fails { StoreError } {
@@ -382,8 +374,14 @@ status = 'failed', error_code = ?, error_message = ?, completed_at = ?, expires_
     }
 }
 
-/// Crée la base et son dossier s'ils manquent, et ajoute les tables des tâches à une base de la version 1. Une version
-/// plus récente n'est pas touchée.
+/// Les consignes et le mode `clean` de la reformulation, disparus avec la version 3.
+const DROP_REWORDING: str = """
+update tasks set mode = 'raw' where mode = 'clean';
+update settings set instructions = '';
+"""
+
+/// Crée la base et son dossier s'ils manquent, et met à niveau une base plus ancienne, en une seule transaction. Une
+/// version plus récente n'est pas touchée.
 pub fn prepare_store(path: str) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let folder = std.path.parent(path) ?? "."
     if (try std.sys.Fs.make_dir_all(folder)).is_err() { fail StoreError {} }
@@ -391,11 +389,14 @@ pub fn prepare_store(path: str) needs { std.sys.Fs, std.sys.Clock } fails { Stor
         let db = open_store(path)?
         defer db.close()
         let _ = db.exec(SCHEMA)?
-        let version = db.query("pragma user_version")?
-        if (first_int(version) ?? 0) < SCHEMA_VERSION {
-            let _ = db.exec(TASKS_SCHEMA)?
-            let _ = db.exec("pragma user_version = $SCHEMA_VERSION")?
-        }
+        db.transaction_immediate { mut tx =>
+            let version = tx.query("pragma user_version")?
+            if (first_int(version) ?? 0) < SCHEMA_VERSION {
+                let _ = tx.exec(TASKS_SCHEMA)?
+                let _ = tx.exec(DROP_REWORDING)?
+                let _ = tx.exec("pragma user_version = $SCHEMA_VERSION")?
+            }
+        }?
     } catch {
         e => fail store_error(e),
     }

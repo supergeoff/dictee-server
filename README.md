@@ -2,7 +2,7 @@
 
 dictee est un point d'entrée audio auto-hébergé. Il sert la transcription, la séparation des locuteurs et la synthèse vocale, exécutées sur CPU, derrière une API compatible avec l'API audio d'OpenAI. Chacun de ces rôles passe par un moteur que le `.env` choisit (voir « Les moteurs »). dictee transcrit avec [CrispASR](https://github.com/CrispStrobe/CrispASR) (Fluid Speech Pro et Nemotron 3 Diarization pour les locuteurs) et synthétise la voix avec phonon-40m-fr.
 
-Chaque utilisateur se connecte avec un fournisseur OIDC sur une petite page de configuration, où il gère ses clés, son glossaire, ses consignes de reformulation et sa voix.
+Chaque utilisateur se connecte avec un fournisseur OIDC sur une petite page de configuration, où il gère ses clés, son glossaire et sa voix.
 
 La spec est dans [`docs/superpowers/specs/2026-10-31-dictee-server-design.md`](docs/superpowers/specs/2026-10-31-dictee-server-design.md), mise à jour pour décrire les tâches, le découpage en morceaux, la dictée en direct et les moteurs par rôle. L'histoire du passage aux moteurs par rôle est dans [`docs/superpowers/specs/2026-11-28-moteurs-audio-design.md`](docs/superpowers/specs/2026-11-28-moteurs-audio-design.md). Les règles du dépôt pour les agents sont dans [`AGENTS.md`](AGENTS.md).
 
@@ -33,7 +33,7 @@ Trois rôles audio passent chacun par un moteur, que trois variables du `.env` c
 | `LIVE_ENGINE` | Dictée en direct | `crispasr-stream` | Un processus CrispASR par session, lancé dans le conteneur de dictee |
 | `TTS_ENGINE` | Synthèse vocale | `openai` | Un serveur compatible avec `POST /v1/audio/speech`, ici ptts avec phonon-40m-fr |
 
-Le `.env` porte aussi des variables que dictee lit quel que soit le moteur, dont la spec du 31 octobre donne le rôle (section 4.5) : `CLEANUP_MODEL`, `DEFAULT_VOICE`, `LITELLM_API_KEY`, `LITELLM_URL`, `LONG_AUDIO_SECONDS`, `MAX_QUEUED_LONG`, `MAX_UPLOAD_MB`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_ISSUER`, `OPENWEBUI_SERVICE_KEY`, `PUBLIC_URL`, `SESSION_SECRET` et `TASK_RETENTION_HOURS`. `DEFAULT_VOICE` vaut `Lucien` quand elle est absente. Les autres variables ne servent qu'à un moteur, comme le montre ce tableau, et la spec du 28 novembre décrit leur rôle.
+Le `.env` porte aussi des variables que dictee lit quel que soit le moteur, dont la spec du 31 octobre donne le rôle (section 4.5) : `DEFAULT_VOICE`, `LONG_AUDIO_SECONDS`, `MAX_QUEUED_LONG`, `MAX_UPLOAD_MB`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_ISSUER`, `OPENWEBUI_SERVICE_KEY`, `PUBLIC_URL`, `SESSION_SECRET` et `TASK_RETENTION_HOURS`. `DEFAULT_VOICE` vaut `Lucien` quand elle est absente. Les autres variables ne servent qu'à un moteur, comme le montre ce tableau, et la spec du 28 novembre décrit leur rôle.
 
 | Moteur | Variables de dictee | Variables des services |
 |---|---|---|
@@ -70,14 +70,13 @@ Chaque appel porte une clé dans l'en-tête `Authorization: Bearer <clé>`. Une 
 | `model` | Résultat |
 |---|---|
 | `dictee` | Le texte brut. Tout autre nom de modèle, comme `whisper-1`, donne aussi le texte brut, sauf `gpt-4o-transcribe-diarize`, le nom du modèle d'OpenAI qui sépare les locuteurs : dictee le traite comme `dictee-diarize`. |
-| `dictee-clean` | Le texte reformulé par un LLM (un modèle de langage). Si la reformulation échoue, dictee rend le texte brut. |
 | `dictee-diarize` | Le texte avec ses locuteurs, nommés A, B, C dans l'ordre de leur première prise de parole. Le format `diarized_json` donne les mêmes locuteurs, quel que soit le modèle. |
 
 Le champ `response_format` vaut `json` par défaut, et accepte `text`, `srt`, `vtt`, `verbose_json` et `diarized_json`. Le champ `language` est facultatif. Une langue envoyée (`fr`, `en`) est respectée, et les réponses détaillées (`verbose_json`) l'annoncent. Sans langue, ou avec `auto`, ces réponses annoncent `und` : CrispASR ne détecte pas la langue, et dictee ne lit pas celle qu'il annonce, qui n'est pas une détection.
 
-Le champ `prompt` complète le glossaire de l'utilisateur, un terme par ligne comme sur la page, dans les mêmes bornes (500 lignes et 20 000 caractères). Ses termes s'ajoutent sans doublon à ceux du compte et servent à la correction du glossaire comme à la reformulation. dictee ne transmet jamais le texte brut au moteur et écarte les phrases de contexte (plus de 5 mots ou un point final), qui ne sont pas des termes de glossaire. En direct, `transcription.prompt` suit la même règle.
+Le champ `prompt` complète le glossaire de l'utilisateur, un terme par ligne comme sur la page, dans les mêmes bornes (500 lignes et 20 000 caractères). Ses termes s'ajoutent sans doublon à ceux du compte et servent à la correction du glossaire. dictee ne transmet jamais le texte brut au moteur et écarte les phrases de contexte (plus de 5 mots ou un point final), qui ne sont pas des termes de glossaire. En direct, `transcription.prompt` suit la même règle.
 
-CrispASR n'a pas de glossaire qui marche avec Fluid Speech Pro : dictee porte donc le glossaire lui-même. Après la transcription, il remplace dans le texte rendu chaque variante entendue d'un terme (`Terme (souvent entendu : a, b)`) par ce terme, par mot entier et sans tenir compte de la casse. Cette correction s'applique aux fichiers, aux tâches enregistrées et aux textes finals de la dictée en direct, et dictee n'envoie jamais les termes au moteur CrispASR. Un terme sans variante entendue n'a pas d'effet à ce niveau, mais la reformulation le reçoit toujours.
+CrispASR n'a pas de glossaire qui marche avec Fluid Speech Pro : dictee porte donc le glossaire lui-même. Après la transcription, il remplace dans le texte rendu chaque variante entendue d'un terme (`Terme (souvent entendu : a, b)`) par ce terme, par mot entier et sans tenir compte de la casse. Cette correction s'applique aux fichiers, aux tâches enregistrées et aux textes finals de la dictée en direct, et dictee n'envoie jamais les termes au moteur CrispASR. Un terme sans variante entendue n'a pas d'effet.
 
 ```bash
 curl https://<adresse>/v1/audio/transcriptions \
@@ -120,11 +119,11 @@ L'objet de la tâche donne :
 
 Le POST en arrière-plan rend `output` dans le format demandé par cet envoi, même s'il rejoint une tâche déjà terminée. Le GET accepte `response_format` pour choisir le format de sa réponse ; sans ce paramètre, il garde le format demandé à la création de la tâche. Le changement de format ne modifie pas la tâche et ne relance pas la transcription.
 
-Une lecture ne refait pas le traitement : une tâche brute refuse `diarized_json`, et une tâche reformulée n'accepte que `json` et `text`. Une tâche avec locuteurs accepte tous les formats. Une demande incompatible reçoit une erreur 400 `incompatible_response_format`. Pour `verbose_json`, le GET accepte `timestamp_granularities[]=word` et `timestamp_granularities[]=segment`, seuls ou ensemble. Sans granularité, un format explicitement demandé utilise `segment` ; sans aucune option, les granularités de création restent utilisées. Une granularité inconnue ou demandée pour un autre format est refusée.
+Une lecture ne refait pas le traitement : une tâche brute refuse `diarized_json`. Une tâche avec locuteurs accepte tous les formats. Une demande incompatible reçoit une erreur 400 `incompatible_response_format`. Pour `verbose_json`, le GET accepte `timestamp_granularities[]=word` et `timestamp_granularities[]=segment`, seuls ou ensemble. Sans granularité, un format explicitement demandé utilise `segment` ; sans aucune option, les granularités de création restent utilisées. Une granularité inconnue ou demandée pour un autre format est refusée.
 
 L'annulation arrête la tâche partagée par tous les envois qui l'ont rejointe. Elle est sans effet sur une tâche déjà finie, et la répéter ne change rien. dictee ferme alors la requête qu'il avait envoyée au serveur CrispASR. Depuis la version 0.8.56 de CrispASR, le serveur s'arrête avant la séparation des locuteurs et libère son worker. Avec le moteur parakeet, il ne vérifie pas la connexion entre les morceaux : la transcription du fichier et une séparation des locuteurs déjà commencée vont jusqu'au bout. Une tâche n'est visible que de son propriétaire : pour tout autre appelant, comme pour un identifiant inconnu ou effacé, la réponse est 404.
 
-Une tâche survit à un redémarrage de dictee. Une tâche en morceaux reprend au premier morceau non terminé, et une réunion repart du début. Quand le moteur ne répond pas pendant une tâche, dictee attend son retour et réessaie trois fois au plus, puis la tâche passe en `failed`. Un fichier renvoyé identique (même compte, mêmes octets, même langue, même mode et même glossaire, plus les mêmes consignes de reformulation pour `dictee-clean`) rejoint la tâche en file ou en cours, et reçoit le résultat d'une tâche réussie sans retraitement. C'est le mode qui compte et non le nom du modèle : deux noms de modèle qui donnent le même mode rejoignent la même tâche. Une tâche en échec ou annulée ne se rejoint pas, pas plus qu'une tâche `dictee-clean` dont la reformulation s'est repliée sur le texte brut parce que le LLM n'a pas répondu ou que sa réponse a été écartée ; l'envoi crée alors une nouvelle tâche.
+Une tâche survit à un redémarrage de dictee. Une tâche en morceaux reprend au premier morceau non terminé, et une réunion repart du début. Quand le moteur ne répond pas pendant une tâche, dictee attend son retour et réessaie trois fois au plus, puis la tâche passe en `failed`. Un fichier renvoyé identique (même compte, mêmes octets, même langue, même mode et même glossaire) rejoint la tâche en file ou en cours, et reçoit le résultat d'une tâche réussie sans retraitement. C'est le mode qui compte et non le nom du modèle : deux noms de modèle qui donnent le même mode rejoignent la même tâche. Une tâche en échec ou annulée ne se rejoint pas : l'envoi crée alors une nouvelle tâche.
 
 dictee efface l'audio d'une tâche dès sa fin. Son texte reste lisible 24 heures après la fin, puis dictee efface la tâche.
 
@@ -161,7 +160,7 @@ with client.realtime.connect(extra_query={"intent": "transcription"}) as connect
     event = connection.recv()  # à répéter jusqu'à l'événement `…transcription.completed`
 ```
 
-La dictée en direct ne rend que le texte brut, sans reformulation ni locuteurs. Elle refuse `turn_detection` de type `server_vad`, parce que dictee ne ferme pas seul une prise de parole : c'est le client qui valide chacune par un commit. Elle n'est pas enregistrée, et une coupure n'est pas reprise.
+La dictée en direct ne rend que le texte brut, sans locuteurs. Elle refuse `turn_detection` de type `server_vad`, parce que dictee ne ferme pas seul une prise de parole : c'est le client qui valide chacune par un commit. Elle n'est pas enregistrée, et une coupure n'est pas reprise.
 
 ### Synthétiser une voix
 

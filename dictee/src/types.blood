@@ -64,12 +64,11 @@ pub struct GlossaryEntry {
 /// Les réglages d'un compte, valeurs par défaut comprises.
 pub struct Profile {
     pub glossary: Vec<GlossaryEntry> = []
-    pub instructions: str
     pub voice: str
 }
 
 /// Réglages figés à la création d'une tâche : une reprise travaille avec eux, pas avec ceux du compte à ce moment.
-/// `language` est le code que le moteur reçoit .
+/// `language` est le code que le moteur reçoit.
 pub struct TaskParams {
     pub language: str
     pub mode: Mode

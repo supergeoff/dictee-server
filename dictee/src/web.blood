@@ -1,4 +1,4 @@
-/// La page de configuration : connexion par un fournisseur OIDC, clés d'API, glossaire, consignes et voix de chacun, avec leurs
+/// La page de configuration : connexion par un fournisseur OIDC, clés d'API, glossaire et voix de chacun, avec leurs
 /// fichiers fixes.
 ///
 /// Chaque `POST` vérifie la session puis le jeton anti-CSRF avant d'agir. Une réponse qui a lu la session porte
@@ -7,7 +7,6 @@ namespace dictee
 
 /// Le texte fixe de l'aperçu d'une voix.
 pub const PREVIEW_TEXT: str = "Bonjour, voici la voix qui lira vos textes."
-const MAX_INSTRUCTIONS_CHARS: u64 = 20_000
 const MAX_LABEL_CHARS: u64 = 100
 const MAX_FORM_BYTES: u64 = 256 * 1024
 /// Au-delà, joserfc et python-multipart refusent le formulaire.
@@ -37,7 +36,6 @@ pub enum Page {
     RevokeKey,
     DeleteKey,
     Settings,
-    ResetInstructions,
     Preview,
     Asset(Asset),
 }
@@ -59,7 +57,6 @@ pub fn page_of(path: str) -> Option<(Page, str)> {
         "/logout" => .Some((.Logout, "POST")),
         "/keys" => .Some((.CreateKey, "POST")),
         "/settings" => .Some((.Settings, "POST")),
-        "/settings/reset-instructions" => .Some((.ResetInstructions, "POST")),
         "/voice/preview" => .Some((.Preview, "GET")),
         "/icon.svg" => .Some((.Asset(.Icon), "GET")),
         "/apple-touch-icon.png" => .Some((.Asset(.TouchIcon), "GET")),
@@ -168,11 +165,6 @@ fn route(mut c: Conn, r: Request, page: Page, settings: Settings, mut session: S
             redirect(303, "/?saved=1")
         },
         .Settings => save_settings(mut c, r, settings, mut session)?,
-        .ResetInstructions => {
-            let (user, _fields) = read_post(mut c, r, mut session)?
-            Accounts.save_settings(user, .None, .Some(""), .None)?
-            redirect(303, "/?saved=1")
-        },
         .Preview => preview(r, mut session)?,
         .Asset(asset) => asset_reply(asset),
     }
@@ -339,7 +331,7 @@ fn render_index(r: Request, settings: Settings, mut session: Session, user: i64,
     let glossary = stored.glossary.clone()
     let profile = effective_profile(stored, settings.default_voice)
     let voices: Vec<str> = []
-    // La page reste utile sans la liste des voix : clés, glossaire et consignes ne dépendent pas du moteur.
+    // La page reste utile sans la liste des voix : clés et glossaire ne dépendent pas du moteur.
     match move try list_voices() {
         .Ok(found) => voices = found,
         .Err(e) => warning("voices unavailable class=${e.class_name()}"),
@@ -351,7 +343,6 @@ fn render_index(r: Request, settings: Settings, mut session: Session, user: i64,
         keys: Accounts.list_keys(user)?,
         new_key: new_key.clone(),
         glossary,
-        instructions: profile.instructions.clone(),
         voices,
         current_voice,
         saved: last_value(r.query_pairs(), "saved") is .Some(value) && value == "1",
@@ -434,7 +425,7 @@ fn callback(r: Request, settings: Settings, mut session: Session) -> Reply
     redirect(303, "/")
 }
 
-/// Enregistre les champs reçus, parmi `glossary`, `instructions` et `voice` ; un champ absent garde sa valeur. Tout est
+/// Enregistre les champs reçus, parmi `glossary` et `voice` ; un champ absent garde sa valeur. Tout est
 /// validé avant d'enregistrer quoi que ce soit, et un formulaire qui n'en porte aucun est refusé.
 fn save_settings(mut c: Conn, r: Request, settings: Settings, mut session: Session) -> Reply
     needs { WebCalls } fails { Denied, StoreError, Gone } {
@@ -446,15 +437,6 @@ fn save_settings(mut c: Conn, r: Request, settings: Settings, mut session: Sessi
             fail denied(400, "Le glossaire est limité à $MAX_GLOSSARY_CHARS caractères et à $MAX_GLOSSARY_LINES lignes.")
         }
         glossary = .Some(cleaned)
-    }
-    let instructions: Option<str> = .None
-    if last_value(fields, "instructions") is .Some(text) {
-        let cleaned = clean_field(text)
-        if py_len(cleaned) > MAX_INSTRUCTIONS_CHARS {
-            fail denied(400, "Les consignes sont limitées à $MAX_INSTRUCTIONS_CHARS caractères.")
-        }
-        // Les consignes qui égalent celles par défaut sont rangées vides.
-        instructions = .Some(if cleaned == DEFAULT_INSTRUCTIONS { "" } else { cleaned })
     }
     let voice: Option<str> = .None
     if last_value(fields, "voice") is .Some(name) {
@@ -469,10 +451,10 @@ fn save_settings(mut c: Conn, r: Request, settings: Settings, mut session: Sessi
             },
         }
     }
-    if glossary is .None && instructions is .None && voice is .None {
-        fail denied(400, "Aucune modification : le formulaire ne contient ni glossaire, ni consignes, ni voix.")
+    if glossary is .None && voice is .None {
+        fail denied(400, "Aucune modification : le formulaire ne contient ni glossaire, ni voix.")
     }
-    Accounts.save_settings(user, glossary, instructions, voice)?
+    Accounts.save_settings(user, glossary, voice)?
     redirect(303, "/?saved=1")
 }
 

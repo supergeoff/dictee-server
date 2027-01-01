@@ -71,7 +71,7 @@ test "gp : LOG-09 une transcription réussie, échouée, annulée ou en flux n'�
             CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
         } {
             let user = Accounts.upsert_user("gp", "gpmail7q@exemple.test", "Gp")?
-            Accounts.save_settings(user, .Some("GPGLOSS7Q (souvent entendu : gpgloss7q bis)"), .Some("GPGLOSS7Q"), .None)?
+            Accounts.save_settings(user, .Some("GPGLOSS7Q (souvent entendu : gpgloss7q bis)"), .None)?
             let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
             defer std.sys.Net.close_quiet(move listener)
             let app = App.new(settings, dir.path(), rn_tuning())
