@@ -1,0 +1,13 @@
+{
+  "composeId": "<composeId>",
+  "appName": "<appName>",
+  "service": "conversation",
+  "mounts": [
+    {
+      "path": "conversation.yaml",
+      "mountId": "<mountId>",
+      "filePath": "conversation.yaml",
+      "containerPath": "/config/conversation.yaml"
+    }
+  ]
+}

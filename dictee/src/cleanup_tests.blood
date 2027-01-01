@@ -20,7 +20,7 @@ fn completion(content: str) -> Scripted {
     Scripted { body: dump(.Obj([("choices", .List([.Obj([("message", message)])]))]), .Reply) }
 }
 
-/// Une reformulation demandée à un faux la passerelle qui répond `reply`.
+/// Une reformulation demandée à une fausse passerelle qui répond `reply`.
 fn cleaned_by(move reply: Scripted, raw: str) -> CleanResult
     needs { TestMachine } fails { std.sys.IoError, BadSettings } {
     let (listener, fake) = fake_start([move reply])?

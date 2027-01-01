@@ -194,12 +194,12 @@ fn app_sign_in(listener: std.os.Fd, app: App) -> Answer needs { World } {
     let cookie = app_header(asked, "set-cookie")
     let pair: str = cookie[0..cookie.find(";") ?? cookie.len()].clone()
     let held = Session.read(pair, app.settings.session_secret, now_unix())
-    let entry = held.get("_state_oidc_$state") ?? .Null
+    let entry = held.get("_state_pocketid_$state") ?? .Null
     let data = J.Obj([
         ("redirect_uri", .Str("x")), ("code_verifier", .Str("v")), ("nonce", .Str("n")),
     ])
     let exp = member(entry, "exp") ?? .Null
-    let fields = J.Obj([("_state_oidc_$state", .Obj([("data", data), ("exp", exp)]))])
+    let fields = J.Obj([("_state_pocketid_$state", .Obj([("data", data), ("exp", exp)]))])
     let known = sign(dump(fields, .SpacedAscii), app.settings.session_secret, now_unix())
     app_ask(listener, app, "GET", "/auth/callback?state=$state&code=c", [("cookie", "session=$known")], [])
 }

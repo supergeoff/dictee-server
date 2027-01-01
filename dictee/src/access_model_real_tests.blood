@@ -6,7 +6,7 @@
 /// `require_caller` puis `Runner.identical`. La création et la révocation des clés sont des étapes internes, par les
 /// appels au registre que font les routes de la page.
 ///
-/// Session : `/login` et le retour passent par les fonctions des routes (`login`, `callback`), avec un faux le fournisseur d'identité
+/// Session : `/login` et le retour passent par les fonctions des routes (`login`, `callback`), avec un faux fournisseur d'identité
 /// local qui signe de vrais jetons, et l'ouverture du compte par `session_user`. La déconnexion est une étape interne qui
 /// fait ce que fait sa route : `session_user` puis `sign_out`. Le temps passe en avançant l'heure donnée à
 /// `Session.read` et `Session.set_cookie`, et en reculant l'échéance du `state` dans le cookie, resigné à sa date.
@@ -412,7 +412,7 @@ fn vs_keys() -> str {
     "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"${std.enc.base64_str(public, .UrlNoPad)}\"}]}"
 }
 
-/// La réponse du faux le fournisseur d'identité à une demande. Un code a la forme `sorte.nonce.parcours.connexion` et ne sert qu'une
+/// La réponse du faux fournisseur d'identité à une demande. Un code a la forme `sorte.nonce.parcours.connexion` et ne sert qu'une
 /// fois : `used` garde `parcours.connexion`.
 fn vs_provider(issuer: str, head: str, body: str, used: std.sync.Mutex<Vec<str>>) -> (u16, str) needs { std.sys.Clock } {
     if head.contains("/.well-known/openid-configuration") {
@@ -440,7 +440,7 @@ fn vs_provider(issuer: str, head: str, body: str, used: std.sync.Mutex<Vec<str>>
     (200, "{$base,\"id_token\":\"${vs_id_token(issuer, nonce, now_unix())}\"}")
 }
 
-/// Sert le faux le fournisseur d'identité jusqu'à l'annulation de la tâche, une requête à la fois.
+/// Sert le faux fournisseur d'identité jusqu'à l'annulation de la tâche, une requête à la fois.
 fn vs_serve(listener: std.os.Fd, issuer: str, used: std.sync.Mutex<Vec<str>>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     loop {
@@ -538,8 +538,8 @@ fn vs_text(fields: Vec<(str, J)>, name: str) -> str {
 /// La connexion en cours du cookie, `0` sans elle, avec son `state` et le fait qu'il soit échu.
 fn vs_pending(h: VsHand, j: VsJar) -> (u8, str, bool) needs { std.sys.Clock } {
     for f in vs_fields(j) {
-        if !f.0.starts_with("_state_oidc_") { continue }
-        let state: str = f.0.replace("_state_oidc_", "")
+        if !f.0.starts_with("_state_pocketid_") { continue }
+        let state: str = f.0.replace("_state_pocketid_", "")
         for i in 0..h.states.len() {
             if h.states[i] == state {
                 let until: f64 = match member(f.1, "exp") {
@@ -581,7 +581,7 @@ fn vs_aged(j: VsJar) -> VsJar {
     let fields = vs_fields(j)
     let changed = false
     for i in 0..fields.len() {
-        if !fields[i].0.starts_with("_state_oidc_") { continue }
+        if !fields[i].0.starts_with("_state_pocketid_") { continue }
         let data = member(fields[i].1, "data") ?? .Null
         let until: f64 = match member(fields[i].1, "exp") {
             .Some(.Float(x)) => x,
@@ -727,7 +727,7 @@ fn vs_cookie(h: VsHand, j: VsJar) -> VsCookie needs { std.sys.Clock } {
     }
 }
 
-/// `used` sont les codes que le faux le fournisseur d'identité a reçus.
+/// `used` sont les codes que le faux fournisseur d'identité a reçus.
 fn vs_look(h: VsHand, run: u64, used: Vec<str>) -> VsState needs { Accounts, std.sys.Clock } fails { StoreError } {
     let codes: u8 = 0
     for sid in 1u8..3u8 {
@@ -938,7 +938,7 @@ test "un retour du fournisseur d'identité sans id_token, ou d'une demande sans 
                 assert vs_get(listener, app, "/", vs_pair(app_header(back, "set-cookie"))).status == 302
                 let data = J.Obj([("redirect_uri", .Str("x")), ("code_verifier", .Str("v"))])
                 let entry = J.Obj([("data", data), ("exp", .Float((now_unix() + 3600).to_f64()))])
-                let bare = sign(dump(.Obj([("_state_oidc_s", entry)]), .SpacedAscii), VS_KEY, now_unix())
+                let bare = sign(dump(.Obj([("_state_pocketid_s", entry)]), .SpacedAscii), VS_KEY, now_unix())
                 assert vs_get(listener, app, "/auth/callback?state=s&code=g.x.2.1", "session=$bare").status == 400
                 std.tasks.Task.cancel(move serving)
             }
@@ -1093,10 +1093,10 @@ test "un state échu depuis des jours est refusé au retour du fournisseur d'ide
                 let serving = fork { vs_serve(provider, issuer, used) }
                 let (state, nonce, before) = vs_ask_login(listener, app, "")
                 let held = Session.read(before, VS_KEY, now_unix())
-                let entry = held.get("_state_oidc_$state") ?? .Null
+                let entry = held.get("_state_pocketid_$state") ?? .Null
                 let data = member(entry, "data") ?? .Null
                 let old = sign(
-                    dump(.Obj([("_state_oidc_$state", .Obj([("data", data), ("exp", .Float(1000.0))]))]), .SpacedAscii),
+                    dump(.Obj([("_state_pocketid_$state", .Obj([("data", data), ("exp", .Float(1000.0))]))]), .SpacedAscii),
                     VS_KEY, now_unix() - 13 * 86400,
                 )
                 assert vs_get(listener, app, "/auth/callback?state=$state&code=g.$nonce.1.1", "session=$old").status == 400

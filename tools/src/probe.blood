@@ -1,4 +1,4 @@
-/// La sonde des alias la passerelle `speech` et `transcribe`. Variables d'environnement : LITELLM_URL (finit par /v1) et
+/// La sonde des modèles `speech` et `transcribe` de la passerelle. Variables d'environnement : LITELLM_URL (finit par /v1) et
 /// LITELLM_KEY. La clé et les en-têtes ne sont jamais affichés.
 namespace tools
 

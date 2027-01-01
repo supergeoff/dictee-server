@@ -15,7 +15,7 @@ pub fn s2s_commands(reference: str, root: str) -> Vec<Vec<str>> {
         ["build", "--build-arg", "S2S_REF=$reference", "-t", "conversation-check", "s2s"],
         [
             "run", "--rm", "--entrypoint", "python",
-            "-e", "LITELLM_URL=http://llm.invalid/v1", "-e", "CONVERSATION_LITELLM_KEY=test",
+            "-e", "LITELLM_URL=http://litellm.invalid/v1", "-e", "CONVERSATION_LITELLM_KEY=test",
             "-e", "CRISPASR_API_KEY=test", "-v", "$root/s2s/conversation.yaml:/config/conversation.yaml:ro",
             "conversation-check", "-c", VALIDATE,
         ],
@@ -28,7 +28,7 @@ pub fn s2s_commands(reference: str, root: str) -> Vec<Vec<str>> {
 pub fn s2s_check() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     let reference = std.sys.Env.var("S2S_REF") ?? ""
     if reference.is_empty() {
-        std.sys.Stdio.eprintln("S2S_REF est requise : la valeur de S2S_REF dans les args du compose dictee de la plateforme (S2S_REF=<ref> blood run tools.main -- s2s-check)")
+        std.sys.Stdio.eprintln("S2S_REF est requise : la valeur de S2S_REF dans les args du compose de production (S2S_REF=<ref> blood run tools.main -- s2s-check)")
         return 2
     }
     let .Ok(root) = try std.sys.Fs.resolve(".") else { return 2 }

@@ -11,7 +11,7 @@ pub struct Refused {
 
 /// Les champs d'un `POST` de formulaire sont écrits avec ce type.
 const FORM_TYPE: str = "application/x-www-form-urlencoded;charset=UTF-8"
-const STATE_PREFIX: str = "_state_oidc_"
+const STATE_PREFIX: str = "_state_pocketid_"
 /// Le temps laissé au retour du fournisseur d'identité, en secondes.
 const STATE_SECONDS: f64 = 3600.0
 /// L'écart d'horloge toléré pour les dates du jeton, en secondes.
@@ -28,7 +28,7 @@ pub bundle OidcCalls = {
 }
 
 /// Prépare une connexion : range dans la session le `state`, le `nonce` et le secret PKCE, et rend l'adresse de
-/// le fournisseur d'identité où envoyer le navigateur.
+/// L'adresse du fournisseur d'identité où envoyer le navigateur.
 pub fn begin_login(mut session: Session, settings: Settings, redirect_uri: str) -> str
     needs { OidcCalls } fails { Refused } {
     let metadata = load_metadata(settings)?
@@ -220,7 +220,7 @@ fn drop_expired_states(mut session: Session) needs { std.sys.Clock } {
     let now = now_seconds()
     let stale: Vec<str> = []
     for i in 0..session.fields.len() {
-        if !session.fields[i].0.starts_with("_state_oidc") { continue }
+        if !session.fields[i].0.starts_with("_state_pocketid") { continue }
         let expires = claim_number(session.fields[i].1, "exp") ?? 0.0
         if expires == 0.0 || expires < now { stale.push(session.fields[i].0.clone()) }
     }

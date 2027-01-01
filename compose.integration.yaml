@@ -1,8 +1,8 @@
 # Compose de test local, autonome : `blood run tools.main -- integration` construit les images depuis le dépôt et publie les ports sur
-# 127.0.0.1. Le compose qui fait tourner dictee en production vit dans la plateforme, seule source des composes. Celui-ci en
+# 127.0.0.1. Le compose qui fait tourner dictee en production vit hors du dépôt. Celui-ci en
 # reprend les services et les limites de mémoire. La version de CrispASR n'y est pas écrite : elle vient de la variable
 # CRISPASR_VERSION, que cette commande exige (CRISPASR_VERSION=<version> blood run tools.main -- integration, avec la valeur du compose
-# de la plateforme). La commande demande donc CRISPASR_VERSION, PTTS_MODEL et HF_TOKEN : les deux dernières vont dans
+# de production). La commande demande donc CRISPASR_VERSION, PTTS_MODEL et HF_TOKEN : les deux dernières vont dans
 # le .env que fabrique la sous-commande `make-env` de tools.
 
 # La version de CrispASR vient de CRISPASR_VERSION (voir plus haut) : CRISPASR_VERSION=<version> blood run tools.main -- integration.

@@ -99,7 +99,7 @@ pub fn run_points(options: Options) -> u8
     }
     let ctx = Ctx { settings }
     if (try input_audio(mut ctx)) is .Err(e) {
-        say("ECHEC : audio d'entrée par l'alias speech : ${e.kind} ${e.detail}")
+        say("ECHEC : audio d'entrée par le modèle speech : ${e.kind} ${e.detail}")
         return 1
     }
     let seconds = pcm_seconds(ctx.question.len())

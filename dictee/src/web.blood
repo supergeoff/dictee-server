@@ -1,4 +1,4 @@
-/// La page de configuration : connexion par le fournisseur d'identité, clés d'API, glossaire, consignes et voix de chacun, avec leurs
+/// La page de configuration : connexion par un fournisseur OIDC, clés d'API, glossaire, consignes et voix de chacun, avec leurs
 /// fichiers fixes.
 ///
 /// Chaque `POST` vérifie la session puis le jeton anti-CSRF avant d'agir. Une réponse qui a lu la session porte
@@ -18,7 +18,7 @@ const CLOSED_MARGIN_SECONDS: i64 = 60
 
 /// La page charge htmx et son envoi partiel ; tout le reste vient de dictee ou est refusé.
 const CSP: str = "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; img-src 'self'; font-src 'self'; media-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
-const LOGIN_FAILED: str = "La connexion avec le fournisseur d'identité a échoué."
+const LOGIN_FAILED: str = "La connexion a échoué."
 
 /// Tout ce qu'une page peut appeler, en plus des comptes.
 pub bundle WebCalls = {
@@ -216,7 +216,7 @@ fn asset_reply(asset: Asset) -> Reply {
 
 /// Compte de la session, ou `None` sans session.
 ///
-/// La session porte le numéro du compte et le `sub` le fournisseur d'identité de la connexion. Si le compte n'existe plus, si son numéro
+/// La session porte le numéro du compte et le `sub` du fournisseur d'identité de la connexion. Si le compte n'existe plus, si son numéro
 /// appartient à un autre `sub`, si la session ne dit pas le sien ou si elle a été déconnectée, elle est vidée et traitée
 /// comme absente.
 fn session_user(mut session: Session) -> Option<i64> needs { Accounts } fails { StoreError } {
@@ -391,7 +391,7 @@ fn identity_of(claims: Option<J>) -> Option<(str, str, str)> {
 ///
 /// Le jeton d'identité dit qui se connecte ; s'il ne porte pas le `sub` ou l'email, le point `userinfo` les donne. Un
 /// email déjà pris par un autre compte refuse la connexion : rattacher le compte existant au nouvel identifiant
-/// laisserait quiconque met l'email d'un autre dans le fournisseur d'identité prendre sa place.
+/// laisserait quiconque met l'email d'un autre chez le fournisseur d'identité prendre sa place.
 fn callback(r: Request, settings: Settings, mut session: Session) -> Reply
     needs { WebCalls } fails { Denied, StoreError } {
     let exchange = match move try finish_login(mut session, settings, r.query_pairs()) {
@@ -412,7 +412,7 @@ fn callback(r: Request, settings: Settings, mut session: Session) -> Reply
         }
     }
     let .Some((sub, email, name)) = identity else {
-        fail denied_to_login(400, "le fournisseur d'identité n'a pas transmis l'identifiant ou l'email du compte.")
+        fail denied_to_login(400, "Le service de connexion n'a pas transmis l'identifiant ou l'email du compte.")
     }
     let user = match move try Accounts.upsert_user(sub, email, name) {
         .Ok(id) => id,

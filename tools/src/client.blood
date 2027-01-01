@@ -81,7 +81,7 @@ pub fn raise_for_status(reply: Reply, url: str) fails { HttpFail } {
     }
 }
 
-/// Le texte à synthétiser, demandé à l'alias `speech` de la passerelle en PCM à 24 kHz, en flux et sans compression.
+/// Le texte à synthétiser, demandé au modèle `speech` de la passerelle en PCM à 24 kHz, en flux et sans compression.
 pub fn speech(base: str, key: str, text: str) -> Reply
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { HttpFail } {
     let url = "$base/audio/speech"
