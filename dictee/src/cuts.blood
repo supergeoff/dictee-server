@@ -77,7 +77,8 @@ fn read_silences(mut child: std.sys.IoChild, mut scan: Scan, timeout_s: f64)
 /// Retient ce qu'une ligne dit d'un silence. Seules les lignes du filtre comptent ; une fin sans début est ignorée. Une
 /// borne illisible ou qui n'est pas finie abandonne le silence en cours.
 fn read_line(mut scan: Scan, line: str) {
-    if !line.starts_with("[silencedetect @ ") { return }
+    // ffmpeg 7 écrit la première forme, ffmpeg 8 la seconde.
+    if !line.starts_with("[silencedetect @ ") && !line.starts_with("[Parsed_silencedetect_0 @ ") { return }
     let close = line.find("]") ?? line.len() - 1
     let rest: str = line[close + 1..].clone()
     let starts = rest.starts_with(" silence_start: ")
