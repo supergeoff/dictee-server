@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dictee : le moteur de transcription intégré</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@500;700&display=swap" rel="stylesheet">
+<style>
+  html, body { margin: 0; background: #ffffff; }
+  .wrap { overflow-x: auto; }
+  svg { display: block; width: 1600px; min-width: 1600px; height: 900px; font-family: "Figtree", system-ui, sans-serif; }
+  .title { font-size: 40px; font-weight: 700; letter-spacing: -0.02em; fill: #0b0b0b; }
+  .lede { font-size: 20px; font-weight: 500; fill: #5c5c5c; }
+  .name { font-size: 26px; font-weight: 700; fill: #0b0b0b; }
+  .sub { font-size: 18px; font-weight: 500; fill: #5c5c5c; }
+  .label { font-size: 14px; font-weight: 700; letter-spacing: 0.06em; text-anchor: middle; }
+  .legend { font-size: 18px; font-weight: 500; fill: #0b0b0b; }
+  .box { fill: #ffffff; stroke: #e2e2e2; stroke-width: 1.5; }
+  .engine { fill: #f3f3f3; stroke: #e2e2e2; stroke-width: 1.5; }
+  .focus { fill: #ececec; stroke: #0b0b0b; stroke-width: 2; }
+</style>
+</head>
+<body>
+<div class="wrap">
+<svg viewBox="0 0 1600 900" role="img" aria-labelledby="t d">
+<title id="t">dictee : le moteur de transcription intégré</title><desc id="d">Les applications, Open WebUI et le mode appel appellent dictee, qui transcrit dans son processus avec Cohere, Nemotron et TinyASR ; Phonon fait la voix.</desc>
+<defs><marker id="a-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#1a4fc0"/></marker><marker id="a-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#05713a"/></marker><marker id="a-m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#7c4a00"/></marker></defs>
+<rect x="0" y="0" width="1600" height="900" fill="#ffffff"/><text class="title" x="64" y="96">dictee : le moteur de transcription intégré</text><text class="lede" x="64" y="132">CrispASR et la reformulation sortent, la voix ne change pas</text>
+<rect class="focus" x="432" y="176" width="1104" height="460" rx="16"/><text class="name" x="464" y="226">dictee</text><text class="sub" x="556" y="226">un seul processus, modèles partagés en mémoire</text>
+<line x1="832" y1="304" x2="1078" y2="304" stroke="#7c4a00" stroke-width="2.5" marker-end="url(#a-m)"/>
+<line x1="832" y1="428" x2="1078" y2="428" stroke="#7c4a00" stroke-width="2.5" marker-end="url(#a-m)"/>
+<line x1="832" y1="552" x2="1078" y2="552" stroke="#7c4a00" stroke-width="2.5" marker-end="url(#a-m)"/>
+<line x1="660" y1="636" x2="660" y2="698" stroke="#05713a" stroke-width="2.5" marker-end="url(#a-g)"/>
+<line x1="360" y1="750" x2="478" y2="750" stroke="#05713a" stroke-width="2.5" marker-end="url(#a-g)"/>
+<line x1="360" y1="428" x2="430" y2="428" stroke="#1a4fc0" stroke-width="2.5" marker-end="url(#a-b)"/>
+<path d="M196,698 L196,590 L430,590" fill="none" stroke="#1a4fc0" stroke-width="2.5" marker-end="url(#a-b)"/>
+<rect class="box" x="32" y="376" width="328" height="104" rx="10"/><text class="name" x="56" y="422">Clients</text><text class="sub" x="56" y="452">dictee-app, Dictate, Open WebUI</text>
+<rect class="box" x="480" y="252" width="352" height="104" rx="10"/><text class="name" x="504" y="298">Dictée en fin de phrase</text><text class="sub" x="504" y="328">par morceaux, avec reprise</text>
+<rect class="box" x="480" y="376" width="352" height="104" rx="10"/><text class="name" x="504" y="422">Réunion</text><text class="sub" x="504" y="452">passe entière, annulable</text>
+<rect class="box" x="480" y="500" width="352" height="104" rx="10"/><text class="name" x="504" y="546">Dictée en direct</text><text class="sub" x="504" y="576">mots stables au fil</text>
+<rect class="engine" x="1080" y="252" width="424" height="104" rx="10"/><text class="name" x="1104" y="298">Cohere Transcribe 2 Nano</text><text class="sub" x="1104" y="328">silero pour les pauses</text>
+<rect class="engine" x="1080" y="376" width="424" height="104" rx="10"/><text class="name" x="1104" y="422">Cohere et Nemotron 3</text><text class="sub" x="1104" y="452">les voix, puis le texte</text>
+<rect class="engine" x="1080" y="500" width="424" height="104" rx="10"/><text class="name" x="1104" y="546">TinyASR</text><text class="sub" x="1104" y="576">français, puis anglais</text>
+<rect class="box" x="32" y="698" width="328" height="104" rx="10"/><text class="name" x="56" y="744">Mode appel</text><text class="sub" x="56" y="774">speech-to-speech</text>
+<rect class="engine" x="480" y="698" width="352" height="104" rx="10"/><text class="name" x="504" y="744">Phonon</text><text class="sub" x="504" y="774">voix Lucien, inchangée</text>
+<rect class="engine" x="1080" y="698" width="424" height="104" rx="10"/><text class="name" x="1104" y="744">dictee-models</text><text class="sub" x="1104" y="774">télécharge et vérifie</text>
+<line x1="1292" y1="698" x2="1292" y2="638" stroke="#7c4a00" stroke-width="2.5" marker-end="url(#a-m)"/>
+<line x1="64" y1="832" x2="1536" y2="832" stroke="#e2e2e2"/>
+<line x1="64" y1="864" x2="112" y2="864" stroke="#1a4fc0" stroke-width="3"/><text class="legend" x="124" y="870">Transcription, API OpenAI</text>
+<line x1="460" y1="864" x2="508" y2="864" stroke="#05713a" stroke-width="3"/><text class="legend" x="520" y="870">Synthèse vocale, HTTP</text>
+<line x1="820" y1="864" x2="868" y2="864" stroke="#7c4a00" stroke-width="3"/><text class="legend" x="880" y="870">Modèles lus dans le processus</text>
+</svg>
+</div>
+</body>
+</html>
