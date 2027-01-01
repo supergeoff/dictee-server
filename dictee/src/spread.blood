@@ -1,0 +1,45 @@
+/// Les instants approchés des mots d'une partie écrite d'un bloc : Cohere donne son texte, pas le moment de chaque mot.
+namespace dictee
+
+/// Les images parlées d'une seconde : une image dure 40 ms.
+const FRAMES_PER_SECOND: f64 = 25.0
+
+/// Les mots de `text` répartis sur les images parlées (40 ms chacune) de `speech[from..to]`, décalés de `offset` secondes.
+///
+/// Chaque mot reçoit une part du temps parlé proportionnelle à son nombre de caractères. Sans image parlée, la partie
+/// entière est répartie.
+priv fn spread_words(text: str, speech: [bool], from: u64, to: u64, offset: f64, speaker: Option<str>) -> Vec<Word> {
+    let texts: Vec<str> = []
+    let sizes: Vec<u64> = []
+    let all: u64 = 0
+    for piece in text.split_whitespace() {
+        let size = std.text.char_count(piece)
+        texts.push(piece.clone())
+        sizes.push(size)
+        all += size
+    }
+    let out: Vec<Word> = []
+    if all == 0 { return out }
+    let end = std.num.min(to, speech.len())
+    let frames: Vec<u64> = []
+    for i in from..end { if speech[i] { frames.push(i) } }
+    if frames.len() == 0 { for i in from..to { frames.push(i) } }
+    if frames.len() == 0 { return out }
+    let done: u64 = 0
+    for i in 0..texts.len() {
+        // La position `done * images / all`, en images parlées, gardée exacte : quotient et reste.
+        let first = done * frames.len()
+        done += sizes[i]
+        let last = done * frames.len()
+        let start = instant(frames[first / all], first % all, all)
+        // Une part qui finit pile sur une image s'arrête à la fin de la précédente, et non après le silence qui suit.
+        let stop = if last % all == 0 { instant(frames[last / all - 1] + 1, 0, all) } else { instant(frames[last / all], last % all, all) }
+        out.push(Word { text: texts[i].clone(), start: offset + start, end: offset + stop, speaker: speaker.clone() })
+    }
+    out
+}
+
+/// L'instant, en secondes, de la fraction `rest / all` de l'image `frame`.
+priv fn instant(frame: u64, rest: u64, all: u64) -> f64 {
+    (frame.to_f64() + rest.to_f64() / all.to_f64()) / FRAMES_PER_SECOND
+}

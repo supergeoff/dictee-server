@@ -70,3 +70,189 @@ test "les vrais modèles s'ouvrent" {
         assert folder.is_empty() || (open_refusal(folder) == "" && live_count(folder) == 2)
     }
 }
+
+/// Un faux `Writer` : note pour chaque appel la longueur du son, la langue et le silence de tête. À l'appel `cancel_at`,
+/// il le signale sur `reached` et attend d'être annulé.
+layer FakeWriter(calls: std.sync.Channel<(u64, str, bool)>, reached: std.sync.Channel<bool>, cancel_at: u64): Writer
+    needs { std.tasks.Tasks } {
+    fn write(sound: [f32], language: str) -> str {
+        let quiet = true
+        for i in 0..std.num.min(7680, sound.len()) { if sound[i] != 0.0 { quiet = false } }
+        let lang: str = language.clone()
+        let _ = calls.try_send((sound.len(), lang, quiet))
+        let n = calls.len()
+        if n == cancel_at {
+            let _ = reached.try_send(true)
+            let _ = try std.tasks.sleep(std.time.seconds(10))
+        }
+        "mot$n fin"
+    }
+}
+
+/// Les appels notés, dans l'ordre.
+fn written_calls(calls: std.sync.Channel<(u64, str, bool)>) -> Vec<(u64, str, bool)> {
+    let out: Vec<(u64, str, bool)> = []
+    while calls.try_recv() is .Ok(call) { out.push((call.0, call.1.clone(), call.2)) }
+    out
+}
+
+/// Les images parlées et le son, constant, de `seconds` secondes de voix.
+fn voice_of(seconds: u64) -> (Vec<f32>, Vec<bool>) {
+    (Vec.filled<f32>(seconds * 16000, 0.5), Vec.filled<bool>(seconds * 25, true))
+}
+
+test "70 s de voix partent en sons de 30 s au plus, dans la langue demandée" {
+    let calls = std.sync.Channel.unbounded<(u64, str, bool)>()
+    let reached = std.sync.Channel.unbounded<bool>()
+    provide { std.tasks.PoolTasks, FakeWriter(calls, reached, 0) } {
+        let (x, speech) = voice_of(70)
+        let heard = hear_piece(x.view_of(), speech.view_of(), "fr-CA", 100.0, .Some("0"))
+        assert heard is .Some(_)
+        let words = heard ?? []
+        let seen = written_calls(calls)
+        assert seen.len() >= 3 && words.len() == 2 * seen.len()
+        let total: u64 = 0
+        for call in seen {
+            assert call.0 <= 480_000 && call.1 == "fr-CA" && call.2
+            total += call.0 - 7680
+        }
+        assert total == x.len()
+        assert words[0].text == "mot1" && words[0].start == 100.0 && words[words.len() - 1].end == 170.0
+        for i in 1..words.len() { assert words[i].start >= words[i - 1].end }
+        assert (words[0].speaker ?? "") == "0"
+    }
+    std.sync.Channel.release(move calls)
+    std.sync.Channel.release(move reached)
+}
+
+test "un son plus court que ses images parlées reste dans ses bornes" {
+    let calls = std.sync.Channel.unbounded<(u64, str, bool)>()
+    let reached = std.sync.Channel.unbounded<bool>()
+    provide { std.tasks.PoolTasks, FakeWriter(calls, reached, 0) } {
+        let x = Vec.filled<f32>(1000, 0.5)
+        let speech = Vec.filled<bool>(2, true)
+        assert hear_piece(x.view_of(), speech.view_of(), "auto", 0.0, .None) is .Some(_)
+        assert written_calls(calls)[0].0 == 8680
+    }
+    std.sync.Channel.release(move calls)
+    std.sync.Channel.release(move reached)
+}
+
+test "un morceau sans voix n'appelle jamais le Writer" {
+    let calls = std.sync.Channel.unbounded<(u64, str, bool)>()
+    let reached = std.sync.Channel.unbounded<bool>()
+    provide { std.tasks.PoolTasks, FakeWriter(calls, reached, 0) } {
+        let x = Vec.filled<f32>(160_000, 0.0)
+        let speech = Vec.filled<bool>(250, false)
+        let heard = hear_piece(x.view_of(), speech.view_of(), "fr", 0.0, .None)
+        assert heard is .Some(_)
+        let words = heard ?? []
+        assert words.len() == 0 && calls.len() == 0
+    }
+    std.sync.Channel.release(move calls)
+    std.sync.Channel.release(move reached)
+}
+
+test "un appelant annulé n'obtient rien, et la partie en cours est la dernière" {
+    // Annulé à la première partie, puis à la dernière.
+    for cancel_at in [1u64, 3] {
+        let calls = std.sync.Channel.unbounded<(u64, str, bool)>()
+        let reached = std.sync.Channel.unbounded<bool>()
+        let gave_nothing = std.sync.Channel.unbounded<bool>()
+        provide { std.tasks.PoolTasks, FakeWriter(calls, reached, cancel_at) } {
+            let (x, speech) = voice_of(70)
+            // Le second bras gagne dès que la partie `cancel_at` est en cours, et annule alors le premier.
+            race {
+                {
+                    let heard = hear_piece(x.view_of(), speech.view_of(), "fr", 0.0, .None)
+                    let _ = gave_nothing.try_send(heard is .None)
+                },
+                { let _ = try reached.recv() },
+            }
+        }
+        assert gave_nothing.try_recv() is .Ok(true)
+        assert calls.len() == cancel_at
+        std.sync.Channel.release(move calls)
+        std.sync.Channel.release(move reached)
+        std.sync.Channel.release(move gave_nothing)
+    }
+}
+
+test "la langue donnée à Cohere est sans région, et vide pour auto" {
+    assert cohere_language("fr") == "fr"
+    assert cohere_language("pt-BR") == "pt"
+    assert cohere_language("EN_us") == "en"
+    assert cohere_language("auto") == ""
+    assert cohere_language("") == ""
+}
+
+test "un morceau lit le PCM d'un WAV, et refuse ce qui n'en est pas un" {
+    let wav = wav_header(4)
+    wav.append_copy([0u8, 64, 0, 192])
+    assert samples_of(wav.view_of()) is .Some(_)
+    assert (samples_of(wav.view_of()) ?? []) == [0.5f32, -0.5]
+    assert samples_of(b"pas un WAV du tout") is .None
+    assert samples_of([]) is .None
+}
+
+fn who_refusal(dir: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let _ = open_who(dir)?
+        ""
+    } catch { BadModel { message } => message }
+}
+
+fn vad_refusal(dir: str) -> str needs { std.sys.Fs } {
+    try {
+        let _ = open_vad(dir)?
+        ""
+    } catch { BadModel { message } => message }
+}
+
+fn live_file_refusal(dir: str, name: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let _ = open_live_model(dir, name, [])?
+        ""
+    } catch { BadModel { message } => message }
+}
+
+test "des octets quelconques sont refusés par le nom du fichier, sans arrêt du programme" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new_in("/tmp", "models")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let folder: str = dir.path().clone()
+        let junk: Vec<u8> = []
+        for i in 0..4096u64 { junk.push(((i * 131 + 7) % 251).to_u8()) }
+        for bytes in [junk.clone(), std.compress.gzip.compress(junk.view_of())] {
+            for name in ["vad.onnx.gz", "diar.gguf", "live-fr.tzf.gz"] { std.sys.Fs.write("$folder/$name", bytes)? }
+            assert vad_refusal(folder).starts_with("vad.onnx.gz : ")
+            assert who_refusal(folder).starts_with("diar.gguf : ")
+            assert live_file_refusal(folder, "live-fr.tzf.gz").starts_with("live-fr.tzf.gz : ")
+        }
+    }
+}
+
+/// La voix vient du WAV 16 kHz que nomme DICTEE_TEST_WAV, les modèles de DICTEE_TEST_MODELS ; sans l'un d'eux, ne
+/// fait rien.
+@tag("models")
+test "Cohere écrit une phrase connue" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks, ears.card.Cards.No } {
+        let folder = std.sys.Env.var("DICTEE_TEST_MODELS") ?? ""
+        let path = std.sys.Env.var("DICTEE_TEST_WAV") ?? ""
+        if folder.is_empty() || path.is_empty() { return }
+        let asr = open_cohere(folder)?
+        let vad = open_vad(folder)?
+        let wav = std.sys.Fs.read(path)?
+        provide { CohereWriter(asr) } {
+            for language in ["fr", "auto"] {
+                let started = std.sys.Clock.now()
+                let heard = hear_chunk(vad, wav.view_of(), language)?
+                let ms = (std.sys.Clock.now() - started) / 1_000_000
+                // Les longueurs et la durée seulement : jamais le texte.
+                std.sys.Stdio.eprintln("$language : ${heard.text.len()} octets, ${heard.words.len()} mots, $ms ms, audio ${wav.len() / 32000} s")
+                assert heard.words.len() >= 2 && !heard.text.is_empty()
+                for i in 1..heard.words.len() { assert heard.words[i].start >= heard.words[i - 1].end }
+            }
+        }
+    }
+}

@@ -1,0 +1,35 @@
+namespace dictee
+
+test "les mots se répartissent sur la voix, sans tomber dans le silence" {
+    // 1 s de voix, 2 s de silence, 1 s de voix.
+    let speech: Vec<bool> = []
+    for i in 0..100 { speech.push(i < 25 || i >= 75) }
+    let words = spread_words("aaaa bbbb cccc dddd", speech.view_of(), 0, 100, 10.0, .None)
+    assert words.len() == 4
+    assert words[0].start == 10.0 && words[3].end == 14.0
+    assert words[1].end <= 11.0 && words[2].start >= 13.0
+    for i in 1..4 { assert words[i].start >= words[i - 1].end }
+}
+
+test "la part d'un mot suit son nombre de caractères, et sa personne le suit" {
+    let speech = Vec.filled<bool>(100, true)
+    // 25 images pour « é » et 75 pour « abc » : un accent compte pour un caractère.
+    let words = spread_words("  é\n abc ", speech.view_of(), 0, 100, 0.0, .Some("1"))
+    assert words.len() == 2 && words[0].text == "é" && words[1].text == "abc"
+    assert words[0].start == 0.0 && words[0].end == 1.0
+    assert words[1].start == 1.0 && words[1].end == 4.0
+    assert (words[1].speaker ?? "") == "1"
+}
+
+test "un texte vide ne donne aucun mot" {
+    let speech = Vec.filled<bool>(10, true)
+    assert spread_words("", speech.view_of(), 0, 10, 0.0, .None).len() == 0
+    assert spread_words("  ", speech.view_of(), 0, 10, 0.0, .None).len() == 0
+}
+
+test "sans image parlée, les mots se répartissent sur toute la partie" {
+    let speech = Vec.filled<bool>(100, false)
+    let words = spread_words("aa bb", speech.view_of(), 25, 75, 0.0, .None)
+    assert words[0].start == 1.0 && words[0].end == 2.0
+    assert words[1].start == 2.0 && words[1].end == 3.0
+}

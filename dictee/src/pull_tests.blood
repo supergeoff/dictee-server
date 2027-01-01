@@ -30,7 +30,8 @@ fn serve_answers(listener: std.os.Fd, answers: Vec<str>) needs { std.sys.Net, st
             if (got ?? 0) == 0 { break }
         }
         let sent: Option<()> = try sock.write_all(std.bytes.of_str(reply), std.u64.MAX)
-        assert sent is .Some(_)
+        // Le test annule le serveur dès que le client a sa réponse, parfois avant le retour de l'écriture.
+        assert sent is .Some(_) || std.tasks.scope_cancelled()
         sock.close()
     }
 }
@@ -93,6 +94,37 @@ test "les cinq fichiers conformes ne sont pas retéléchargés" {
         }
         assert pull_models(folder) == 0
         assert std.sys.Fs.read_text("$folder/live-en.tzf.gz")? == "hello"
+    }
+}
+
+test "un fichier faux déjà en place est remplacé par le bon" {
+    let address: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(2130706433), port: 0 }
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        tls.Unaudited } {
+    let listener = std.sys.Net.listen(address, .{ backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let answers: Vec<str> = [hello("hello")]
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Capture, http.LiteralLookup, http.tls.Live, std.tasks.PoolTasks
+    } {
+        let dir = std.test.TempDir.new_in("/tmp", "pull")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let folder: str = dir.path().clone()
+        for (name, file) in PULLED {
+            std.sys.Env.Test.set("${name}_URL", "http://127.0.0.1:$port/m")
+            std.sys.Env.Test.set("${name}_SHA256", HELLO_SHA)
+            std.sys.Fs.write("$folder/$file", std.bytes.of_str("hello"))?
+        }
+        std.sys.Fs.write("$folder/diar.gguf", std.bytes.of_str("faux"))?
+        scope {
+            let server = fork { serve_answers(listener, answers) }
+            assert pull_models(folder) == 0
+            std.tasks.Task.cancel(move server)
+        }
+        assert std.sys.Fs.read_text("$folder/diar.gguf")? == "hello"
+        assert !std.sys.Fs.exists("$folder/diar.gguf.tmp")?
+    }
     }
 }
 

@@ -1,5 +1,5 @@
-/// L'ouverture des modèles de blood-stt (bibliothèque `ears`). Ils ne changent plus après l'ouverture et se partagent
-/// en lecture entre les requêtes.
+/// Le moteur intégré (bibliothèque `ears` de blood-stt) : l'ouverture des modèles, qui ne changent plus ensuite et se
+/// partagent en lecture entre les requêtes, puis la transcription d'un morceau. Rien n'est journalisé ici.
 namespace dictee
 
 /// Les modèles qui transcrivent les fichiers : Cohere Transcribe, silero et Nemotron.
@@ -21,12 +21,16 @@ pub struct BadModel {
 
 const LIVE_FILES: [str; 2] = ["live-fr.tzf.gz", "live-en.tzf.gz"]
 
+/// Les échantillons d'une image de 40 ms à 16 kHz.
+const FRAME_SAMPLES: u64 = 640
+/// Le silence mis devant chaque partie, 480 ms : sans lui, le modèle peut manquer le premier mot.
+const LEAD_SAMPLES: u64 = 7680
+
 priv fn open_file_models(dir: str) -> FileModels
     needs { std.sys.Fs, std.tasks.Tasks, ears.card.Cards } fails { BadModel } {
     let asr = open_cohere(dir)?
     let vad = open_vad(dir)?
-    let path = "$dir/diar.gguf"
-    let who = ears.who.open(path) catch { e => fail bad_model("diar.gguf", path, e.why) }
+    let who = open_who(dir)?
     // La mémoire des fichiers lus, aussi grande que les modèles, est rendue au système.
     let _ = std.mem.trim_heap()
     FileModels { asr, vad, who }
@@ -36,11 +40,21 @@ priv fn open_live_models(dir: str) -> LiveModels needs { std.sys.Fs, std.tasks.T
     let vad = unpacked(dir, "vad.onnx.gz")?
     let all: Vec<ears.session.Models> = []
     for name in LIVE_FILES {
-        let path = "$dir/$name"
-        all.push(ears.voice.models(path, vad) catch { e => fail bad_model(name, path, e.why) })
+        all.push(open_live_model(dir, name, vad.view_of())?)
     }
     let _ = std.mem.trim_heap()
     LiveModels { all }
+}
+
+priv fn open_live_model(dir: str, name: str, vad: [u8]) -> ears.session.Models
+    needs { std.sys.Fs, std.tasks.Tasks } fails { BadModel } {
+    let path = "$dir/$name"
+    ears.voice.models(path, vad.to_vec()) catch { e => fail bad_model(name, path, e.why) }
+}
+
+priv fn open_who(dir: str) -> ears.who.Who needs { std.sys.Fs, std.tasks.Tasks } fails { BadModel } {
+    let path = "$dir/diar.gguf"
+    ears.who.open(path) catch { e => fail bad_model("diar.gguf", path, e.why) }
 }
 
 priv fn open_cohere(dir: str) -> ears.cohere.Cohere
@@ -70,4 +84,77 @@ priv fn bad_model(name: str, path: str, why: str) -> BadModel {
     let prefix = "$path: "
     let reason: str = if why.starts_with(prefix) { why[prefix.len()..].clone() } else { why.clone() }
     BadModel { message: "$name : $reason" }
+}
+
+/// Ce qui écrit un son de 30 s au plus. Les tests en donnent un faux.
+pub shareable service Writer {
+    fn write(sound: [f32], language: str) -> str;
+}
+
+/// Cohere Transcribe sur le processeur.
+priv layer CohereWriter(asr: ears.cohere.Cohere): Writer needs { ears.card.Cards, std.tasks.Tasks } {
+    fn write(sound: [f32], language: str) -> str {
+        asr.hear(sound, cohere_language(language))
+    }
+}
+
+/// La langue comme Cohere l'attend : un code sans région, ou rien pour qu'il la devine.
+priv fn cohere_language(language: str) -> str {
+    let code = language.lower()
+    let cut = code.find("-") ?? code.find("_") ?? code.len()
+    if code == "auto" { "" } else { code[0..cut].clone() }
+}
+
+/// Écrit les parties parlées de `x` (16 kHz) l'une après l'autre. `speech` dit les images de 40 ms qui portent une
+/// voix, et les instants des mots sont décalés de `offset` secondes. Rend `None` quand l'appelant est annulé : la
+/// partie en cours est alors la dernière.
+priv fn hear_piece(x: [f32], speech: [bool], language: str, offset: f64, speaker: Option<str>) -> Option<Vec<Word>>
+    needs { Writer, std.tasks.Tasks } {
+    let words: Vec<Word> = []
+    for p in ears.whole.pieces(speech, 1) {
+        if std.tasks.scope_cancelled() { return .None }
+        let sound = Vec.filled<f32>(LEAD_SAMPLES, 0.0)
+        let end = std.num.min(p.1 * FRAME_SAMPLES, x.len())
+        ears.num.append(mut sound, x[std.num.min(p.0 * FRAME_SAMPLES, end)..end])
+        let text = Writer.write(sound.view_of(), language)
+        for word in spread_words(text, speech, p.0, p.1, offset, speaker) { words.push(word.clone()) }
+    }
+    if std.tasks.scope_cancelled() { return .None }
+    .Some(words)
+}
+
+/// Transcrit un morceau donné en octets WAV, comme `FileTranscriber.transcribe_chunk`. Un morceau sans voix rend un
+/// texte vide sans appeler Cohere, qui invente des mots dans le bruit.
+priv fn hear_chunk(vad: ears.vad.Vad, wav: [u8], language: str) -> Final
+    needs { Writer, std.tasks.Tasks } fails { EngineError } {
+    let x = samples_of(wav) ?? fail EngineError.Failed
+    let speech = ears.whole.voiced(vad, 0.5, 0.35, x.view_of(), true)
+    let heard = hear_piece(x.view_of(), speech.view_of(), language, 0.0, .None)
+    let .Some(words) = move heard else { fail EngineError.Unavailable }
+    let text = ""
+    for word in words {
+        if !text.is_empty() { text.push(" ") }
+        text.push(word.text)
+    }
+    Final { text, words }
+}
+
+/// Les échantillons du bloc `data` d'un WAV PCM16 mono 16 kHz, le seul son que dictee donne au moteur.
+priv fn samples_of(wav: [u8]) -> Option<Vec<f32>> {
+    if wav.len() < 12 || std.bytes.find(wav, 0, 4, b"RIFF") != 0 || std.bytes.find(wav, 8, 12, b"WAVE") != 8 {
+        return .None
+    }
+    let at: u64 = 12
+    while at + 8 <= wav.len() {
+        let size: u64 = 0
+        for i in 0..4u64 { size += wav[at + 4 + i].to_u64() << (8 * i) }
+        let end = std.num.min(at + 8 + size, wav.len())
+        if std.bytes.find(wav, at, at + 4, b"data") == at {
+            let x: Vec<f32> = []
+            for i in 0..(end - at - 8) / 2 { x.push(ears.voice.sample(wav, at + 8 + 2 * i)) }
+            return .Some(x)
+        }
+        at = end + end % 2
+    }
+    .None
 }
