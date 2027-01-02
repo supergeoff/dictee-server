@@ -1,0 +1,23 @@
+namespace tools
+
+test "les fichiers fixes sont réécrits en base64, et un fichier absent arrête tout" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert assets("/repo") == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("impossible de lire")
+        std.sys.Fs.make_dir_all("/repo/dictee/assets/htmx")?
+        std.sys.Fs.make_dir_all("/repo/dictee/src")?
+        for (_, name) in ASSETS { std.sys.write_text("/repo/dictee/assets/$name", "abc")? }
+        assert assets("/repo") == 0
+        let embedded = std.sys.Fs.read_text("/repo/dictee/src/web_assets.blood")?
+        assert embedded.contains("\n/// `icon.svg`, en base64.\npub const ICON_SVG: str = \"YWJj\"\n")
+    }
+}
+
+test "s2s-check construit les deux images et valide la configuration" {
+    let commands = s2s_commands("abc", "/depot")
+    assert commands.len() == 4
+    assert commands[0] == ["build", "--build-arg", "S2S_REF=abc", "-t", "conversation-check", "s2s"]
+    assert commands[1].contains("/depot/s2s/conversation.yaml:/config/conversation.yaml:ro")
+    assert std.text.join(commands[2], " ").contains("VADHandler")
+    assert commands[3] == ["build", "-t", "conversation-gate-check", "s2s/gate"]
+}

@@ -2,7 +2,7 @@
 namespace tools
 
 /// L'aide, écrite sur la sortie d'erreur quand la sous-commande manque ou est inconnue.
-pub const USAGE: str = "usage: blood run tools.main -- integration | down | make-env | run | voices | compat | probe-litellm | sync-stack-ui | assets | s2s-check"
+pub const USAGE: str = "usage: blood run tools.main -- integration | down | make-env | run | voices | compat | probe-litellm | assets | s2s-check"
 
 pub fn main() -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
@@ -20,7 +20,6 @@ pub fn main() -> u8 needs {
             "voices" => run_voices(rest.view_of()),
             "compat" => compat(rest),
             "probe-litellm" | "probe" => probe(),
-            "sync-stack-ui" => sync_stack_ui(rest, "."),
             "assets" => assets("."),
             "s2s-check" => s2s_check(),
             _ => {

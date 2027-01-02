@@ -6,7 +6,7 @@ Chaque utilisateur se connecte avec un fournisseur OIDC sur une petite page de c
 
 La spec est dans [`docs/superpowers/specs/2026-10-31-dictee-server-design.md`](docs/superpowers/specs/2026-10-31-dictee-server-design.md), mise à jour pour décrire les tâches, le découpage en morceaux, la dictée en direct et les moteurs par rôle. Le moteur intégré a sa propre spec, [`docs/superpowers/specs/2027-01-01-moteur-blood-design.md`](docs/superpowers/specs/2027-01-01-moteur-blood-design.md), et l'histoire du passage aux moteurs par rôle est dans [`docs/superpowers/specs/2026-11-28-moteurs-audio-design.md`](docs/superpowers/specs/2026-11-28-moteurs-audio-design.md). Les règles du dépôt pour les agents sont dans [`AGENTS.md`](AGENTS.md).
 
-Les écrans de la page de configuration sont dessinés dans [`design/dictee-server.bleed`](design/dictee-server.bleed), qui s'ouvre avec [Bleed](https://github.com/anomalyco/bleed). Le code fait foi, et un changement d'écran se reporte dans ce fichier.
+Les écrans de la page de configuration sont dessinés dans [`design/dictee-server.bleed`](design/dictee-server.bleed), qui s'ouvre avec [Bleed](https://github.com/anomalyco/bleed). Le code fait foi, et un changement d'écran se reporte dans ce fichier. La feuille de style et la police viennent de [Stack UI](https://github.com/supergeoff/stack-ui), version épinglée dans `dictee/package.blood`. Après un changement de version, `blood pkg update stack_ui_web` met à jour `package.lock`, à recopier dans `dictee/package.lock`.
 
 ## Mise en route
 
