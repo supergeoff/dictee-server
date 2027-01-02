@@ -14,7 +14,7 @@ layer DeadFiles: FileTranscriber {
         fail EngineError.Unavailable
     }
 
-    fn speakers_progress(elapsed: f64, duration: f64) -> f64 { 0.0 }
+    fn speakers_progress(path: str, duration: f64) -> f64 { 0.0 }
 
     fn ready() -> bool { false }
 }

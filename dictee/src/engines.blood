@@ -13,9 +13,9 @@ pub shareable service FileTranscriber {
     fn transcribe_chunk(wav: [u8], language: str) -> Final fails { EngineError };
     /// Transcrit le fichier entier `path` avec la personne de chaque mot, sans le charger en mémoire.
     fn transcribe_speakers(path: str, language: str) -> Final fails { EngineError };
-    /// Les secondes d'audio que `transcribe_speakers` a dû traiter `elapsed` secondes après son départ, sur un fichier de
-    /// `duration` secondes.
-    fn speakers_progress(elapsed: f64, duration: f64) -> f64;
+    /// Les secondes d'audio déjà traitées de la réunion du fichier `path`, qui dure `duration` secondes, et 0 tant
+    /// qu'elle n'a pas commencé.
+    fn speakers_progress(path: str, duration: f64) -> f64;
     /// Dit si le moteur est prêt à transcrire.
     fn ready() -> bool;
 }

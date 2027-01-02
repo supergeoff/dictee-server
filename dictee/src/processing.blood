@@ -152,12 +152,11 @@ fn by_chunks(task: Task, settings: Settings, tuning: Tuning, stats: std.sync.Mut
 
 /// Écrit toutes les `progress_every_ms` l'avancement estimé d'une réunion, qui ne recule jamais. Ne finit que lorsque
 /// l'appelant l'annule.
-fn follow_meeting(task: Task, tuning: Tuning) needs { FileTranscriber, Tasks, std.sys.Clock, std.tasks.Tasks } {
-    let started = std.sys.Clock.now()
+fn follow_meeting(task: Task, path: str, tuning: Tuning) needs { FileTranscriber, Tasks, std.tasks.Tasks } {
     loop {
         if (try std.tasks.sleep(std.time.millis(tuning.progress_every_ms.to_i64()))).is_err() { return }
-        let elapsed = (std.sys.Clock.now() - started).to_f64() / 1e9
-        let share = (FileTranscriber.speakers_progress(elapsed, task.duration) / task.duration).min(1.0)
+        let heard = FileTranscriber.speakers_progress(path, task.duration)
+        let share = (heard / task.duration).min(1.0)
         // Une base qui ne répond pas laisse l'avancement en l'état : la fin de la tâche dira la panne.
         let found: Option<Option<Task>> = try Tasks.find(task.id)
         if found is .Some(.Some(now)) {
@@ -173,7 +172,7 @@ fn whole_pass(task: Task, settings: Settings, tuning: Tuning) -> std.Result<Fina
     race {
         try FileTranscriber.transcribe_speakers(path, task.params.language),
         {
-            follow_meeting(task, tuning)
+            follow_meeting(task, path, tuning)
             .Err(EngineError.Unavailable)
         },
     }

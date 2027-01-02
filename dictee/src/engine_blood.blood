@@ -168,7 +168,9 @@ priv layer ModelsListening(models: FileModels): Listening needs { std.tasks.Task
 /// Le moteur de fichiers intégré. Une réunion à la fois, et deux appels à Cohere à la fois, réunions comprises ; une
 /// demande de plus attend son tour. `threads` borne les fils d'un morceau, et une réunion en prend la moitié.
 layer BloodFile(models: FileModels, threads: u64): FileTranscriber
-    needs { Writer, std.sys.Fs, std.tasks.Tasks } {
+    needs { Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let running: std.sync.Mutex<Option<(str, u64)>> = no_meeting()
+    defer release_running(move running)
     let meetings: std.sync.Channel<bool> = tokens_of(MEETINGS_AT_ONCE)
     defer release_tokens(move meetings)
     let calls: std.sync.Channel<bool> = tokens_of(CALLS_AT_ONCE)
@@ -188,12 +190,12 @@ layer BloodFile(models: FileModels, threads: u64): FileTranscriber
 
     fn transcribe_speakers(path: str, language: str) -> Final fails { EngineError } {
         provide { ears.par.Few(half_of(threads)), ModelsListening(models) } {
-            hear_meeting(meetings, calls, path, language, threads)?
+            hear_meeting(meetings, running, calls, path, language, threads)?
         }
     }
 
-    fn speakers_progress(elapsed: f64, duration: f64) -> f64 {
-        meeting_progress(elapsed, duration)
+    fn speakers_progress(path: str, duration: f64) -> f64 {
+        running_progress(running, path, duration)
     }
 
     fn ready() -> bool {
@@ -204,6 +206,28 @@ layer BloodFile(models: FileModels, threads: u64): FileTranscriber
 /// L'avancement estimé d'une réunion, en secondes d'audio, plafonné à 95 % : seule sa fin montre 100 %.
 pub fn meeting_progress(elapsed: f64, duration: f64) -> f64 {
     (elapsed * MEETING_SPEED).min(duration * 0.95)
+}
+
+/// Aucune réunion en cours.
+priv fn no_meeting() -> std.sync.Mutex<Option<(str, u64)>> {
+    std.sync.Mutex.new(.None)
+}
+
+priv fn release_running(move running: std.sync.Mutex<Option<(str, u64)>>) {
+    let _ = std.sync.Mutex.into_inner(move running)
+}
+
+/// Les secondes d'audio traitées de la réunion `path`, 0 quand ce n'est pas celle en cours.
+priv fn running_progress(running: std.sync.Mutex<Option<(str, u64)>>, path: str, duration: f64) -> f64
+    needs { std.sys.Clock } {
+    let started: Option<u64> = running.with { mut r =>
+        match r {
+            .Some(meeting) => if meeting.0 == path { Option.Some(meeting.1) } else { Option.None },
+            .None => Option.None,
+        }
+    }
+    let .Some(since) = started else { return 0.0 }
+    meeting_progress((std.sys.Clock.now() - since).to_f64() / 1e9, duration)
 }
 
 /// La moitié des fils, arrondie à l'unité supérieure : la part d'une réunion, qui en laisse à une dictée.
@@ -221,10 +245,15 @@ priv fn hear_dictation(calls: std.sync.Channel<bool>, wav: [u8], language: str, 
 /// attend pour chaque partie un jeton de `calls`, rendu aussitôt : une dictée passe entre deux. `threads` est le
 /// réglage entier, dont la réunion prend la moitié.
 priv fn hear_meeting(
-    meetings: std.sync.Channel<bool>, calls: std.sync.Channel<bool>, path: str, language: str, threads: u64,
-) -> Final needs { Writer, Listening, std.sys.Fs, std.tasks.Tasks } fails { EngineError } {
+    meetings: std.sync.Channel<bool>, running: std.sync.Mutex<Option<(str, u64)>>, calls: std.sync.Channel<bool>,
+    path: str, language: str, threads: u64,
+) -> Final needs { Writer, Listening, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { EngineError } {
     if (try meetings.recv()) is .Err(_) { fail EngineError.Unavailable }
     defer give_back(meetings)
+    // Notée après le jeton, effacée avant de le rendre : l'avancement compte depuis le vrai départ.
+    let started = std.sys.Clock.now()
+    running.with { mut r => r = .Some((path.clone(), started)) }
+    defer running.with { mut r => r = .None }
     let x = sound_of(path)?
     let turns = Listening.parts(x.view_of()) ?? fail EngineError.Unavailable
     let words: Vec<Word> = []

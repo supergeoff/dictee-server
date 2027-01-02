@@ -23,6 +23,8 @@ struct RnScript {
     ready_calls: u64 = 0
     calls: u64 = 0
     delay_ms: u64 = 0
+    /// Le départ de la dernière réunion.
+    meeting_started: u64 = 0
     held: bool = false
     /// Les appels de ce rang et au-delà sont seuls retenus.
     held_from: u64 = 0
@@ -51,7 +53,7 @@ fn rn_free(move script: std.sync.Mutex<RnScript>) {
 }
 
 /// Un faux moteur de fichiers qui répond selon son script.
-layer RnFake: FileTranscriber, RnControl needs { std.tasks.Tasks } {
+layer RnFake: FileTranscriber, RnControl needs { std.sys.Clock, std.tasks.Tasks } {
     let script: std.sync.Mutex<RnScript> = std.sync.Mutex.new(RnScript { answers: ["a"], ready: [true] })
     defer rn_free(move script)
 
@@ -64,11 +66,14 @@ layer RnFake: FileTranscriber, RnControl needs { std.tasks.Tasks } {
     }
 
     fn transcribe_speakers(path: str, language: str) -> Final fails { EngineError } {
+        let now = std.sys.Clock.now()
+        script.with { mut s => s.meeting_started = now }
         rn_answer(script)?
     }
 
-    fn speakers_progress(elapsed: f64, duration: f64) -> f64 {
-        (elapsed * 100.0).min(duration * 0.95)
+    fn speakers_progress(path: str, duration: f64) -> f64 {
+        let started = script.with { mut s => s.meeting_started }
+        ((std.sys.Clock.now() - started).to_f64() / 1e7).min(duration * 0.95)
     }
 
     fn ready() -> bool {
