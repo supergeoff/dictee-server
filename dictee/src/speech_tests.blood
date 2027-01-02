@@ -200,8 +200,8 @@ fn say_and_leave(port: u16, text: str, until: str, heard: std.sync.Channel<Heard
 fn speech_test_settings() -> Settings fails { BadSettings } {
     let env = Map.new<str, str>()
     for name in [
-        "LITELLM_URL", "LITELLM_API_KEY", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "PUBLIC_URL",
-        "SESSION_SECRET", "CRISPASR_API_KEY",
+        "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "PUBLIC_URL",
+        "SESSION_SECRET",
     ] {
         env.insert(name.clone(), "x")
     }
@@ -212,8 +212,8 @@ fn speech_test_settings() -> Settings fails { BadSettings } {
 test "TTS-13 un client qui part arrête la synthèse en cours et ffmpeg" {
     provide {
         TestHost, std.sys.SystemProcess, std.sys.SystemStdio, Store.File("/nonexistent/dictee.db"),
-        Crispasr("http://127.0.0.1:1", "cle", "sortformer"),
-        CrispasrStream("crispasr", "/nonexistent", "/nonexistent", 1, 1, [], "ffmpeg"),
+        DeadFiles,
+        DeadLive,
     } {
         let settings = speech_test_settings()?
         let any: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(2130706433), port: 0 }

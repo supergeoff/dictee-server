@@ -508,7 +508,7 @@ test "gp : LOG-06 une valeur du client tient sur 64 caractères de l'alphabet pe
     let rt = verify.ReachTracker.new()
     for name in ["coupée", "vide", "remplacée"] { rt.expect(.Sometimes, name) }
     verify.property(seed: GP_SEED, trials: 3000) { mut t =>
-        let value: str = if t.bool() { t.utf8(200) } else { gp_text(mut t, ["dictee-clean", "a\r\nb c", ""]) }
+        let value: str = if t.bool() { t.utf8(200) } else { gp_text(mut t, ["dictee-diarize", "a\r\nb c", ""]) }
         let out = loggable(value)
         let alnum = Alnum.load()
         let count: u64 = 0

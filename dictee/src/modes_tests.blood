@@ -13,13 +13,19 @@ fn iso_language(code: str) -> str {
 }
 
 test "le modèle et le format choisissent le traitement" {
-    assert mode_of("dictee", "json") == "raw" && mode_of("dictee-clean", "json") == "clean"
-    assert mode_of("dictee-clean", "text") == "clean" && mode_of("dictee-clean", "srt") == "raw"
-    assert mode_of("dictee-clean", "vtt") == "raw" && mode_of("dictee-clean", "verbose_json") == "raw"
+    assert mode_of("dictee", "json") == "raw"
     assert mode_of("dictee-diarize", "vtt") == "diarize" && mode_of("gpt-4o-transcribe-diarize", "json") == "diarize"
     assert mode_of("whisper-1", "json") == "raw" && mode_of("gpt-4o-transcribe", "text") == "raw"
-    assert mode_of("whisper-1", "diarized_json") == "diarize" && mode_of("dictee-clean", "diarized_json") == "diarize"
+    assert mode_of("whisper-1", "diarized_json") == "diarize"
     for format in ["json", "text", "srt", "vtt", "verbose_json", "diarized_json"] { assert mode_of("dictee", format) != "refused" }
+}
+
+test "dictee-clean rend le texte brut, comme un nom inconnu" {
+    for format in ["json", "text", "srt"] {
+        assert (try resolve_mode("dictee-clean", format)) is .Ok(.Raw)
+    }
+    assert mode_of("dictee-clean", "diarized_json") == "diarize"
+    for name in MODELS { assert name != "dictee-clean" }
 }
 
 test "un format inconnu ou d'une autre casse est refusé" {

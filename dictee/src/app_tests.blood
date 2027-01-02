@@ -9,7 +9,7 @@ bundle AppHost = {
 
 fn app_settings(db: str, issuer: str = "http://127.0.0.1:1") -> Settings fails { BadSettings } {
     let env = Map.new<str, str>()
-    for name in ["LITELLM_URL", "LITELLM_API_KEY", "OIDC_CLIENT_SECRET", "CRISPASR_API_KEY"] {
+    for name in ["OIDC_CLIENT_SECRET", "SESSION_SECRET"] {
         env.insert(name.clone(), "x")
     }
     env.insert("OPENWEBUI_SERVICE_KEY", "x")
@@ -86,8 +86,8 @@ test "RUN-01 l'arrêt laisse 20 s aux requêtes en cours" {
 test "AUTH-10 et LOG-08 une base illisible donne un 500 qui ne dit rien de sa cause" {
     provide { AppHost, std.sys.Stdio.Capture } {
         provide {
-            Store.File("/nonexistent/secret-folder/dictee.db"), Crispasr("http://127.0.0.1:1", "x", "sortformer"),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            Store.File("/nonexistent/secret-folder/dictee.db"), DeadFiles,
+            DeadLive,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}), WebCache.Memory,
         } {
             let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
@@ -112,7 +112,7 @@ test "SSE-08 une panne imprévue d'un flux est un 500 avant le premier delta, un
         provide {
             Store.File(settings.db_path), RnFake, WebCache.Memory,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            DeadLive,
         } {
             let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
             defer std.sys.Net.close_quiet(move listener)
@@ -157,7 +157,7 @@ test "ENV-11 un dossier temporaire impossible à effacer ne change ni la répons
         provide {
             Store.File(settings.db_path), RnFake, WebCache.Memory,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            DeadLive,
         } {
             let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
             defer std.sys.Net.close_quiet(move listener)
@@ -225,8 +225,8 @@ test "LOG-09 une connexion réussie n'écrit que « login user=N », et WEB-03 m
             Scripted { body: anna }, Scripted { body: token }, Scripted { body: renamed },
         ]
         provide {
-            Store.File(db), Crispasr("http://127.0.0.1:1", "x", "sortformer"),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            Store.File(db), DeadFiles,
+            DeadLive,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}), WebCache.Memory,
         } {
             let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?

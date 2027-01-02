@@ -3,6 +3,15 @@ Package {
     entry: "dictee.main"
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep {
+            name: "ears"
+            source: .Git {
+                url: "https://github.com/forktheseguys/blood-stt.git"
+                rev: "2fb772b29bbe92bda003717d8d09748d4e8bf197"
+                path: "pkg/ears"
+            }
+            caps: [.Clock, .Fs, .Scheduler]
+        }
         Dep { name: "html", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

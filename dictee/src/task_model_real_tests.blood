@@ -33,7 +33,7 @@ fn rc_wipe(settings: Settings) needs { Tasks, std.sys.Fs } {
 fn rc_create(r: Runner) -> Option<Task> needs { Tasks } fails { StoreError } {
     let task = Tasks.create(NewTask {
         id: "t1", owner: .Some(1), model: "dictee",
-        params: TaskParams { language: "fr", mode: .Raw, glossary: [], instructions: .None },
+        params: TaskParams { language: "fr", mode: .Raw, glossary: [] },
         response_format: "json", granularities: [], upload_sha256: "ab", duration: 20.0,
     }, 100)?
     .Some(task)

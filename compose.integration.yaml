@@ -1,50 +1,40 @@
-# Compose de test local, autonome : `blood run tools.main -- integration` construit les images depuis le dépôt et publie les ports sur
-# 127.0.0.1. Le compose qui fait tourner dictee en production vit hors du dépôt. Celui-ci en
-# reprend les services et les limites de mémoire. La version de CrispASR n'y est pas écrite : elle vient de la variable
-# CRISPASR_VERSION, que cette commande exige (CRISPASR_VERSION=<version> blood run tools.main -- integration, avec la valeur du compose
-# de production). La commande demande donc CRISPASR_VERSION, PTTS_MODEL et HF_TOKEN : les deux dernières vont dans
-# le .env que fabrique la sous-commande `make-env` de tools.
+# Compose de test local, autonome : `blood run tools.main -- integration` construit les images depuis le dépôt et publie
+# les ports sur 127.0.0.1. Le compose qui fait tourner dictee en production vit hors du dépôt. Celui-ci en reprend les
+# services et les limites de mémoire. La commande demande PTTS_MODEL et HF_TOKEN, qui vont dans le .env que fabrique la
+# sous-commande `make-env` de tools.
 
-# La version de CrispASR vient de CRISPASR_VERSION (voir plus haut) : CRISPASR_VERSION=<version> blood run tools.main -- integration.
-x-crispasr-build: &crispasr-build
-  context: ./crispasr
-  args:
-    CRISPASR_VERSION: "${CRISPASR_VERSION:-}"
+x-dictee-build: &dictee-build
+  context: ./dictee
+  target: runtime
 
 services:
-  crispasr-models:
-    build: *crispasr-build
+  # Télécharge les modèles de transcription avant le démarrage de dictee. Les adresses portent une révision et chaque
+  # fichier son empreinte : un fichier déjà conforme n'est pas retéléchargé. Le `.env` peut remplacer un modèle, mais
+  # `integration` refuse un `.env` qui le fait : les valeurs écrites ici sont la référence, et `make-env` les y relit.
+  dictee-models:
+    build: *dictee-build
+    image: dictee-server-integration
     restart: "no"
-    env_file: .env
-    command: ["pull-models.sh"]
+    # Le volume appartient à root, et dictee le monte en lecture seule.
+    user: "0"
+    command: ["dictee", "pull-models"]
+    environment:
+      ASR_MODEL_URL: "${ASR_MODEL_URL:-https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q4_K_M.gguf}"
+      ASR_MODEL_SHA256: "${ASR_MODEL_SHA256:-96685bb54510d43e6cd7c729d02931a232466721cc4de3cec5d5d4f3438bcf81}"
+      DIAR_MODEL_URL: "${DIAR_MODEL_URL:-https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/52a432672732425e4c19765b9fec9b5810e6f4ba/Nemotron-3-Diarization.q8_0.gguf}"
+      DIAR_MODEL_SHA256: "${DIAR_MODEL_SHA256:-08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1}"
+      VAD_MODEL_URL: "${VAD_MODEL_URL:-https://huggingface.co/TelegramMessenger/TinyASR/resolve/688bb321efd4609a4ff1378647faba0a6ce4e48e/models/silero_vad.onnx.gz}"
+      VAD_MODEL_SHA256: "${VAD_MODEL_SHA256:-4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13}"
+      LIVE_FR_MODEL_URL: "${LIVE_FR_MODEL_URL:-https://huggingface.co/TelegramMessenger/TinyASR/resolve/688bb321efd4609a4ff1378647faba0a6ce4e48e/models/fr-de.tzf.gz}"
+      LIVE_FR_MODEL_SHA256: "${LIVE_FR_MODEL_SHA256:-bad824503ae2250abab9004e36e863746e540209e01200a2294314e185a6b226}"
+      LIVE_EN_MODEL_URL: "${LIVE_EN_MODEL_URL:-https://huggingface.co/TelegramMessenger/TinyASR/resolve/688bb321efd4609a4ff1378647faba0a6ce4e48e/models/en-es-it-pt.tzf.gz}"
+      LIVE_EN_MODEL_SHA256: "${LIVE_EN_MODEL_SHA256:-7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20}"
     volumes:
-      - crispasr-models:/models
+      - dictee-models:/models
     deploy:
       resources:
         limits:
           memory: 512M
-  crispasr:
-    build: *crispasr-build
-    restart: unless-stopped
-    env_file: .env
-    command: ["serve.sh"]
-    ports:
-      - "127.0.0.1:18002:8080"
-    volumes:
-      - crispasr-models:/models:ro
-    depends_on:
-      crispasr-models:
-        condition: service_completed_successfully
-    healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 120s
-    deploy:
-      resources:
-        limits:
-          memory: 3G
   phonon:
     image: ghcr.io/gradium-ai/ptts-openai-server:0.7.1
     restart: unless-stopped
@@ -59,11 +49,8 @@ services:
         limits:
           memory: 768M
   dictee:
-    build:
-      context: ./dictee
-      target: runtime
-      args:
-        CRISPASR_VERSION: "${CRISPASR_VERSION:-}"
+    build: *dictee-build
+    image: dictee-server-integration
     restart: unless-stopped
     # Docker attend 30 s après SIGTERM avant SIGKILL : dictee en laisse 20 aux requêtes, puis arrête les tâches.
     stop_grace_period: 30s
@@ -72,12 +59,10 @@ services:
       - "127.0.0.1:18000:8000"
     volumes:
       - dictee-data:/data
-      # Les modèles de la dictée en direct (LIVE_MODEL_PATH=/models/current/asr.gguf et
-      # LIVE_VAD_MODEL_PATH=/models/current/vad.bin), au même chemin que dans crispasr.
-      - crispasr-models:/models:ro
+      - dictee-models:/models:ro
     depends_on:
-      crispasr:
-        condition: service_healthy
+      dictee-models:
+        condition: service_completed_successfully
       # L'image de phonon n'a ni curl, ni wget, ni Python : aucun healthcheck ne peut y tourner, d'où
       # `service_started` au lieu de `service_healthy`.
       phonon:
@@ -91,12 +76,10 @@ services:
     deploy:
       resources:
         limits:
-          # Les processus CrispASR de la dictée en direct tournent dans ce conteneur, LIVE_MAX_SESSIONS au plus : dictee
-          # monte à environ 1 Go avec une session ouverte (mesure de la tâche 8), le modèle étant partagé entre les
-          # sessions. Avec 512 Mo, le garde-fou mémoire de CrispASR refuse de décoder. La valeur de production se mesure
-          # au déploiement.
+          # Les modèles et les calculs de transcription sont dans ce conteneur. La valeur vient de la spec : moins de
+          # 2,5 Go pendant la plus longue réunion admise et une dictée en direct.
           memory: 3G
 volumes:
   dictee-data: null
-  crispasr-models: null
+  dictee-models: null
   phonon-cache: null

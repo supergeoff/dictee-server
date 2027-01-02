@@ -1,7 +1,7 @@
 # Couverture du groupe outside : GAT et OUT
 
 Le relais se rejoue avec `GATE_BLOOD` (`bin/gate`) ou `GATE_IMAGE`, les outils avec `TOOLS_BLOOD` (`bin/tools`,
-sous-commandes `compat`, `probe`, `run`, `check-crispasr`, `live-words`). Les outils lisent leur `.env` et écrivent
+sous-commandes `compat`, `probe`, `run`). Les outils lisent leur `.env` et écrivent
 `.integration/` dans le dossier courant.
 
 | Comportement | Cas du banc, ou test Blood |
@@ -22,14 +22,13 @@ sous-commandes `compat`, `probe`, `run`, `check-crispasr`, `live-words`). Les ou
 | OUT-03 | `OUT-03/transcriptions-vides-et-silence-final`, `micro-coupe-sans-remplacement` |
 | OUT-04 | `OUT-04/*` |
 | OUT-05 | `OUT-05/*` pour ce qui s'observe ; la lecture des WAV illisibles : `tools/src/wav_tests.blood` : « un WAV illisible est refusé », « la taille déclarée est bornée par les octets présents » |
-| OUT-06 | `OUT-06/*` ; la liste des 18 contrôles et leurs dépendances : `tools/src/run_tests.blood` : « the eighteen checks run in order, restart last », « a selection pulls the checks it depends on » |
+| OUT-06 | `OUT-06/*` ; la liste des contrôles et leurs dépendances : `tools/src/run_tests.blood` : « the seventeen checks run in order, restart last », « a selection pulls the checks it depends on » |
 | OUT-07 | `OUT-07/reussite`, `mots-insuffisants`, `mauvaise-langue` |
 | OUT-08 | Sans preuve : le contrôle `diarize` lit le journal d'un conteneur avec `docker`, qu'aucun test ni cas ne simule. |
 | OUT-09 | `OUT-09/flux`. La comparaison au caractère près du flux de 11 minutes : `tools/src/run_tests.blood` : « the first differing character of two texts » ; le contrôle complet n'a pas de preuve sans la stack. |
-| OUT-10 | `OUT-10/dictee-clean` |
 | OUT-11 | `OUT-11/formats`, `vitesse`. La tâche en arrière-plan est sans preuve : le contrôle demande la stack entière. |
 | OUT-12 | Sans preuve : `rejoin`, `hangup`, `stream-hangup` et `concurrency` demandent `docker` et la stack. Seules leurs lectures le sont : `tools/src/run_tests.blood` : « the journal tells which task each request served », « the status of a cut request comes from the first line ». |
 | OUT-13 | Sans preuve : le contrôle `queued` demande la stack. Sa lecture de l'objet tâche : `tools/src/run_tests.blood` : « a task object and its final states ». |
 | OUT-14 | Sans preuve : le contrôle `restart` redémarre un conteneur. |
 | OUT-15 | Sans preuve : `live`, `concurrency` et le relevé de mémoire demandent `docker`. Seules leurs lectures le sont : `tools/src/run_tests.blood` : « memory sizes and peaks ». |
-| OUT-16 | `OUT-16/check-*`, `live-*` ; la commande qui s'arrête avant son premier événement et le délai de chargement de 120 s : `tools/src/run_tests.blood` : « an engine that stops before its first event is reported », « the loading delay is two minutes » |
+| OUT-16 | Les contrôles propres à CrispASR ne sont plus branchés sur les outils. |

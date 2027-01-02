@@ -1,0 +1,183 @@
+/// Le téléchargement des modèles, que `dictee pull-models` lance avant le démarrage : chaque fichier est écrit sous un
+/// nom provisoire, vérifié par son empreinte SHA-256, puis renommé. Un fichier déjà en place et conforme n'est pas
+/// retéléchargé, donc un redéploiement ne dépend pas de Hugging Face.
+namespace dictee
+
+/// Les nouveaux essais après un échec passager.
+const RETRIES: u32 = 3
+const MAX_REDIRECTS: u32 = 50
+/// Seule la connexion a un délai : ni l'attente des en-têtes ni un silence pendant le corps n'arrêtent un
+/// téléchargement.
+const TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 0, total_ms: 0, idle_ms: 0 }
+
+/// Les préfixes des variables `<préfixe>_URL` et `<préfixe>_SHA256`, et le fichier que chacun installe.
+const MODEL_FILES: [(str, str); 5] = [
+    ("ASR_MODEL", "asr.gguf"), ("DIAR_MODEL", "diar.gguf"), ("VAD_MODEL", "vad.onnx.gz"),
+    ("LIVE_FR_MODEL", "live-fr.tzf.gz"), ("LIVE_EN_MODEL", "live-en.tzf.gz"),
+]
+
+/// Un téléchargement en échec. Le message ne cite pas l'adresse, qui peut porter un jeton.
+pub struct Failure {
+    pub message: str
+    pub retry: bool = false
+}
+
+/// Télécharge les cinq modèles dans `dir`. Rend le code de sortie du processus.
+pub fn pull_models(dir: str) -> u8
+    needs {
+        std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+        http.Tls, http.HostLookup
+    } {
+    let sources: Vec<(str, str, str)> = []
+    for (prefix, file) in MODEL_FILES {
+        let .Some(url) = required_var("${prefix}_URL") else { return 1 }
+        let .Some(sha256) = required_var("${prefix}_SHA256") else { return 1 }
+        sources.push((file.clone(), url, sha256.lower()))
+    }
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) {
+        std.sys.Stdio.eprintln("impossible de créer le dossier $dir")
+        return 1
+    }
+    for source in sources {
+        let code = fetch_model(dir, source.0, source.1, source.2)
+        if code != 0 { return code }
+    }
+    report("modèles prêts dans $dir")
+    0
+}
+
+/// La variable `name`, ou `None` après l'avoir nommée sur la sortie d'erreur quand elle est absente ou vide.
+fn required_var(name: str) -> Option<str> needs { std.sys.Env, std.sys.Stdio } {
+    let value = std.sys.Env.var(name) ?? ""
+    if value.is_empty() {
+        std.sys.Stdio.eprintln("variable d'environnement manquante : $name")
+        return .None
+    }
+    .Some(value)
+}
+
+fn report(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$line\n")
+}
+
+fn fetch_model(dir: str, name: str, url: str, sha256: str) -> u8
+    needs {
+        std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, http.Tls, http.HostLookup
+    } {
+    let target = "$dir/$name"
+    if (file_sha256(target) ?? "") == sha256 {
+        report("$name déjà en place et conforme, aucun téléchargement")
+        return 0
+    }
+    report("téléchargement de $name")
+    let part = "$target.tmp"
+    let attempt: u32 = 0
+    loop {
+        match move try download(url, part) {
+            .Ok(digest) => {
+                if digest != sha256 {
+                    let _ = try std.sys.Fs.remove(part)
+                    std.sys.Stdio.eprintln("empreinte inattendue pour $name (attendu $sha256)")
+                    return 1
+                }
+                if (try std.sys.Fs.rename(part, target)) is .Err(_) {
+                    std.sys.Stdio.eprintln("impossible de renommer $part")
+                    return 1
+                }
+                return 0
+            },
+            .Err(failure) => {
+                if !failure.retry || attempt >= RETRIES {
+                    std.sys.Stdio.eprintln("téléchargement de $name impossible : ${failure.message}")
+                    return 1
+                }
+                let _ = try std.tasks.sleep(std.time.seconds(1i64 << attempt.to_i64()))
+                attempt += 1
+            },
+        }
+    }
+}
+
+/// L'empreinte d'un fichier lu par blocs, ou `None` s'il ne se lit pas.
+pub fn file_sha256(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(file) = move try std.sys.Fs.open(path, .Read) else { return .None }
+    defer std.sys.Fs.close_quiet(move file)
+    let hash = std.crypto.Sha256.new()
+    let block = std.bytes.Bytes.new()
+    loop {
+        block.clear()
+        let .Ok(got) = try std.sys.Fs.read_some(file, mut block) else { return .None }
+        if got == 0 { break }
+        hash.update(block)
+    }
+    .Some(std.enc.hex_32(hash.finish()))
+}
+
+/// Suit les redirections de `url`, écrit le corps de la réponse dans `path` au fil de sa réception et rend son
+/// empreinte.
+pub fn download(url: str, path: str) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { Failure } {
+    let config = http.StreamConfig { allow_http: true, allow_private_ips: true }
+    let next = url.clone()
+    for _ in 0..=MAX_REDIRECTS {
+        let request = http.ClientRequest.get(next).with_timeout(TIMEOUT)
+        let stream = match move try http.HttpStream.open(request, config) {
+            .Ok(s) => move s,
+            .Err(e) => fail failure_of(e),
+        }
+        let status = stream.status()
+        if http.is_redirect(status) {
+            let location = stream.header("location")
+            http.HttpStream.close(move stream)
+            let .Some(to) = location else { fail Failure { message: "redirection sans adresse" } }
+            next = resolve_redirect(next, to)?
+            continue
+        }
+        defer http.HttpStream.close(move stream)
+        if status >= 400 {
+            fail Failure { message: "le serveur répond $status", retry: http.is_retryable_status(status) }
+        }
+        return save_body(mut stream, path)?
+    }
+    fail Failure { message: "plus de $MAX_REDIRECTS redirections" }
+}
+
+fn resolve_redirect(base: str, location: str) -> str fails { Failure } {
+    let bad = Failure { message: "adresse refusée" }
+    let .Ok(from) = try http.parse_url(base) else { fail bad }
+    let .Ok(to) = try http.resolve_location(from, location) else { fail bad }
+    http.url_text(to)
+}
+
+fn save_body(mut stream: http.HttpStream, path: str) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls } fails { Failure } {
+    let unwritable = Failure { message: "écriture du fichier impossible" }
+    let .Ok(file) = move try std.sys.Fs.open(path, .Truncate) else { fail unwritable }
+    defer std.sys.Fs.close_quiet(move file)
+    let hash = std.crypto.Sha256.new()
+    loop {
+        let chunk = match move try stream.next_chunk() {
+            .Ok(c) => move c,
+            .Err(e) => fail failure_of(e),
+        }
+        let .Some(data) = chunk else { break }
+        hash.update(data)
+        if (try std.sys.Fs.write_all(file, data)) is .Err(_) { fail unwritable }
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+fn failure_of(error: http.ClientError) -> Failure {
+    match error {
+        .Request { kind, .. } => match kind {
+            .Dns { .. } => Failure { message: "nom du serveur introuvable", retry: true },
+            .Connect { .. } => Failure { message: "connexion au serveur impossible", retry: true },
+            .Timeout { .. } => Failure { message: "délai dépassé", retry: true },
+            .Tls { .. } => Failure { message: "échec de la connexion TLS" },
+            .InvalidUrl { .. } => Failure { message: "adresse refusée" },
+            .BodyRead { .. } => Failure { message: "transfert interrompu" },
+            _ => Failure { message: "réception impossible" },
+        },
+        .Response { .. } => Failure { message: "transfert interrompu" },
+    }
+}

@@ -2,17 +2,19 @@
 
 Ce document fixe ce que le portage doit rendre, et `PLAN.md` décrit comment on y arrive. Les questions de cadrage ont été tranchées le 28 décembre 2026.
 
+Depuis le 2 janvier 2027, dictee transcrit dans son propre processus avec la bibliothèque `ears` de blood-stt, et la reformulation par LLM est retirée (`docs/superpowers/specs/2027-01-01-moteur-blood-design.md`). Les comportements de la section 8 que ce chantier a retirés ne sont plus listés, et leurs numéros ne sont pas réutilisés.
+
 ## 1. Périmètre
 
 | Élément | Décision |
 |---|---|
 | `dictee/` | Porté en Blood, avec ses tests. |
 | `s2s/gate/` | Porté en Blood, avec ses tests. |
-| `crispasr/pull-models.sh` et `serve.sh` | Portés en Blood. |
+| `crispasr/pull-models.sh` et `serve.sh` | Portés en Blood. Le dossier reste comme repli, que dictee n'utilise pas. |
 | `integration/`, `s2s/compat_test.py`, `s2s/probe_litellm.py`, `scripts/` | Portés en Blood, dans `tools/`. |
 | `Makefile` | Supprimé. Ses commandes passent dans `tools/`. |
 | `s2s/Dockerfile`, `s2s/conversation.yaml` | Gardés tels quels, car l'image installe un logiciel tiers en Python. |
-| CrispASR, phonon, `ffmpeg` | Gardés comme programmes externes. |
+| phonon, `ffmpeg` | Gardés comme programmes externes. La transcription vient de la bibliothèque `ears`. |
 | `docs/superpowers/` | Inchangé. |
 | Tests avec le client Python d'OpenAI | Abandonnés pour le moment. Des tests en Blood couvrent les échanges de base. |
 
@@ -43,21 +45,21 @@ Tous les autres comportements de la section 8 sont obligatoires.
 
 ## 3. Compatibilité
 
-- La base existante s'ouvre sans conversion, et l'ancienne version peut la rouvrir après la nouvelle. Le schéma reste en `user_version` 2 et le journal de SQLite reste en mode `DELETE`.
+- La base existante s'ouvre, et la version précédente peut la rouvrir après la nouvelle. Le schéma passe à `user_version` 3, avec les tâches `clean` devenues `raw` et les consignes vidées, et le journal de SQLite reste en mode `DELETE`.
 - Les clés `dk_`, les empreintes des réglages et les identifiants de tâches gardent leur forme.
 - Le cookie de session garde le format de Starlette, donc personne ne se reconnecte.
-- Les noms et les valeurs par défaut des variables d'environnement ne changent pas.
+- Les variables d'environnement suivent le README : celles de l'ancien moteur et de la reformulation ont disparu.
 - Les dossiers `dictee`, `s2s`, `s2s/gate` et `crispasr` restent des contextes de construction autonomes, et leur étape finale garde son nom, car la plateforme de déploiement les construit un par un.
 
 ## 4. Plateformes et performance
 
 - La cible est Linux x86_64 et arm64. L'image x86_64 est testée dans l'environnement de travail, et l'image arm64 l'est sur une machine arm64 si `integration` peut y tourner.
-- Les images `dictee` et `crispasr` partent de Debian slim, car le binaire de CrispASR est lié à la glibc et ne tourne pas sur Alpine. L'image du relais part d'Alpine avec un binaire lié à musl.
+- Les images `dictee` et `crispasr` partent de Debian slim. L'image du relais part d'Alpine avec un binaire lié à musl.
 - Sur le banc, la version Blood n'est ni plus lente ni plus gourmande en mémoire que l'original. On compare la médiane de cinq passages, avec 10 % de tolérance.
 
 ## 5. Architecture
 
-- **Workspace.** `workspace.blood` réunit `dictee`, `s2s/gate`, `crispasr`, `tools` et `bench`. Il épingle `toolchain: "0.0.28"` pour tous les paquets.
+- **Workspace.** `workspace.blood` réunit `dictee`, `s2s/gate`, `crispasr` et `tools`. Il épingle `toolchain: "0.0.28"` pour tous les paquets.
 - **Serveur.** Une tâche accepte les connexions et les donne à un nombre fixe de tâches de travail par un `Channel`. Les fonctions sans entrée-sortie de `pkg/http` lisent et écrivent le protocole, ce qui garde l'envoi de 300 Mo sur le disque et non en mémoire.
 - **Services.** L'horloge, le hasard, la base, les moteurs et les appels HTTP passent par des services (`needs`), que les tests remplacent. Les erreurs attendues passent par `fails`.
 - **Moteurs.** Trois services portent les rôles de transcription, de dictée en direct et de voix. Les routes ne nomment aucun moteur.
@@ -76,7 +78,7 @@ Tous les autres comportements de la section 8 sont obligatoires.
 | re | `regex` |
 | pytest | `blood test` |
 
-Tous ces paquets sont officiels et verrouillés sur le tag `v0.0.28`. Aucun paquet tiers n'est retenu. Si un besoin apparaît, le seuil est de 50 étoiles, avec les autres conditions de la mission. Aucune dépendance native n'est admise.
+Tous ces paquets sont officiels et verrouillés sur le tag `v0.0.28`. Le seul paquet tiers est `ears`, épinglé à un commit de `forktheseguys/blood-stt`. Si un besoin apparaît, le seuil est de 50 étoiles, avec les autres conditions de la mission. Aucune dépendance native n'est admise.
 
 ## 7. Fichiers non Blood autorisés à la fin
 
@@ -100,23 +102,21 @@ Chaque comportement a au moins un cas du banc ou un test Blood qui porte son num
 - `CPL-05` Une erreur de configuration sort avec le code 1. Après un SIGTERM et un arrêt propre, le code de sortie est 143.
 - `CPL-06` La session dure 14 jours à partir de la connexion, même si la page réécrit son cookie.
 - `CPL-07` Le relais écoute sur le port 8080 et parle au service `ws://conversation:8765`, avec le même chemin.
-- `CPL-08` `pull-models` ne retélécharge pas un fichier conforme, refuse une empreinte inattendue avec le code 1 et n'installe un fichier qu'une fois vérifié. `serve` lance `crispasr` à sa place, avec les mêmes arguments. Une variable absente est nommée sur la sortie d'erreur, avec le code 1.
+- `CPL-08` `pull-models` ne retélécharge pas un fichier conforme, refuse une empreinte inattendue avec le code 1 et n'installe un fichier qu'une fois vérifié. Une variable absente est nommée sur la sortie d'erreur, avec le code 1.
 - `CPL-09` La copie de Stack UI refuse un clone modifié, remplace l'adresse de la police et écrit la version copiée.
 - `CPL-10` L'outil qui fabrique le `.env` de test s'arrête avant d'écrire si `HF_TOKEN` ou `PTTS_MODEL` manque.
 
 ### Configuration (CFG)
 
-- `CFG-01` Les variables LITELLM_URL, LITELLM_API_KEY, OPENWEBUI_SERVICE_KEY, OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, PUBLIC_URL et SESSION_SECRET sont obligatoires, et toutes les absentes sont nommées dans une seule erreur « missing required environment variables: A, B ». † (source : test_settings.py)
-- `CFG-02` CRISPASR_API_KEY est obligatoire quand STT_ENGINE vaut `crispasr`, nommé ou par défaut. Une variable vide ou faite d'espaces compte comme absente. (source : test_settings.py, test_engines.py)
+- `CFG-01` Les variables OPENWEBUI_SERVICE_KEY, OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, PUBLIC_URL et SESSION_SECRET sont obligatoires, et toutes les absentes sont nommées dans une seule erreur « missing required environment variables: A, B ». † (source : test_settings.py)
 - `CFG-03` Une erreur de configuration arrête le processus au lancement avec « configuration error: … ». † (source : `dictee/src/dictee/__main__.py`, sans test)
-- `CFG-04` Les valeurs par défaut générales sont CLEANUP_MODEL `simple`, DEFAULT_VOICE `Lucien`, LONG_AUDIO_SECONDS 600.0, MAX_UPLOAD_MB 300, MAX_QUEUED_LONG 3, TASK_RETENTION_HOURS 24.0 et DB_PATH `/data/dictee.db`. Les valeurs par défaut du moteur de fichiers sont CRISPASR_URL `http://crispasr:8080` et DIAR_METHOD `sortformer`. (source : test_settings.py)
-- `CFG-05` Les valeurs par défaut de la dictée en direct sont LIVE_COMMAND `crispasr`, LIVE_MODEL_PATH `/models/current/asr.gguf`, LIVE_VAD_MODEL_PATH `/models/current/vad.bin`, LIVE_MAX_SESSIONS 2, LIVE_THREADS 4 et LIVE_STREAM_ARGS vide. Les valeurs par défaut de la voix sont TTS_URL `http://phonon:8880`, TTS_SAMPLE_RATE 24000 et TTS_MAX_CONCURRENT 1. (source : test_settings.py)
-- `CFG-06` Un nombre illisible est refusé en nommant la variable, sous la forme « MAX_UPLOAD_MB must be a int, got '…' » ; TASK_RETENTION_HOURS accepte un nombre fractionnaire comme 1.5. TTS_MAX_CONCURRENT et LIVE_MAX_SESSIONS inférieurs à 1 sont refusés par « {NOM} must be at least 1 », et 1 est accepté. † (source : test_settings.py)
-- `CFG-07` STT_ENGINE n'accepte que `crispasr`, LIVE_ENGINE que `crispasr-stream` et TTS_ENGINE que `openai` ; toute autre valeur, `nemo` compris, donne « {VAR} must be one of {acceptés}, got 'foo' ». (source : test_settings.py, test_engines.py)
+- `CFG-04` Les valeurs par défaut générales sont DEFAULT_VOICE `Lucien`, LONG_AUDIO_SECONDS 600.0, MAX_UPLOAD_MB 300, MAX_QUEUED_LONG 3, TASK_RETENTION_HOURS 24.0 et DB_PATH `/data/dictee.db`. Celles du moteur intégré sont MODEL_DIR `/models/current` et STT_THREADS 4. (source : test_settings.py)
+- `CFG-05` La valeur par défaut de la dictée en direct est LIVE_MAX_SESSIONS 2. Celles de la voix sont TTS_URL `http://phonon:8880`, TTS_SAMPLE_RATE 24000 et TTS_MAX_CONCURRENT 1. (source : test_settings.py)
+- `CFG-06` Un nombre illisible est refusé en nommant la variable, sous la forme « MAX_UPLOAD_MB must be a int, got '…' » ; TASK_RETENTION_HOURS accepte un nombre fractionnaire comme 1.5. TTS_MAX_CONCURRENT, LIVE_MAX_SESSIONS et STT_THREADS inférieurs à 1 sont refusés par « {NOM} must be at least 1 », et 1 est accepté. † (source : test_settings.py)
+- `CFG-07` STT_ENGINE et LIVE_ENGINE n'acceptent que `blood`, et TTS_ENGINE que `openai` ; toute autre valeur, `crispasr` compris, donne « {VAR} must be one of {acceptés}, got 'foo' ». (source : test_settings.py, test_engines.py)
 - `CFG-08` Le dossier des tâches est `tasks`, à côté du fichier de la base. (source : test_settings.py)
-- `CFG-09` LIVE_STREAM_ARGS se découpe comme une ligne de shell, guillemets respectés (`--keep 'a b'` donne deux arguments). (source : test_engines.py)
 - `CFG-10` `(interne)` Les réglages sont immuables une fois lus. (source : test_settings.py)
-- `CFG-11` `(interne)` La fabrique construit un adaptateur distinct par rôle et refuse un nom de moteur inconnu en nommant sa variable. Un moteur de fichiers qui ne marque pas les personnes est refusé au démarrage par un message qui cite STT_ENGINE et `dictee-diarize`. (source : test_engines.py)
+- `CFG-11` `(interne)` Chaque rôle a un seul adaptateur, et un nom de moteur inconnu est refusé en nommant sa variable. (source : test_engines.py)
 
 ### Authentification et enveloppe d'erreur (AUTH)
 
@@ -132,7 +132,7 @@ Chaque comportement a au moins un cas du banc ou un test Blood qui porte son num
 - `AUTH-10` Une exception imprévue donne 500 « The server failed to process the request. », type `server_error`, param et code null, sans rien révéler de sa cause. (source : test_errors.py, test_app.py)
 - `AUTH-11` Un moteur saturé donne 429, type `rate_limit_error`, code `overloaded`, « The speech engine is busy, try again shortly. ». Un moteur indisponible ou en erreur donne 502, type `server_error`, code `upstream_error`, « The speech engine did not answer correctly. », sans jamais citer le message du moteur. (source : test_errors.py)
 - `AUTH-12` GET /health répond 200 `{"status":"ok"}` sans clé. (source : test_app.py)
-- `AUTH-13` GET /v1/models rend `object: "list"` et, dans cet ordre, `dictee`, `dictee-clean`, `dictee-diarize`, chacun avec `object: "model"`, `created: 0`, `owned_by: "dictee"`. (source : test_app.py)
+- `AUTH-13` GET /v1/models rend `object: "list"` et, dans cet ordre, `dictee`, `dictee-diarize`, chacun avec `object: "model"`, `created: 0`, `owned_by: "dictee"`. (source : test_app.py)
 
 ### Base de données (DB)
 
@@ -149,24 +149,14 @@ Chaque comportement a au moins un cas du banc ou un test Blood qui porte son num
 
 - `GLO-01` Une ligne `Terme (souvent entendu : a, b)` ou `Terme (often heard as: a, b)` donne un terme et ses variantes, sans tenir compte de la casse ni des espaces du marqueur. Les lignes vides et celles qui commencent par `#` sont ignorées, CRLF est accepté, et toute autre parenthèse reste dans le terme. (source : test_profile.py)
 - `GLO-02` Une ligne mal formée de 100 000 espaces se lit en moins d'une seconde. (source : test_profile.py)
-- `GLO-03` Un réglage vide ou fait d'espaces prend sa valeur par défaut, indépendamment des autres. Les consignes par défaut commencent par « You clean up raw speech-to-text transcripts. » et finissent par « Return only the cleaned transcript. », sans espace de bord. (source : test_profile.py)
+- `GLO-03` Un réglage vide ou fait d'espaces prend sa valeur par défaut, indépendamment des autres. (source : test_profile.py)
 - `GLO-04` Un glossaire ou un `prompt` de plus de 20 000 caractères ou de plus de 500 lignes est trop grand ; ces bornes sont incluses. (source : test_profile.py)
 - `GLO-05` Le `prompt` d'une requête se lit comme un glossaire dont on retire les phrases : une entrée de plus de 5 mots ou finissant par `.`, `!` ou `?` est ignorée, `Node.js` et `Model Context Protocol` sont gardés. Les termes du `prompt` s'ajoutent après ceux du compte, dans leur ordre et sans doublon. (source : test_profile.py)
-- `GLO-06` Le bloc envoyé au LLM est `Glossary:\n- Terme (often heard as: x, y)\n- Autre`, et une chaîne vide sans terme. (source : test_profile.py)
 - `GLO-07` Une variante est remplacée par son terme sans tenir compte de la casse, accents compris, dans le texte comme dans les mots. Une variante n'est remplacée que bornée par autre chose qu'un caractère de mot, et ses caractères spéciaux sont littéraux. (source : test_glossary.py)
 - `GLO-08` La variante la plus longue l'emporte, et une variante répétée dans un même mot est remplacée partout. (source : test_glossary.py)
 - `GLO-09` Une variante de plusieurs mots devient un seul mot, du début du premier à la fin du dernier, avec la personne du premier. (source : test_glossary.py)
 - `GLO-10` L'élision, le préfixe à trait d'union et la ponctuation collés à la variante sont gardés, et les apostrophes `'` et `’` se valent dans la comparaison. Un glossaire sans variante laisse le texte et les mots inchangés. (source : test_glossary.py)
 - `GLO-11` `(interne)` Un mot qui ne porte aucune variante n'essaie aucun des motifs. (source : test_glossary.py)
-
-### Reformulation (CLN)
-
-- `CLN-01` dictee appelle `POST {LITELLM_URL}/chat/completions` avec une clé Bearer, le modèle de CLEANUP_MODEL, `temperature` 0 et aucun `reasoning_effort`, dans un délai de 12 s. (source : test_cleanup.py)
-- `CLN-02` Le message système vaut les consignes, suivies de `\n` et du bloc du glossaire s'il existe, et le message utilisateur vaut `<transcript>\n…\n</transcript>`. (source : test_cleanup.py)
-- `CLN-03` Un texte de moins de 4 mots (décision `short`) ou de plus de 400 mots (`long`) ne part pas au LLM ; 4 et 400 partent. (source : test_cleanup.py)
-- `CLN-04` La réponse n'est gardée que si sa longueur vaut de 0,6 à 1,4 fois celle du brut, bornes incluses ; sinon la décision est `ratio` et le texte est brut. (source : test_cleanup.py)
-- `CLN-05` Les balises `<transcript>` qui entourent la réponse et les espaces de bord sont retirées. (source : test_cleanup.py)
-- `CLN-06` Un délai dépassé donne `llm_timeout`, une panne de connexion, un statut d'erreur (même avec un corps valide) ou un corps mal formé `llm_failed`, une réponse vide `llm_empty`, et le texte brut est rendu dans tous ces cas. (source : test_cleanup.py)
 
 ### Envoi et décodage (ENV)
 
@@ -186,13 +176,12 @@ Chaque comportement a au moins un cas du banc ou un test Blood qui porte son num
 
 ### Transcription (TRX)
 
-- `TRX-01` Tout nom de modèle est accepté : `dictee-diarize` et `gpt-4o-transcribe-diarize` donnent les locuteurs, `dictee-clean` la reformulation, tout autre nom le texte brut. Le format `diarized_json` force les locuteurs pour tout modèle. (source : test_modes.py, test_transcriptions.py)
-- `TRX-02` `dictee-clean` ne reformule qu'en `json` et `text` ; dans les autres formats il rend le texte brut. (source : test_modes.py, test_transcriptions.py)
+- `TRX-01` Tout nom de modèle est accepté : `dictee-diarize` et `gpt-4o-transcribe-diarize` donnent les locuteurs, tout autre nom le texte brut. Le format `diarized_json` force les locuteurs pour tout modèle. (source : test_modes.py, test_transcriptions.py)
 - `TRX-03` Les formats acceptés sont json (défaut), text, srt, vtt, verbose_json et diarized_json, sensibles à la casse ; un autre donne 400, param `response_format`, code null, « Unsupported response_format 'x'. Use one of: json, text, srt, vtt, verbose_json, diarized_json. ». † (source : test_modes.py, test_transcriptions.py)
 - `TRX-04` Une langue est faite de deux lettres ASCII, avec une région facultative de deux lettres (`fr-FR`), dans toutes les casses, et le moteur reçoit le code ISO en minuscules. Une langue absente, vide ou `auto` (toutes casses) part `auto` au moteur et la réponse l'annonce `und`. (source : test_modes.py, test_transcriptions.py)
 - `TRX-05` Les valeurs `french`, `f`, `fra`, `fr_FR`, `fr-FRA`, `fr-`, `-fr`, `1f`, `é`, `und`, `automatic` et tout code entouré d'espaces donnent 400, param `language`, code null. (source : test_modes.py)
-- `TRX-06` Sans `stream`, la requête passe par une tâche enregistrée et attend sa fin, sans demander ni personnes ni texte partiel sauf en mode réunion. Une réunion part au moteur en une seule session qui couvre tout l'audio, avec les personnes. (source : test_transcriptions.py, test_processing.py)
-- `TRX-07` Le moteur reçoit les termes du compte, puis les nouveaux termes du `prompt` ; un `prompt` blanc équivaut à une absence et ses phrases sont retirées. Les termes du `prompt` entrent aussi dans le glossaire de la reformulation. (source : test_transcriptions.py)
+- `TRX-06` Sans `stream`, la requête passe par une tâche enregistrée et attend sa fin, sans demander ni personnes ni texte partiel sauf en mode réunion. Une réunion se traite en une fois sur tout l'audio, avec les personnes. (source : test_transcriptions.py, test_processing.py)
+- `TRX-07` Le moteur de fichiers ne reçoit aucun terme. Les nouveaux termes du `prompt` s'ajoutent à ceux du compte pour la correction ; un `prompt` blanc équivaut à une absence et ses phrases sont retirées. (source : test_transcriptions.py)
 - `TRX-08` Un `prompt` trop grand donne 400 `invalid_value`, param `prompt`, « prompt is limited to 20000 characters and 500 lines. ». † (source : test_transcriptions.py)
 - `TRX-09` Les phrases finales vides sont omises et les autres jointes par une seule espace. (source : test_transcriptions.py, test_processing.py)
 - `TRX-10` En mode réunion, des mots sans personne sont tous attribués à `A`. (source : test_transcriptions.py)
@@ -227,7 +216,7 @@ Chaque comportement a au moins un cas du banc ou un test Blood qui porte son num
 - `SSE-03` Sans texte partiel, un delta part par phrase finale, précédé d'une espace à partir du deuxième. Avec des textes partiels, chacun part en delta, puis le reste de la phrase finale. (source : test_transcriptions.py)
 - `SSE-04` Une phrase finale qui contredit les deltas envoyés n'ajoute rien, et `done` fait foi. Aucun delta n'est fait que d'espaces, et la concaténation n'a ni espace de tête ni espace double. (source : test_transcriptions.py)
 - `SSE-05` Le glossaire corrige `done` et les phrases sans texte partiel ; après des partiels, le reste se calcule sur le texte brut du moteur. (source : test_transcriptions.py)
-- `SSE-06` En mode réunion, les segments partent après les deltas et avant `done`. Avec la reformulation, un seul delta porte le texte entier avant `done`, et aucun texte partiel n'est demandé au moteur. (source : test_transcriptions.py)
+- `SSE-06` En mode réunion, les segments partent après les deltas et avant `done`. (source : test_transcriptions.py)
 - `SSE-07` La réponse s'ouvre au premier texte partiel, sans attendre la fin. (source : test_transcriptions.py)
 - `SSE-08` Une panne avant le premier delta donne une réponse JSON 429 ou 502 ordinaire. Une panne après le premier delta garde le statut 200 et envoie `{"type": "error", "error": {message, type, param, code}}`. (source : test_transcriptions.py, test_formats.py)
 - `SSE-09` Un silence n'envoie que `done` avec un texte vide. Un flux ne crée ni ne rejoint aucune tâche. (source : test_transcriptions.py)
@@ -240,18 +229,18 @@ Chaque comportement a au moins un cas du banc ou un test Blood qui porte son num
 - `TSK-03` `output` est un objet pour les formats JSON, une chaîne pour les autres, et null tant que la tâche n'a pas réussi. Une tâche en échec porte `error: {code, message}`, et `error` vaut null sinon. (source : test_tasks_api.py)
 - `TSK-04` GET /v1/audio/transcriptions/{id} rend 200 au propriétaire ; une tâche inconnue, expirée ou d'un autre compte donne 404 `not_found`, « No transcription task found with id 'trn_x'. ». Les tâches sans compte ne se lisent qu'avec la clé de service en valeurs par défaut. (source : test_tasks_api.py)
 - `TSK-05` `?response_format=` et `?timestamp_granularities[]=` changent le rendu de cette lecture sans modifier la tâche. (source : test_tasks_api.py)
-- `TSK-06` Demander `diarized_json` à une tâche brute, ou autre chose que `json` et `text` à une tâche reformulée, donne 400 `incompatible_response_format`, param `response_format`. À la lecture, un format inconnu donne 400 param `response_format`, et une granularité inconnue ou jointe à un autre format que `verbose_json` donne 400 « Unsupported timestamp granularities. », param `timestamp_granularities`. † (source : test_tasks_api.py)
+- `TSK-06` Demander `diarized_json` à une tâche brute donne 400 `incompatible_response_format`, param `response_format`. À la lecture, un format inconnu donne 400 param `response_format`, et une granularité inconnue ou jointe à un autre format que `verbose_json` donne 400 « Unsupported timestamp granularities. », param `timestamp_granularities`. † (source : test_tasks_api.py)
 - `TSK-07` Les erreurs 401 et 404 passent avant ces erreurs 400. (source : test_tasks_api.py)
 - `TSK-08` POST /v1/audio/transcriptions/{id}/cancel rend 200 et l'objet `cancelled`, est idempotent, laisse une tâche finie inchangée, et donne 404 pour une tâche invisible ou disparue. (source : test_tasks_api.py)
 - `TSK-09` Une requête synchrone reçoit l'échec de sa tâche avec son statut : `overloaded` 429, `upstream_error` 502, `server_error` et `interrupted` 500. Une requête synchrone dont la tâche est annulée reçoit 409 `task_cancelled`, « The transcription task was cancelled. ». (source : test_tasks_api.py, test_transcriptions.py)
-- `TSK-10` Un envoi identique (mêmes octets, propriétaire, langue, mode, glossaire et, pour `dictee-clean`, consignes) rejoint la tâche en file, en cours ou réussie, sans nouvelle transcription, et chaque requête reçoit son format. (source : test_transcriptions.py, test_taskstore.py)
-- `TSK-11` Une tâche en échec, annulée ou expirée n'est jamais rejointe ; parmi plusieurs candidates, la plus récente l'emporte. Une tâche reformulée finie en `llm_timeout`, `llm_failed`, `llm_empty` ou `ratio` n'est pas rejointe, alors que `cleaned`, `short` et `long` le sont, même derrière un repli plus récent. (source : test_taskstore.py, test_transcriptions.py)
+- `TSK-10` Un envoi identique (mêmes octets, propriétaire, langue, mode et glossaire) rejoint la tâche en file, en cours ou réussie, sans nouvelle transcription, et chaque requête reçoit son format. (source : test_transcriptions.py, test_taskstore.py)
+- `TSK-11` Une tâche en échec, annulée ou expirée n'est jamais rejointe ; parmi plusieurs candidates, la plus récente l'emporte. (source : test_taskstore.py, test_transcriptions.py)
 - `TSK-12` Un identifiant est `trn_` suivi de 26 caractères de Crockford, triables dans l'ordre de création à la milliseconde. (source : test_taskstore.py)
 - `TSK-13` Une tâche finie est expirée dès que l'heure atteint `expires_at` (borne incluse), et une tâche non finie n'expire jamais. (source : test_taskstore.py)
 - `TSK-14` Les tâches anciennes, avec une langue régionale ou un champ `boost`, se relisent sans erreur. (source : test_taskstore.py)
 - `TSK-15` `(interne)` Un horodatage hors de 48 bits est refusé pour un identifiant. (source : test_taskstore.py)
 - `TSK-16` `(interne)` La première fin d'une tâche l'emporte, `start` compte les démarrages et garde la première date de début. `expires_at` vaut la partie entière de la fin plus la rétention. (source : test_taskstore.py)
-- `TSK-17` `(interne)` Un morceau est unique par rang, remplacé s'il revient, relu dans l'ordre, et des coupes null diffèrent d'une liste vide. L'empreinte des réglages est un SHA-256 hexadécimal qui dépend de la langue, du mode, du glossaire et des consignes. (source : test_taskstore.py)
+- `TSK-17` `(interne)` Un morceau est unique par rang, remplacé s'il revient, relu dans l'ordre, et des coupes null diffèrent d'une liste vide. L'empreinte des réglages est un SHA-256 hexadécimal qui dépend de la langue, du mode et du glossaire. (source : test_taskstore.py)
 
 ### Exécution des tâches (EXE)
 
@@ -277,30 +266,28 @@ Chaque comportement a au moins un cas du banc ou un test Blood qui porte son num
 - `CUT-04` Un silence d'au moins 0,3 s sous -35 dB est repéré, un silence de 0,2 s est ignoré. (source : test_cuts.py)
 - `CUT-05` `(interne)` Seules les lignes qui commencent par `[silencedetect` (ffmpeg 7) ou `[Parsed_silencedetect_0` (ffmpeg 8) sont lues, et un silence encore ouvert se ferme à la durée du fichier. Un fichier illisible ou un délai dépassé donne une erreur sans chemin ni contenu, et ffmpeg est tué. (source : test_cuts.py)
 
-### Moteur CrispASR (CSP)
+### Moteur de fichiers (CSP)
 
-- `CSP-01` Un morceau part par `POST {CRISPASR_URL}/v1/audio/transcriptions` (barre finale retirée), avec une clé Bearer, `response_format=verbose_json`, `timestamp_granularities[]=word` et `language` en ISO ou `auto`. (source : test_engine_crispasr.py)
-- `CSP-02` Aucun terme du glossaire n'est envoyé à CrispASR. Une réunion ajoute `diarize=true` et `diarize_method` de DIAR_METHOD, et chaque mot porte la personne de son segment. (source : test_engine_crispasr.py)
-- `CSP-03` Le moteur est prêt seulement si `GET /health`, appelé sans clé, répond 200 avec `status` à `ok`. (source : test_engine_crispasr.py)
-- `CSP-04` Une panne de connexion, un délai ou un 503 donne « indisponible », un 429 « saturé », tout autre statut une erreur qui ne cite que le code. Une réponse 200 illisible est une erreur du moteur, et une réponse sans parole donne un texte vide sans mot. (source : test_engine_crispasr.py)
-- `CSP-05` Le délai de lecture vaut 600 s par morceau, et le plus grand de 600 s et de la durée de l'audio pour une réunion. (source : test_engine_crispasr.py)
-- `CSP-06` Le fichier d'une réunion est lu depuis le disque pendant l'envoi et toujours refermé. Abandonner la transcription ferme la requête en cours avant sa réponse. (source : test_engine_crispasr.py)
-- `CSP-07` L'avancement d'une réunion est estimé à quatre fois le temps écoulé (25 s donnent 100 s d'audio), plafonné à 95 % de la durée. (source : test_engine_crispasr.py)
 - `CSP-08` En flux, l'audio est coupé en morceaux de 15 s au plus, avec une phrase finale par morceau aux instants du fichier. (source : test_engine_crispasr.py)
+
+Les comportements `CSP-01` à `CSP-07` décrivaient le protocole HTTP de CrispASR, retiré. Le moteur intégré les remplace par ceux-ci.
+
+- `MOT-01` Un modèle absent, illisible ou d'une autre famille arrête le démarrage en nommant le fichier.
+- `MOT-02` Un morceau sans voix rend un texte vide sans appeler Cohere.
+- `MOT-03` Les mots d'une partie se répartissent sur ses passages parlés, au prorata de leur nombre de caractères.
+- `MOT-04` Une réunion rend les mots de chaque personne dans son tour, et ses instants ne débordent pas du tour.
+- `MOT-05` Au plus une réunion et deux écritures avancent à la fois, et une demande annulée pendant l'attente n'en garde aucune.
+- `MOT-06` Une annulation arrête le calcul à la fin de la partie en cours, sans résultat.
+- `MOT-07` L'avancement estimé d'une réunion s'arrête à 95 % de sa durée.
 
 ### Moteur de dictée en direct (LIV)
 
-- `LIV-01` Chaque session lance `--stream --stream-json --vad -vm VAD -m MODELE -l LANGUE -t N --stream-step 1000 --stream-final-on-silence-ms 800`, suivi de LIVE_STREAM_ARGS. (source : test_engine_crispasr_stream.py)
-- `LIV-02` L'audio est ramené à 16 kHz mono 16 bits par ffmpeg, quel que soit le débit du client. (source : test_engine_crispasr_stream.py)
-- `LIV-03` Un mot ne sort qu'après deux textes partiels successifs qui s'accordent, sans tenir compte de la casse ni de la ponctuation, dans sa dernière forme, et n'est jamais retiré. (source : test_engine_crispasr_stream.py)
-- `LIV-04` Tout delta est précédé d'une espace, sauf le premier depuis la dernière validation. Les deltas continuent sans répétition quand la fenêtre du moteur glisse, même si son premier mot est coupé. (source : test_engine_crispasr_stream.py)
-- `LIV-05` Les textes finals attendent la validation du client, puis sortent dans l'ordre avant sa confirmation. (source : test_engine_crispasr_stream.py)
-- `LIV-06` Une validation écrit 3 s de silence, et se clôt au `silence` du moteur daté d'au moins 1,8 s après elle. Une validation sans parole ne donne que la confirmation, et un même `silence` peut clore deux validations en répartissant les textes selon leur début. (source : test_engine_crispasr_stream.py)
-- `LIV-07` Un vidage jette la prise de parole en cours et se confirme aussitôt, sans perdre le texte d'une validation encore ouverte. (source : test_engine_crispasr_stream.py)
-- `LIV-08` Au-delà de LIVE_MAX_SESSIONS le moteur est saturé, et une session rend toujours sa place. (source : test_engine_crispasr_stream.py)
-- `LIV-09` Un modèle, un modèle de voix, un binaire ou ffmpeg absent rend le moteur indisponible, sans citer de chemin ; CrispASR n'est pas lancé si un modèle manque. Un moteur qui s'arrête, ou qui écrit une ligne de plus de 64 Kio, rend la session indisponible. (source : test_engine_crispasr_stream.py)
-- `LIV-10` L'envoi d'audio n'attend jamais le moteur ; au-delà de 120 s d'audio en attente il est refusé comme saturé, puis accepté de nouveau une fois la file résorbée, et les silences de validation ne sont jamais refusés. (source : test_engine_crispasr_stream.py)
-- `LIV-11` `(interne)` Les deux processus sont tués et attendus à la fermeture, à l'annulation et sur une exception. (source : test_engine_crispasr_stream.py)
+- `LIV-05` Le texte final attend la validation du client, puis sort avant sa confirmation ; deux validations rendent deux textes dans l'ordre.
+- `LIV-07` Un vidage jette la prise de parole en cours, entendue ou en attente, et se confirme.
+- `LIV-08` Au-delà de LIVE_MAX_SESSIONS le moteur est saturé, et une session rend toujours sa place.
+- `LIV-10` Au-delà de 120 s d'audio en attente, le son est refusé comme saturé, et la session continue.
+- `LIV-12` Chaque mot stable part une seule fois en texte partiel, et sa graphie peut changer dans le texte final.
+- `LIV-13` Une langue qu'aucun modèle ne connaît fait échouer la session, et le français sert quand aucune n'est donnée.
 
 ### Realtime (RT)
 
@@ -310,7 +297,7 @@ Chaque comportement a au moins un cas du banc ou un test Blood qui porte son num
 - `RT-04` `session.update` règle `audio.input.format`, `transcription` et `turn_detection`, et `session.updated` renvoie les réglages en vigueur. (source : test_live.py)
 - `RT-05` Le format est `audio/pcm`, à un débit entier de 8000 à 96000 Hz, 24000 par défaut. La langue vient de `languages[0]`, sinon de `language`, et la session annonce null pour `auto`, `und` ou une absence. (source : test_live.py)
 - `RT-06` Un réglage invalide donne `invalid_value` avec le chemin complet du champ en `param` (par exemple `session.audio.input.format.rate`), et la session reste inchangée. Un `prompt` non textuel ou trop grand donne `invalid_value`, param `session.audio.input.transcription.prompt`. (source : test_live.py)
-- `RT-07` Le moteur reçoit le glossaire du compte, le `prompt`, puis les `keywords`, sans doublon. (source : test_live.py)
+- `RT-07` Le moteur reçoit le glossaire du compte, le `prompt`, puis les `keywords`, sans doublon. Le moteur intégré ne s'en sert que pour la correction du texte final. (source : test_live.py)
 - `RT-08` `semantic_vad` donne toujours `unsupported_turn_detection`, param `session.audio.input.turn_detection`, et `server_vad` aussi si le moteur ne ferme pas seul les prises de parole. Avec un moteur qui l'accepte, `server_vad` prend 500 ms de silence par défaut. (source : test_live.py)
 - `RT-09` L'audio arrive en base64 PCM 16 bits ; un nombre impair d'octets donne `invalid_value`, param `audio`, et n'est pas compté. (source : test_live.py)
 - `RT-10` Un commit donne `input_audio_buffer.committed` `{item_id: "item_1", previous_item_id: null}`, chaînés ensuite. (source : test_live.py)
@@ -348,13 +335,13 @@ Chaque comportement a au moins un cas du banc ou un test Blood qui porte son num
 - `WEB-05` Un email déjà pris par un autre `sub` donne 409 « Un autre compte utilise déjà cet email. Adressez-vous à l'administrateur. ». † (source : test_web.py)
 - `WEB-06` Le cookie `session` est signé et porte `Secure`, `HttpOnly` et `SameSite=Lax`. Une session dont le compte a disparu, ou dont le `sub` manque ou diffère, est vidée : 302 sur la page, 403 sur un POST, 401 sur l'aperçu. (source : test_web.py)
 - `WEB-07` Les pages HTML portent la CSP `default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; font-src 'self'; media-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'` et `Cache-Control: no-store`. (source : test_web.py)
-- `WEB-08` La page montre les blocs Clés, Glossaire, Consignes de reformulation et Voix et l'adresse `{PUBLIC_URL}/v1`, échappe les valeurs et n'a ni script ni ressource externe. La page affiche « Modifications enregistrées » avec `?saved=1`, et reste servie, voix « indisponible » et sans lecteur audio, quand le moteur de voix est en panne. (source : test_web.py)
+- `WEB-08` La page montre les blocs Clés, Glossaire et Voix et l'adresse `{PUBLIC_URL}/v1`, échappe les valeurs et n'a ni script ni ressource externe. La page affiche « Modifications enregistrées » avec `?saved=1`, et reste servie, voix « indisponible » et sans lecteur audio, quand le moteur de voix est en panne. (source : test_web.py)
 - `WEB-09` L'apparence suit Stack UI, avec des palettes claire et sombre d'un contraste d'au moins 4,5. (source : test_web.py)
 - `WEB-10` /icon.svg, /apple-touch-icon.png (180 × 180) et /fonts/Figtree-Variable.ttf (`font/ttf`) se servent sans session, avec un `max-age`. (source : test_web.py)
-- `WEB-11` POST /keys, /keys/{id}/revoke, /keys/{id}/delete, /settings, /settings/reset-instructions et /logout exigent une session et le jeton CSRF, sinon 403. Sans session, le corps d'un POST n'est pas lu. (source : test_web.py)
+- `WEB-11` POST /keys, /keys/{id}/revoke, /keys/{id}/delete, /settings et /logout exigent une session et le jeton CSRF, sinon 403. Sans session, le corps d'un POST n'est pas lu. (source : test_web.py)
 - `WEB-12` Un formulaire de plus de 256 Kio donne 413, annoncé ou découvert à la lecture ; un formulaire de la taille exacte est lu, et un multipart sans boundary donne 400. (source : test_web.py)
 - `WEB-13` Un libellé de clé compte de 1 à 100 caractères après retrait des espaces, sinon 400, et la clé n'apparaît en clair que dans la réponse à sa création. Révoquer une clé redirige en 303 vers `/?saved=1` et la montre « révoquée le … » ; une clé inconnue, d'un autre compte ou d'un numéro démesuré donne 404. (source : test_web.py)
-- `WEB-14` /settings n'enregistre que les champs reçus, en LF et sans espace de bord, range vides les consignes par défaut et écrit la voix comme le moteur. (source : test_web.py)
+- `WEB-14` /settings n'enregistre que les champs reçus, en LF et sans espace de bord, et écrit la voix comme le moteur. (source : test_web.py)
 - `WEB-15` Un champ refusé (plus de 20 000 caractères, plus de 500 lignes, voix inconnue ou vide) donne 400 et n'enregistre rien ; aucun champ connu donne 400 « Aucune modification… ». Changer de voix pendant une panne du moteur de voix donne 502 et n'enregistre rien. (source : test_web.py)
 - `WEB-16` /logout vide la session et rend 200 « Vous êtes déconnecté de dictee. ». Une copie du cookie de cette session est ensuite refusée. † (source : test_web.py)
 - `WEB-17` GET /voice/preview?voice= rend un mp3 `audio/mpeg`, synthétisé une fois par voix même pour des requêtes simultanées, sans garder les échecs. L'aperçu donne 401 sans session, 400 pour une voix inconnue, et 429 ou 502 sur une panne du moteur. (source : test_web.py)
@@ -364,14 +351,14 @@ Chaque comportement a au moins un cas du banc ou un test Blood qui porte son num
 
 ### Journaux (LOG)
 
-- `LOG-01` Chaque requête de transcription écrit une seule ligne `user=… route=transcriptions model=… mode=… audio_s=… engine_ms=… llm_ms=… decision=… mismatch=… status=… task=…`, avec `-` pour l'inconnu et `audio_s` à une décimale. (source : test_lifecycle.py, test_transcriptions.py)
-- `LOG-02` `user` vaut le numéro du compte, `default` sans compte et `-` avant l'identification. Pour une tâche, `engine_ms`, `llm_ms` et `decision` valent `-` sur la ligne de la requête, qui finit par l'identifiant servi. (source : test_transcriptions.py, test_speech.py)
-- `LOG-03` La fin d'une tâche écrit une ligne `task=… user=… mode=… audio_s=3.0 chunks=… starts=1 retries=0 engine_ms=… llm_ms=… status=… error=…`, où `chunks` vaut `-` pour une réunion. (source : test_runner.py)
+- `LOG-01` Chaque requête de transcription écrit une seule ligne `user=… route=transcriptions model=… mode=… audio_s=… engine_ms=… mismatch=… status=… task=…`, avec `-` pour l'inconnu et `audio_s` à une décimale. (source : test_lifecycle.py, test_transcriptions.py)
+- `LOG-02` `user` vaut le numéro du compte, `default` sans compte et `-` avant l'identification. Pour une tâche, `engine_ms` vaut `-` sur la ligne de la requête, qui finit par l'identifiant servi. (source : test_transcriptions.py, test_speech.py)
+- `LOG-03` La fin d'une tâche écrit une ligne `task=… user=… mode=… audio_s=3.0 chunks=… starts=1 retries=0 engine_ms=… status=… error=…`, où `chunks` vaut `-` pour une réunion. (source : test_runner.py)
 - `LOG-04` La voix écrit `user=… route=speech model=… chars=19 sentences=2 voice=Lucien format=wav first_ms=… engine_ms=… status=200`. (source : test_speech.py)
 - `LOG-05` Le Realtime écrit `route=realtime user=default audio_s=0.5 turns=0 status=closed`, où le statut vaut aussi `idle`, `limit`, `overloaded`, `upstream_error` ou `server_error`. (source : test_live.py)
 - `LOG-06` Une valeur du client garde ses lettres, chiffres et `_.:/-`, le reste devient `?`, sur 64 caractères au plus, et une valeur vide `-`. (source : test_lifecycle.py)
 - `LOG-07` `mismatch` compte les phrases finales qui contredisent le texte déjà relayé, et vaut `-` quand rien n'est relayé. (source : test_transcriptions.py)
-- `LOG-08` Une exception imprévue ne laisse que « unexpected error class=… ». Un arrêt anormal de la dictée en direct laisse « live transcription read stopped error=ValueError » ou « live transcription write stopped error=ValueError ». (source : test_errors.py, test_app.py, test_engine_crispasr_stream.py)
+- `LOG-08` Une exception imprévue ne laisse que « unexpected error class=… ». Un arrêt anormal de la dictée en direct laisse « live transcription read stopped error=ValueError » ou « live transcription write stopped error=ValueError ». (source : test_errors.py, test_app.py)
 - `LOG-09` Une connexion réussie ne journalise que « login user=N ». Aucun journal ne contient de texte, de glossaire, de `prompt`, d'email, de clé ni de message d'exception. (source : test_web.py, test_transcriptions.py, test_speech.py, test_live.py, test_runner.py)
 - `LOG-10` `(interne)` Une requête sans statut fixé est journalisée 500, et la ligne ne s'écrit jamais deux fois. Les journaux `httpx` et `httpx2` sont réduits aux avertissements. (source : test_lifecycle.py, test_main.py)
 
@@ -402,17 +389,16 @@ Chaque comportement a au moins un cas du banc ou un test Blood qui porte son num
 - `OUT-03` Un texte final null, absent ou blanc ne compte pas comme une transcription finie. (source : s2s/tests/test_compat.py)
 - `OUT-04` `--points 2,7` choisit les contrôles parmi 10, `--points` seul lève `ValueError`, et `--skip-gate` affiche `SKIP 1` et dispense de la clé du relais. Sans `--skip-gate`, l'absence de CONVERSATION_GATE_KEY donne le code de sortie 1 et nomme la variable. (source : s2s/tests/test_compat.py)
 - `OUT-05` `probe_litellm.py` lit la fréquence, les canaux, les bits et la taille d'un WAV, bornée aux octets présents, et refuse un WAV tronqué, sans `fmt`, sans `data` ou de fréquence nulle. (source : s2s/tests/test_probe.py)
-- `OUT-06` `run.py` joue 18 contrôles, s'arrête au premier échec, sort avec 1 dans ce cas et 0 sinon ; `--only` ajoute les contrôles dont dépendent ceux demandés. (source : integration/run.py)
+- `OUT-06` `run.py` joue 17 contrôles, s'arrête au premier échec, sort avec 1 dans ce cas et 0 sinon ; `--only` ajoute les contrôles dont dépendent ceux demandés. (source : integration/run.py)
 - `OUT-07` `run.py` exige que la dictée retrouve au moins 60 % des mots, et que la langue rendue soit `und` sans langue et `fr` avec `language=fr`. (source : integration/run.py)
 - `OUT-08` `run.py` exige que trois formats d'une même réunion servent une seule tâche, avec `mode=diarize`, `chunks=-` et les personnes A et B. (source : integration/run.py)
 - `OUT-09` `run.py` exige au moins deux deltas pour un audio de plus de 30 s, et que leur concaténation égale `done`, au caractère près pour le flux de 11 minutes. (source : integration/run.py)
-- `OUT-10` `run.py` exige que `dictee-clean` rende le texte brut avec 200 quand la passerelle est injoignable. (source : integration/run.py)
 - `OUT-11` `run.py` exige les signatures de fichier de mp3, opus, aac et flac, et un pcm deux fois plus court à la vitesse 2, à 10 % près. `run.py` exige qu'une tâche en arrière-plan finisse à `progress` 1, expire exactement après la rétention et efface son dossier. (source : integration/run.py)
 - `OUT-12` `run.py` exige qu'une requête coupée soit journalisée 499, que sa tâche continue, et que le même fichier renvoyé la rejoigne. `run.py` exige qu'un flux coupé au premier delta arrête le travail du moteur, et qu'une transcription courte passe pendant une longue. (source : integration/run.py)
 - `OUT-13` `run.py` exige 429 `long_audio_busy` pour la tâche longue de trop, avec une tâche `in_progress` et les autres `queued`. (source : integration/run.py)
 - `OUT-14` `run.py` exige qu'une tâche longue reprenne après un redémarrage sans recul d'avancement et finisse avec `starts=2`. (source : integration/run.py)
-- `OUT-15` `run.py` exige `input_audio_buffer.cleared` en 5 s au plus après `clear`, et le texte final en 60 s au plus. `run.py` exige que la mémoire de CrispASR reste sous 3 Gio pendant la concurrence. (source : integration/run.py)
-- `OUT-16` `check_crispasr.py` exige de CrispASR seul `/health` à `ok`, des mots horodatés en ordre, une personne par segment et `/progress` de 0 à 100 au travail, à -1 au repos. `live_words.py` affiche des lignes `clé=valeur` sans texte transcrit, et sort avec 0 si le direct rend au moins 95 % du nombre de mots de la passe hors direct, 1 sinon, 2 sur une commande en échec. (source : integration/check_crispasr.py, integration/live_words.py)
+- `OUT-15` `run.py` exige `input_audio_buffer.cleared` en 5 s au plus après `clear`, et le texte final en 60 s au plus. `run.py` exige que la mémoire de dictee reste sous 3 Gio pendant la concurrence. (source : integration/run.py)
+- `OUT-16` `(en attente de retrait)` Les contrôles propres à CrispASR ne sont plus branchés sur les outils. (source : integration/check_crispasr.py, integration/live_words.py)
 
 ### Cas délicats pour le portage
 
@@ -421,7 +407,7 @@ Chaque comportement a au moins un cas du banc ou un test Blood qui porte son num
 3. **Espacement du JSON.** Les événements SSE ont une espace après `:` et `,`, alors que les réponses HTTP sont compactes ; les deux laissent les accents et `<`, `>`, `&` non échappés.
 4. **Ordre des clés.** Les objets sortent dans l'ordre de construction (`type` en premier dans un segment de locuteur), et une table non ordonnée le perdrait.
 5. **Empreinte des réglages.** Elle porte sur un JSON compact, à clés triées et en ASCII échappé (`\u00e9`) : une autre forme empêcherait de rejoindre les tâches déjà en base.
-6. **Longueurs en points de code.** Les limites de 84, 300, 4096 et 20 000 caractères et le rapport de reformulation comptent des points de code, ni des octets ni des unités UTF-16.
+6. **Longueurs en points de code.** Les limites de 84, 300, 4096 et 20 000 caractères comptent des points de code, ni des octets ni des unités UTF-16.
 7. **Substitut Unicode isolé.** `\ud800` est accepté par le lecteur JSON de Python, puis refusé en 400 `invalid_value` ; un lecteur strict rendrait plutôt l'erreur de JSON illisible, avec param null.
 8. **Espaces Unicode.** `split` et `strip` traitent U+00A0 et U+202F comme des espaces, et `splitlines` coupe aussi sur U+2028, U+0085 et `\v` : le compte des mots, des lignes et des phrases en dépend.
 9. **Classes de caractères.** `\w`, `\d` et `isalnum` couvrent tout Unicode en Python, alors que beaucoup de moteurs se limitent à l'ASCII ; le glossaire, les journaux et `Range` s'en servent, mais le code de langue n'accepte que `[A-Za-z]`.
@@ -436,11 +422,11 @@ Chaque comportement a au moins un cas du banc ou un test Blood qui porte son num
 18. **Client qui raccroche.** Le statut 499 n'existe que dans le journal ; une tâche continue, un flux ou une voix s'arrête, et le nettoyage ne doit être annulé qu'une fois, même avant le premier octet.
 19. **Réservation d'une place longue.** Elle se prend pendant le décodage, sans attente entre le test et l'incrément, et se rend sur tous les chemins de sortie ; la file doit rester dans l'ordre d'arrivée.
 20. **Une seule ligne de journal.** La ligne d'un flux s'écrit à la fin du flux et non au retour de la route, et une seule fois même si plusieurs chemins de fin se croisent.
-21. **Processus ffmpeg et CrispASR.** Il faut les tuer, vider leurs tubes et attendre leur fin sur tous les chemins, et fermer dans le parent les deux bouts du tube qui les relie, sinon la fin de l'entrée n'arrive jamais.
+21. **Processus ffmpeg.** Il faut les tuer, vider leurs tubes et attendre leur fin sur tous les chemins.
 22. **Dictée en direct.** Les temps se comptent sur les octets rangés et non sur l'horloge, l'envoi n'attend jamais le moteur, et `clear`, `commit` et les textes en retard se départagent par le début de chaque prise de parole.
 23. **En-têtes.** Les noms sont insensibles à la casse, le schéma `Bearer` l'est pour dictee mais pas pour le relais, et `text/vtt; charset=utf-8` ou `Content-Range` doivent sortir à l'identique ; `audio/mpeg` n'a pas de charset.
 24. **Multipart et formulaires.** Les champs se valident à l'arrivée du fichier puis à la fin, le premier exemplaire d'un champ l'emporte, l'UTF-8 invalide est remplacé et non refusé, et `Content-Length` ne suffit pas à borner la lecture.
-25. **État existant.** Un portage sans perte doit relire la base (`user_version` 2, clés en SHA-256, tâches anciennes) et le format du cookie signé, sinon chacun doit se reconnecter et les tâches en cours sont perdues.
+25. **État existant.** Un portage sans perte doit relire la base (`user_version` 2 puis 3, clés en SHA-256, tâches anciennes) et le format du cookie signé, sinon chacun doit se reconnecter et les tâches en cours sont perdues.
 
 ## 9. Mise en service
 

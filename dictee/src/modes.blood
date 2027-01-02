@@ -1,8 +1,8 @@
 /// Choix du traitement d'une transcription d'après le modèle et le format demandés, et codes de langue.
 namespace dictee
 
-/// Les modèles que l'API publie : texte brut, texte reformulé, personnes marquées.
-pub const MODELS: [str; 3] = ["dictee", "dictee-clean", "dictee-diarize"]
+/// Les modèles que l'API publie : texte brut et personnes marquées.
+pub const MODELS: [str; 2] = ["dictee", "dictee-diarize"]
 
 /// Erreur 400 d'un format de réponse inconnu, partagée par `resolve_mode` et le rendu.
 pub fn unsupported_format(response_format: str) -> ApiError {
@@ -14,7 +14,7 @@ pub fn unsupported_format(response_format: str) -> ApiError {
 }
 
 /// Désigne le traitement d'une transcription. Le format `diarized_json` et les modèles de séparation donnent les
-/// personnes, `dictee-clean` reformule en `json` et `text` seulement, et tout autre modèle donne le texte brut.
+/// personnes, et tout autre modèle donne le texte brut.
 pub fn resolve_mode(model: str, response_format: str) -> Mode fails { ApiError } {
     match response_format {
         "json" | "text" | "srt" | "vtt" | "verbose_json" | "diarized_json" => {},
@@ -23,7 +23,6 @@ pub fn resolve_mode(model: str, response_format: str) -> Mode fails { ApiError }
     if response_format == "diarized_json" || model == "dictee-diarize" || model == "gpt-4o-transcribe-diarize" {
         return .Diarize
     }
-    if model == "dictee-clean" && (response_format == "json" || response_format == "text") { return .Clean }
     .Raw
 }
 

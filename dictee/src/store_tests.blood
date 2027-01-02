@@ -9,7 +9,6 @@ fn sample(id: str, owner: Option<i64>, mode: Mode) -> NewTask {
             language: "fr",
             mode,
             glossary: [GlossaryEntry { term: "Némo", heard_as: ["némo tron"] }],
-            instructions: .None,
         },
         response_format: "json",
         granularities: ["word", "segment", "word"],
@@ -18,14 +17,13 @@ fn sample(id: str, owner: Option<i64>, mode: Mode) -> NewTask {
     }
 }
 
-fn outcome(decision: Option<str>) -> TaskResult {
+fn outcome() -> TaskResult {
     TaskResult {
         text: "bonjour",
         words: [Word { text: "bonjour", start: 0.0, end: 0.5, speaker: .Some("A") }],
         segments: .None,
         duration: 3.5,
         language: "fr",
-        decision: decision.clone(),
     }
 }
 
@@ -61,9 +59,9 @@ test "accounts, keys and settings" {
             assert Accounts.list_keys(1)?.is_empty()
 
             assert Accounts.settings_of(1)? == StoredSettings {}
-            Accounts.save_settings(1, .Some("a"), .None, .Some("Sofia"))?
-            Accounts.save_settings(1, .None, .Some("b"), .None)?
-            assert Accounts.settings_of(1)? == StoredSettings { glossary: "a", instructions: "b", voice: "Sofia" }
+            Accounts.save_settings(1, .Some("a"), .Some("Sofia"))?
+            Accounts.save_settings(1, .Some("b"), .None)?
+            assert Accounts.settings_of(1)? == StoredSettings { glossary: "b", voice: "Sofia" }
         }
     }
 }
@@ -81,7 +79,7 @@ test "a finished task keeps its first end" {
             assert Tasks.visible("t1", .Some(1), 100)? is .Some(_)
             Tasks.set_cuts("t1", [1.0, 2.25])?
             Tasks.save_chunk("t1", Chunk { idx: 1, start: 1.0, end: 2.0, text: "b", words: [] })?
-            Tasks.save_chunk("t1", Chunk { idx: 0, start: 0.0, end: 1.0, text: "a", words: outcome(.None).words })?
+            Tasks.save_chunk("t1", Chunk { idx: 0, start: 0.0, end: 1.0, text: "a", words: outcome().words })?
             Tasks.save_chunk("t1", Chunk { idx: 1, start: 1.0, end: 2.0, text: "c", words: [] })?
             let chunks = Tasks.chunks("t1")?
             assert chunks.len() == 2 && chunks[0].words.len() == 1 && chunks[1].text == "c"
@@ -91,8 +89,8 @@ test "a finished task keeps its first end" {
             let .Some(second) = Tasks.start("t1", 120)? else { fail StoreError {} }
             assert first.attempts == 1 && second.attempts == 2 && second.started_at == .Some(110)
             assert second.cuts == .Some([1.0, 2.25])
-            let .Some(done) = Tasks.complete("t1", outcome(.None), 130, 200)? else { fail StoreError {} }
-            assert done.status == .Completed && done.progress == 1.0 && done.result == .Some(outcome(.None))
+            let .Some(done) = Tasks.complete("t1", outcome(), 130, 200)? else { fail StoreError {} }
+            assert done.status == .Completed && done.progress == 1.0 && done.result == .Some(outcome())
             let .Some(still) = Tasks.cancel("t1", 140, 300)? else { fail StoreError {} }
             assert still.status == .Completed && still.expires_at == .Some(200)
             assert Tasks.cancel("inconnue", 140, 300)? is .None
@@ -110,28 +108,114 @@ test "an identical upload joins an unfinished or a good task" {
         let path = std.path.join(dir.path(), "t.db")
         prepare_store(path)?
         provide { Store.File(path) } {
-            let task = sample("t1", .None, .Clean)
+            let task = sample("t1", .None, .Raw)
             let digest = task.params.digest()
             let _ = Tasks.create(task, 100)?
             assert Tasks.find_identical(.None, "ab", digest, 100)? is .Some(_)
             assert Tasks.find_identical(.Some(1), "ab", digest, 100)? is .None
             assert Tasks.find_identical(.None, "ac", digest, 100)? is .None
-            let _ = Tasks.complete("t1", outcome(.Some("timeout")), 110, 200)?
-            assert Tasks.find_identical(.None, "ab", digest, 120)? is .None
-            let _ = Tasks.create(sample("t2", .None, .Clean), 120)?
-            let _ = Tasks.complete("t2", outcome(.Some("short")), 130, 200)?
+            let _ = Tasks.complete("t1", outcome(), 110, 200)?
             let .Some(found) = Tasks.find_identical(.None, "ab", digest, 150)? else { fail StoreError {} }
-            assert found.id == "t2"
+            assert found.id == "t1"
             assert Tasks.find_identical(.None, "ab", digest, 200)? is .None
+            let _ = Tasks.create(sample("t2", .None, .Raw), 120)?
             let .Some(ko) = Tasks.mark_failed("t2", "x", "y", 1, 1)? else { fail StoreError {} }
-            assert ko.error_code is .None
+            assert ko.status == .Failed
+            let .Some(still) = Tasks.find_identical(.None, "ab", digest, 150)? else { fail StoreError {} }
+            assert still.id == "t1"
         }
     }
 }
 
+test "une base en version 2 garde ses tâches clean comme tâches brutes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "t.db")
+        try {
+            let db = open_store(path)?
+            defer db.close()
+            let _ = db.exec(SCHEMA)?
+            let _ = db.exec(TASKS_SCHEMA)?
+            let _ = db.exec("""
+insert into users (id, sub, email, name, created_at, last_login_at) values (1, 's1', 'anna@exemple.test', 'Anna', '', '');
+insert into settings (user_id, glossary, instructions, voice) values (1, 'Némo', 'x', 'Sofia');
+insert into tasks (id, model, mode, language, response_format, granularities, upload_sha256, params_sha256, params, status,
+duration, result, created_at) values ('fini', 'dictee-clean', 'clean', 'fr', 'json', '[]', 'ab', 'cd', '{"glossary":[],"instructions":"Court."}',
+'completed', 3.5, '{"text":"brut","cleaned":"propre","decision":"kept","words":[],"segments":null,"duration":3.5,"language":"fr"}', 1);
+insert into tasks (id, model, mode, language, response_format, granularities, upload_sha256, params_sha256, params, status,
+duration, created_at) values ('file', 'dictee-clean', 'clean', 'fr', 'json', '[]', 'ef', 'gh', '{"glossary":[],"instructions":"Court."}', 'queued', 3.5, 2);
+pragma user_version = 2;
+""")?
+        } catch {
+            e => fail store_error(e),
+        }
+        prepare_store(path)?
+        provide { Store.File(path) } {
+            let .Some(done) = Tasks.find("fini")? else { fail StoreError {} }
+            assert done.params.mode == .Raw && done.result is .Some(kept) && kept.text == "brut"
+            let open = Tasks.unfinished()?
+            assert open.len() == 1 && open[0].id == "file" && open[0].params.mode == .Raw
+            assert Accounts.settings_of(1)? == StoredSettings { glossary: "Némo", voice: "Sofia" }
+        }
+        assert stored_instructions(path)? == "" && stored_version(path)? == 3
+        // Un second démarrage ne change rien.
+        prepare_store(path)?
+        assert stored_instructions(path)? == "" && stored_version(path)? == 3
+    }
+}
+
+test "une base en version 3 où l'ancienne version a écrit des tâches clean redevient lisible" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dictee-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "t.db")
+        prepare_store(path)?
+        try {
+            let db = open_store(path)?
+            defer db.close()
+            let _ = db.exec("""
+insert into users (id, sub, email, name, created_at, last_login_at) values (1, 's1', 'anna@exemple.test', 'Anna', '', '');
+insert into settings (user_id, instructions) values (1, 'x');
+insert into tasks (id, model, mode, language, response_format, granularities, upload_sha256, params_sha256, params, status,
+duration, result, created_at) values ('fini', 'dictee-clean', 'clean', 'fr', 'json', '[]', 'ab', 'cd',
+'{"glossary":[],"instructions":"x"}', 'completed', 3.5,
+'{"text":"brut","cleaned":"propre","decision":"kept","words":[],"segments":null,"duration":3.5,"language":"fr"}', 1);
+insert into tasks (id, model, mode, language, response_format, granularities, upload_sha256, params_sha256, params, status,
+duration, created_at) values ('file', 'dictee-clean', 'clean', 'fr', 'json', '[]', 'ef', 'gh',
+'{"glossary":[],"instructions":"x"}', 'queued', 3.5, 2);
+""")?
+        } catch {
+            e => fail store_error(e),
+        }
+        prepare_store(path)?
+        provide { Store.File(path) } {
+            let open = Tasks.unfinished()?
+            assert open.len() == 1 && open[0].id == "file" && open[0].params.mode == .Raw
+            let .Some(done) = Tasks.find("fini")? else { fail StoreError {} }
+            assert done.params.mode == .Raw && done.result is .Some(kept) && kept.text == "brut"
+        }
+        assert stored_instructions(path)? == "" && stored_version(path)? == 3
+    }
+}
+
+fn stored_instructions(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    cell_text(run(path, "select instructions from settings", [])?, 0, 0)
+}
+
+fn stored_version(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    try {
+        let db = open_store(path)?
+        defer db.close()
+        first_int(db.query("pragma user_version")?) ?? 0
+    } catch {
+        e => fail store_error(e),
+    }
+}
+
 test "the digest and the ids keep the original's form" {
-    // Calculé par l'original : sha256 du JSON trié des quatre champs.
-    assert sample("t", .None, .Raw).params.digest() == "d6cca7b80f9ec5f6ded81e29830b07c004e88dc69fc7eb9ee2dfc5eabcdbbdf7"
+    // Calculé par l'original : sha256 du JSON trié des trois champs.
+    assert sample("t", .None, .Raw).params.digest() == "7b7a1edd959d73bfabcbad7d4f57e6b215ebbea921e988865aa0260c649e6e90"
     assert task_id(0, [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0])? == "trn_00000000000000000000000000"
     assert task_id(1_700_000_000_123, [255u8, 0, 1, 2, 3, 4, 5, 6, 7, 8])? == "trn_01HF7YAT3VZW0020G30G2GC1R8"
 }
@@ -148,11 +232,9 @@ test "TSK-17 et DB-06 : l'empreinte suit les réglages, des coupes vides diffèr
     let digests = Set.new<str>()
     let english = sample("t", .None, .Raw).params
     english.language = "en"
-    let guided = sample("t", .None, .Raw).params
-    guided.instructions = .Some("Court.")
     let bare = sample("t", .None, .Raw).params
     bare.glossary = []
-    for params in [base, english, sample("t", .None, .Clean).params, guided, bare] {
+    for params in [base, english, sample("t", .None, .Diarize).params, bare] {
         let digest = params.digest()
         assert digest.len() == 64 && digests.insert(digest)
     }
@@ -169,8 +251,8 @@ test "TSK-17 et DB-06 : l'empreinte suit les réglages, des coupes vides diffèr
             assert found.cuts is .Some(kept) && kept.is_empty()
 
             let anna = Accounts.upsert_user("s1", "anna@exemple.test", "Anna")?
-            Accounts.save_settings(anna, .Some("a"), .None, .Some("Sofia"))?
-            Accounts.save_settings(anna, .None, .None, .Some(""))?
+            Accounts.save_settings(anna, .Some("a"), .Some("Sofia"))?
+            Accounts.save_settings(anna, .None, .Some(""))?
             assert Accounts.settings_of(anna)? == StoredSettings { glossary: "a" }
         }
     }

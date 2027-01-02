@@ -1,0 +1,264 @@
+/// La dictée en direct intégrée : TinyASR (bibliothèque `ears`) dans le processus. Une session ramène le son du client
+/// à 16 kHz et le calcule par parts de 0,2 s au plus, en lisant toujours son entrée d'abord. Rien n'est journalisé ici.
+namespace dictee
+
+/// Le son en attente de calcul, en secondes, au-delà duquel celui du client est refusé.
+const WAITING_MOST_S: u64 = 120
+
+/// Ce qu'une oreille garde d'une prise de parole.
+pub struct Hearing {
+    /// Le fichier de `LiveModels` qui écoute.
+    pub model: u64
+    /// L'écoute de TinyASR, absente d'une fausse oreille.
+    pub voice: Option<ears.voice.Voice>
+    /// Les mots stables depuis le début de la prise.
+    pub text: str
+}
+
+/// Ce qui entend la parole d'une session. Les tests en donnent un faux.
+pub shareable service Ear {
+    /// Une nouvelle prise de parole, ou `None` quand aucun modèle ne connaît la langue.
+    fn open(language: str) -> Option<Hearing>;
+    /// Ajoute du son à 16 kHz et rend tous les mots stables depuis le début de la prise.
+    fn hear(mut h: Hearing, x: [f32]) -> str;
+    /// Termine la prise et rend son texte entier.
+    fn end(mut h: Hearing) -> str;
+}
+
+/// La langue cherchée dans les modèles : le français quand aucune n'est imposée.
+priv fn wanted_language(language: str) -> str {
+    if language.is_empty() || std.text.eq_ignore_ascii_case(language, "auto") { "fr" } else { language.clone() }
+}
+
+/// TinyASR : le premier fichier qui connaît la langue demandée, chaque calcul sur `threads` fils au plus.
+priv layer VoiceEar(models: LiveModels, threads: u64): Ear needs { std.tasks.Tasks, std.sys.Clock } {
+    fn open(language: str) -> Option<Hearing> {
+        let code = wanted_language(language)
+        for i in 0..models.all.len() {
+            if ears.voice.language_of(models.all[i], code) is .Some(found) {
+                let voice = ears.voice.Voice.new(models.all[i], found)
+                return .Some(Hearing { model: i, voice: .Some(move voice), text: "" })
+            }
+        }
+        .None
+    }
+
+    fn hear(mut h: Hearing, x: [f32]) -> str {
+        if std.mem.take(mut h.voice) is .Some(found) {
+            let voice = found
+            // La bibliothèque découpe ses calculs sur les fils de `Tasks` : ils sont bornés ici, où elle calcule.
+            provide { ears.par.Few(threads) } {
+                let _ = voice.hear(models.all[h.model], x)
+            }
+            h.text = voice.words()
+            h.voice = .Some(move voice)
+        }
+        h.text.clone()
+    }
+
+    fn end(mut h: Hearing) -> str {
+        if std.mem.take(mut h.voice) is .Some(found) {
+            let voice = found
+            provide { ears.par.Few(threads) } {
+                let _ = voice.end(models.all[h.model])
+            }
+            h.text = voice.words()
+        }
+        h.text.clone()
+    }
+}
+
+/// Le rôle `LiveTranscriber` joué dans le processus, au plus `max_sessions` sessions à la fois, chacune sur `threads`
+/// fils au plus. La session garde le découpage au client (`server_vad` faux) et accepte plusieurs validations.
+layer BloodLive(models: LiveModels, max_sessions: u64, threads: u64): LiveTranscriber
+    needs { std.tasks.Tasks, std.sys.Clock } {
+    let open: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn server_vad() -> bool {
+        false
+    }
+
+    fn many_commits() -> bool {
+        true
+    }
+
+    fn session(options: LiveOptions, input: std.sync.Channel<LiveIn>, output: std.sync.Channel<LiveOut>) {
+        provide { VoiceEar(models, threads) } { hold_session(open, max_sessions, options, input, output) }
+    }
+}
+
+/// Prend une des `max_sessions` places de `open`, mène la session, rend la place et ferme `output`.
+priv fn hold_session(
+    open: std.sync.Atomic<u64>,
+    max_sessions: u64,
+    options: LiveOptions,
+    input: std.sync.Channel<LiveIn>,
+    output: std.sync.Channel<LiveOut>,
+) needs { Ear } {
+    if open.fetch_add(1, .AcqRel) >= max_sessions {
+        let _ = output.send(.Failed(.Overloaded))
+    } else {
+        listen(options, input, output)
+    }
+    let _ = open.fetch_sub(1, .AcqRel)
+    std.sync.Channel.close(output)
+}
+
+/// Ce qui attend son calcul, dans l'ordre reçu.
+enum Waiting {
+    Sound(Vec<u8>),
+    Commit,
+    Clear,
+}
+
+/// L'état d'une session.
+struct Dictation {
+    language: str
+    rate: u64
+    resampler: Resampler
+    waiting: Vec<Waiting> = []
+    /// Les octets de son en attente, et ceux déjà calculés du premier élément.
+    bytes: u64 = 0
+    used: u64 = 0
+    /// La prise de parole en cours, et le nombre de ses mots partis en `Partial`.
+    hearing: Option<Hearing> = .None
+    sent: u64 = 0
+}
+
+/// Mène la session jusqu'à la fermeture de l'entrée, l'annulation ou un échec. À chaque tour, toute l'entrée est lue,
+/// puis une part de son, une validation ou un vidage est traité.
+priv fn listen(options: LiveOptions, input: std.sync.Channel<LiveIn>, output: std.sync.Channel<LiveOut>)
+    needs { Ear } {
+    let rate = std.num.max(options.sample_rate, 5u64)
+    let d = Dictation { language: options.language.clone(), rate, resampler: resampler_new(rate) }
+    d.hearing = Ear.open(d.language)
+    if d.hearing is .None {
+        let _ = output.send(.Failed(.Failed))
+        return
+    }
+    if !output.send(.Opened).is_ok() { return }
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        loop {
+            let next = input.try_recv()
+            if next is .Err(.Closed) { return }
+            let .Ok(message) = move next else { break }
+            if !take(mut d, move message, output) { return }
+        }
+        if d.waiting.is_empty() {
+            // Rien à calculer : la session attend ici. Une tâche annulée reçoit la fermeture.
+            let .Ok(message) = move try input.recv() else { return }
+            if !take(mut d, move message, output) { return }
+        } else if !step(mut d, output) {
+            return
+        }
+    }
+}
+
+/// Range un message de la route. Rend faux quand plus personne ne lit la sortie.
+priv fn take(mut d: Dictation, move message: LiveIn, output: std.sync.Channel<LiveOut>) -> bool {
+    match move message {
+        .Audio(pcm) => {
+            if d.bytes + pcm.len() > WAITING_MOST_S * 2 * d.rate { return output.send(.Overloaded).is_ok() }
+            d.bytes += pcm.len()
+            if !pcm.is_empty() { d.waiting.push(.Sound(move pcm)) }
+        },
+        .Commit => d.waiting.push(.Commit),
+        .Clear => {
+            // Le son de la prise vidée qui attend encore ne sera pas calculé.
+            while !d.waiting.is_empty() && d.waiting[d.waiting.len() - 1] is .Sound(_) {
+                if (d.waiting.pop() ?? .Commit) is .Sound(pcm) {
+                    // Le premier élément a pu être calculé en partie, ce qui est déjà décompté.
+                    let done: u64 = if d.waiting.is_empty() { d.used } else { 0 }
+                    if d.waiting.is_empty() { d.used = 0 }
+                    d.bytes -= pcm.len() - done
+                }
+            }
+            d.waiting.push(.Clear)
+        },
+    }
+    true
+}
+
+/// Traite le premier élément en attente, ou ses 0,2 s de son suivantes. Rend faux quand la session doit s'arrêter.
+priv fn step(mut d: Dictation, output: std.sync.Channel<LiveOut>) -> bool needs { Ear } {
+    if d.waiting[0] is .Sound(pcm) {
+        let end = std.num.min(d.used + 2 * (d.rate / 5), pcm.len())
+        let x = resampler_push(mut d.resampler, pcm[d.used..end])
+        d.bytes -= end - d.used
+        d.used = end
+        if end == pcm.len() {
+            d.waiting.drop_front(1)
+            d.used = 0
+        }
+        return hear_sound(mut d, x.view_of(), output)
+    }
+    let next: Waiting = if d.waiting[0] is .Clear { .Clear } else { .Commit }
+    d.waiting.drop_front(1)
+    let tail = resampler_finish(mut d.resampler)
+    if next is .Clear {
+        d.hearing = .None
+        d.sent = 0
+        return output.send(.Cleared).is_ok()
+    }
+    // Les derniers échantillons du rééchantillonnage appartiennent à la prise validée ; `Final` porte leurs mots.
+    if !tail.is_empty() {
+        if !opened(mut d, output) { return false }
+        let _ = heard_by(mut d, tail.view_of())
+    }
+    let text: str = match move std.mem.take(mut d.hearing) {
+        .Some(found) => {
+            let h = move found
+            Ear.end(mut h)
+        },
+        .None => "",
+    }
+    d.sent = 0
+    output.send(.Final(text)).is_ok() && output.send(.Committed).is_ok()
+}
+
+/// Ouvre la prise de parole suivante quand il n'y en a pas.
+priv fn opened(mut d: Dictation, output: std.sync.Channel<LiveOut>) -> bool needs { Ear } {
+    if d.hearing is .None { d.hearing = Ear.open(d.language) }
+    if d.hearing is .Some(_) { return true }
+    let _ = output.send(.Failed(.Failed))
+    false
+}
+
+/// Donne du son à la prise en cours et rend ses mots stables.
+priv fn heard_by(mut d: Dictation, x: [f32]) -> str needs { Ear } {
+    let .Some(found) = move std.mem.take(mut d.hearing) else { return "" }
+    let h = move found
+    let stable = Ear.hear(mut h, x)
+    d.hearing = .Some(move h)
+    stable
+}
+
+/// Vrai si `word` porte au moins une lettre ou un chiffre.
+priv fn is_word(word: str) -> bool {
+    for c: u32 in word.chars() {
+        if std.text.is_alphanumeric(std.text.Char(c)) { return true }
+    }
+    false
+}
+
+/// Donne du son à l'oreille et envoie en `Partial` les mots stables qui ne sont pas encore partis.
+priv fn hear_sound(mut d: Dictation, x: [f32], output: std.sync.Channel<LiveOut>) -> bool needs { Ear } {
+    if x.is_empty() { return true }
+    if !opened(mut d, output) { return false }
+    let stable = heard_by(mut d, x)
+    // Les mots partis se comptent : leur graphie peut encore changer (casse, virgule, points d'une pause), ce que
+    // `Final` corrige. Un signe seul n'est pas un mot.
+    let words: Vec<str> = []
+    for word in py_split(stable) {
+        if is_word(word) { words.push(word.clone()) }
+    }
+    if words.len() <= d.sent { return true }
+    let delta = ""
+    for i in d.sent..words.len() {
+        if i > 0 { delta.push(" ") }
+        delta.push(words[i])
+    }
+    d.sent = words.len()
+    output.send(.Partial(delta)).is_ok()
+}

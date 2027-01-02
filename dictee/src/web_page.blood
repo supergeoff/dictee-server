@@ -30,7 +30,6 @@ pub struct Index {
     /// La clé qui vient d'être créée, montrée cette seule fois.
     pub new_key: Option<str>
     pub glossary: str
-    pub instructions: str
     pub voices: Vec<str>
     pub current_voice: str
     pub saved: bool
@@ -59,7 +58,6 @@ pub fn index_page(page: Index) -> str {
     }
     let keys = keys_card(page)
     let glossary = page.glossary.clone()
-    let instructions = page.instructions.clone()
     let voices = voices_card(page)
     document(html"""
 <header class="page-header page-header-center">
@@ -80,24 +78,6 @@ $keys
     <textarea class="input input-mono" name="glossary" rows="10" maxlength="20000" aria-label="Glossaire">$glossary</textarea>
     <div class="actions"><button class="button button-primary" type="submit">Enregistrer le glossaire</button></div>
   </form>
-</section>
-
-<section class="card">
-  <div class="card-header"><div>
-    <h2 class="card-title" id="consignes">Consignes de reformulation</h2>
-    <p class="card-description">Ces consignes guident la reformulation d'une dictée. Tant que vous n'y touchez pas, ce sont les consignes par défaut, affichées ici.</p>
-  </div></div>
-  <div class="stack">
-    <form class="form-grid" method="post" action="/settings">
-      $token
-      <textarea class="input input-mono" name="instructions" rows="12" maxlength="20000" aria-label="Consignes de reformulation">$instructions</textarea>
-      <div class="actions"><button class="button button-primary" type="submit">Enregistrer les consignes</button></div>
-    </form>
-    <form method="post" action="/settings/reset-instructions">
-      $token
-      <div class="actions"><button class="button button-secondary" type="submit">Revenir aux consignes par défaut</button></div>
-    </form>
-  </div>
 </section>
 
 $voices

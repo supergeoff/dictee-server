@@ -21,8 +21,6 @@ const LONG_SECONDS: f64 = 660.0
 
 pub struct RunState {
     pub key: str
-    pub engine: str = "crispasr"
-    pub engine_container: str
     pub dictee: str
     /// Les services relevés, puis les relevés de mémoire lus : service, instant et octets.
     pub services: Vec<str> = []

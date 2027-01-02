@@ -1,12 +1,12 @@
 /// Le modèle des envois identiques : la règle, pas le code. Il est exploré en entier, puis cassé à dessein.
 ///
 /// Les propriétaires sont `0`, le propriétaire inconnu, puis `1` et `2`. Un réglage vaut `0` (texte brut) ou `1`
-/// (reformulation), et seul le second peut finir en repli du LLM. Tous les envois portent le même audio. Une recherche
+/// (avec glossaire). Tous les envois portent le même audio. Une recherche
 /// porte sur le couple `who`, soit `propriétaire * 2 + réglage`. `newest` est la tâche créée la dernière.
 namespace dictee
 
 @derive(Eq, Hash, Copy)
-enum ImStatus { Absent, Queued, Running, Done, Fallback, Failed, Cancelled, Expired }
+enum ImStatus { Absent, Queued, Running, Done, Failed, Cancelled, Expired }
 
 @derive(Eq, Hash, Copy)
 struct ImTask { status: ImStatus, owner: u8, setting: u8 }
@@ -20,12 +20,12 @@ struct ImState { t0: ImTask, t1: ImTask, s0: ImSend, s1: ImSend, newest: u8 }
 
 @derive(Eq, Hash, Copy)
 enum ImAct {
-    Search(u8, u8), Create(u8), Make(u8), Start(u8), Finish(u8), Fall(u8), Fail(u8), Cancel(u8), Expire(u8),
+    Search(u8, u8), Create(u8), Make(u8), Start(u8), Finish(u8), Fail(u8), Cancel(u8), Expire(u8),
 }
 
 /// Les variantes fautives de la recherche.
 @derive(Eq, Copy)
-enum ImBug { None, AnyOwner, UnknownMatchesAll, IgnoreSetting, JoinFailed, JoinCancelled, JoinExpired, JoinFallback, Oldest }
+enum ImBug { None, AnyOwner, UnknownMatchesAll, IgnoreSetting, JoinFailed, JoinCancelled, JoinExpired, Oldest }
 
 @derive(Copy)
 struct ImModel {
@@ -52,7 +52,7 @@ fn im_task(s: ImState, k: u8) -> ImTask { if k == 0 { s.t0 } else { s.t1 } }
 /// Les propriétaires du modèle, dans l'ordre : le premier compte, l'inconnu, le second compte.
 fn im_owner(n: u8) -> u8 { if n == 0 { 1 } else if n == 1 { 0 } else { 2 } }
 
-/// Les réglages du modèle : le seul réglage d'un modèle à un est la reformulation.
+/// Les réglages du modèle : le seul réglage d'un modèle à un est le glossaire.
 fn im_setting(m: ImModel, n: u8) -> u8 { if m.settings == 1 { 1 } else { n } }
 
 fn im_whos(m: ImModel, mut out: Vec<u8>) {
@@ -72,7 +72,6 @@ fn im_matches(m: ImModel, t: ImTask, who: u8) -> bool {
         || (m.bug == .JoinFailed && t.status == .Failed)
         || (m.bug == .JoinCancelled && t.status == .Cancelled)
         || (m.bug == .JoinExpired && t.status == .Expired)
-        || (m.bug == .JoinFallback && t.status == .Fallback)
     same && setting && state
 }
 
@@ -116,16 +115,15 @@ fn im_next(m: ImModel, s: ImState, a: ImAct) -> Option<ImState> {
             let _ = im_add(mut n, who)
             return .Some(n)
         },
-        .Start(k) | .Finish(k) | .Fall(k) | .Fail(k) | .Cancel(k) | .Expire(k) => {
+        .Start(k) | .Finish(k) | .Fail(k) | .Cancel(k) | .Expire(k) => {
             let t = im_task(s, k)
             let live = t.status == .Queued || t.status == .Running
             let to: ImStatus = match a {
                 .Start(_) => if t.status == .Queued { .Running } else { return .None },
                 .Finish(_) => if t.status == .Running { .Done } else { return .None },
-                .Fall(_) => if t.status == .Running && t.setting == 1 { .Fallback } else { return .None },
                 .Fail(_) => if t.status == .Running { .Failed } else { return .None },
                 .Cancel(_) => if live { .Cancelled } else { return .None },
-                _ => if t.status == .Done || t.status == .Fallback { .Expired } else { return .None },
+                _ => if t.status == .Done { .Expired } else { return .None },
             }
             let task = ImTask { status: to, owner: t.owner, setting: t.setting }
             if k == 0 { n.t0 = task } else { n.t1 = task }
@@ -148,7 +146,7 @@ fn im_acts(m: ImModel, s: ImState, mut out: Vec<ImAct>) {
         if im_next(m, s, .Make(who)) is .Some(_) { out.push(.Make(who)) }
     }
     for k in [0u8, 1u8] {
-        for a in [ImAct.Start(k), .Finish(k), .Fall(k), .Fail(k), .Cancel(k), .Expire(k)] {
+        for a in [ImAct.Start(k), .Finish(k), .Fail(k), .Cancel(k), .Expire(k)] {
             if im_next(m, s, a) is .Some(_) { out.push(a) }
         }
     }
@@ -175,7 +173,6 @@ impl verify.Model<ImState, ImAct> for ImModel {
             if t.status == .Failed { im_broke(mut broken, "rejoignable", "echouee") }
             if t.status == .Cancelled { im_broke(mut broken, "rejoignable", "annulee") }
             if t.status == .Expired { im_broke(mut broken, "rejoignable", "expiree") }
-            if t.status == .Fallback { im_broke(mut broken, "rejoignable", "repli") }
             let other = im_task(s, 1 - k)
             if k != s.newest && other.owner == who / 2 && other.setting == who % 2 && im_live(other.status) {
                 im_broke(mut broken, "recente", "ancienne")
@@ -191,7 +188,6 @@ fn im_name(a: ImAct) -> str {
         .Make(who) => "tache-$who",
         .Start(k) => "part-$k",
         .Finish(k) => "finit-$k",
-        .Fall(k) => "repli-$k",
         .Fail(k) => "echoue-$k",
         .Cancel(k) => "annule-$k",
         .Expire(k) => "expire-$k",
@@ -210,7 +206,7 @@ fn im_proof(m: ImModel) -> verify.Proof<ImAct> {
 test "le modèle des envois identiques est prouvé avec deux comptes, l'inconnu et deux réglages" {
     match im_proof(ImModel { bug: .None }) {
         verify.Proof.Proved { stats: .Graph { states, edges, depth, .. } } => {
-            assert states == 3715 && edges == 8328 && depth == 10
+            assert states == 3217 && edges == 6792 && depth == 10
         },
         _ => assert false,
     }
@@ -229,7 +225,6 @@ test "chaque règle des envois identiques a une variante fautive détectée" {
         im_broken(.JoinFailed, "une tâche échouée est rejointe", "rejoignable", "echouee"),
         im_broken(.JoinCancelled, "une tâche annulée est rejointe", "rejoignable", "annulee"),
         im_broken(.JoinExpired, "une tâche expirée est rejointe", "rejoignable", "expiree"),
-        im_broken(.JoinFallback, "un repli du LLM est rejoint", "rejoignable", "repli"),
         im_broken(.Oldest, "la plus ancienne est rendue", "recente", "ancienne"),
     ])
 }

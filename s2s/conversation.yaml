@@ -12,9 +12,9 @@ blocks:
     kind: stt
     backend: openai
     settings:
-      openai_stt_base_url: http://crispasr:8080/v1
-      openai_stt_api_key: {env: CRISPASR_API_KEY}
-      openai_stt_model: fluid-speech-pro
+      openai_stt_base_url: http://dictee:8000/v1
+      openai_stt_api_key: {env: DICTEE_API_KEY}
+      openai_stt_model: dictee
       openai_stt_language: fr
       openai_stt_max_window_s: 6
   llm:

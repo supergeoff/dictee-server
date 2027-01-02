@@ -1,0 +1,85 @@
+namespace dictee
+
+/// Le PCM16 petit-boutiste d'une sinusoïde de `hz` et d'amplitude 0,5, `n` échantillons à `rate`.
+fn tone(hz: f64, rate: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n {
+        let v = (16384.0 * (2.0 * std.f64.PI * hz * i.to_f64() / rate.to_f64()).sin()).to_i32()
+        let bits = (if v < 0 { v + 65536 } else { v }).to_u64()
+        out.push((bits & 255).to_u8())
+        out.push((bits >> 8).to_u8())
+    }
+    out
+}
+
+/// Toute la sortie, le son donné par blocs de `block` échantillons.
+fn resampled(mut r: Resampler, pcm: [u8], block: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let at: u64 = 0
+    while at < pcm.len() {
+        let end = std.num.min(at + 2 * block, pcm.len())
+        for v in resampler_push(mut r, pcm[at..end]) { out.push(v) }
+        at = end
+    }
+    for v in resampler_finish(mut r) { out.push(v) }
+    out
+}
+
+/// La valeur efficace du milieu du son, loin des bords, rapportée à celle d'une sinusoïde d'amplitude 0,5.
+fn level(x: [f32]) -> f64 {
+    let sum = 0.0
+    for i in 400..x.len() - 400 { sum += x[i].to_f64() * x[i].to_f64() }
+    (2.0 * sum / (x.len() - 800).to_f64()).sqrt() / 0.5
+}
+
+test "à 16 kHz, la sortie est l'entrée divisée par 32768" {
+    let r = resampler_new(16000)
+    let out = resampler_push(mut r, [0u8, 64, 0, 192, 1, 0, 255, 127, 0, 128])
+    assert out == [0.5f32, -0.5, 1.0 / 32768.0, 32767.0 / 32768.0, -1.0]
+    assert resampler_finish(mut r).len() == 0
+}
+
+test "à 24 kHz, 1 kHz passe et 10 kHz est coupé" {
+    let r = resampler_new(24000)
+    let low = resampled(mut r, tone(1000.0, 24000, 24000).view_of(), 24000)
+    assert (level(low.view_of()) - 1.0).abs() < 0.02
+    let high = resampled(mut r, tone(10000.0, 24000, 24000).view_of(), 24000)
+    assert level(high.view_of()) < 0.02
+}
+
+test "d'un coup ou par blocs de 7 échantillons, la sortie est la même" {
+    for rate in [8000u64, 24000, 44100, 96000] {
+        let pcm = tone(440.0, rate, rate)
+        let r = resampler_new(rate)
+        let whole = resampled(mut r, pcm.view_of(), rate)
+        // Le même rééchantillonneur, remis à neuf par `finish`.
+        let pieces = resampled(mut r, pcm.view_of(), 7)
+        assert whole.len() == 16000 && whole == pieces
+    }
+}
+
+test "la sortie dure autant que l'entrée, à un échantillon près" {
+    for rate in [8000u64, 24000, 44100, 48000, 8001, 95999] {
+        let r = resampler_new(rate)
+        for n in [1u64, 999, 12345] {
+            let out = resampled(mut r, tone(300.0, rate, n).view_of(), 480)
+            let want = n.to_f64() * 16000.0 / rate.to_f64()
+            assert (out.len().to_f64() - want).abs() <= 1.0
+        }
+    }
+}
+
+test "un envoi vide et un octet impair en trop ne changent rien" {
+    for rate in [16000u64, 24000] {
+        let r = resampler_new(rate)
+        assert resampler_push(mut r, []).len() == 0
+        let pcm = tone(440.0, rate, 960)
+        let odd = pcm.clone()
+        odd.push(7u8)
+        let plain = resampled(mut r, pcm.view_of(), 960)
+        let out = resampler_push(mut r, odd.view_of())
+        assert resampler_push(mut r, []).len() == 0
+        for v in resampler_finish(mut r) { out.push(v) }
+        assert out == plain
+    }
+}

@@ -72,8 +72,8 @@ linear struct Peer {
 fn test_settings(db: str) -> Settings fails { BadSettings } {
     let env = Map.new<str, str>()
     for name in [
-        "LITELLM_URL", "LITELLM_API_KEY", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "PUBLIC_URL",
-        "SESSION_SECRET", "CRISPASR_API_KEY",
+        "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "PUBLIC_URL",
+        "SESSION_SECRET",
     ] { env.insert(name.clone(), "x") }
     env.insert("OPENWEBUI_SERVICE_KEY", "service")
     env.insert("DB_PATH", db.clone())
@@ -210,7 +210,7 @@ test "le moteur reçoit les réglages, les termes sans doublon et l'audio ; le j
         defer std.sync.Channel.release(move log)
         provide { Store.File(db), ScriptedLive(log, false, true, "normal"), std.sys.Stdio.Capture } {
             let user = Accounts.upsert_user("s", "anna@exemple.test", "Anna")?
-            Accounts.save_settings(user, .Some("Nemotron\nTarvel (souvent entendu : tarvél)"), .None, .None)?
+            Accounts.save_settings(user, .Some("Nemotron\nTarvel (souvent entendu : tarvél)"), .None)?
             let key = Accounts.create_key(user, "banc")?
             let settings = test_settings(db)?
         let app = App.new(settings, "/tmp")

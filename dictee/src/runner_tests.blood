@@ -23,6 +23,8 @@ struct RnScript {
     ready_calls: u64 = 0
     calls: u64 = 0
     delay_ms: u64 = 0
+    /// Le départ de la dernière réunion.
+    meeting_started: u64 = 0
     held: bool = false
     /// Les appels de ce rang et au-delà sont seuls retenus.
     held_from: u64 = 0
@@ -51,7 +53,7 @@ fn rn_free(move script: std.sync.Mutex<RnScript>) {
 }
 
 /// Un faux moteur de fichiers qui répond selon son script.
-layer RnFake: FileTranscriber, RnControl needs { std.tasks.Tasks } {
+layer RnFake: FileTranscriber, RnControl needs { std.sys.Clock, std.tasks.Tasks } {
     let script: std.sync.Mutex<RnScript> = std.sync.Mutex.new(RnScript { answers: ["a"], ready: [true] })
     defer rn_free(move script)
 
@@ -64,11 +66,14 @@ layer RnFake: FileTranscriber, RnControl needs { std.tasks.Tasks } {
     }
 
     fn transcribe_speakers(path: str, language: str) -> Final fails { EngineError } {
+        let now = std.sys.Clock.now()
+        script.with { mut s => s.meeting_started = now }
         rn_answer(script)?
     }
 
-    fn speakers_progress(elapsed: f64, duration: f64) -> f64 {
-        (elapsed * 100.0).min(duration * 0.95)
+    fn speakers_progress(path: str, duration: f64) -> f64 {
+        let started = script.with { mut s => s.meeting_started }
+        ((std.sys.Clock.now() - started).to_f64() / 1e7).min(duration * 0.95)
     }
 
     fn ready() -> bool {
@@ -120,10 +125,9 @@ bundle RnHost = {
 fn rn_settings(folder: str) -> Settings fails { BadSettings } {
     let env = Map.new<str, str>()
     for name in [
-        "LITELLM_API_KEY", "OPENWEBUI_SERVICE_KEY", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "PUBLIC_URL",
-        "SESSION_SECRET", "CRISPASR_API_KEY",
+        "OPENWEBUI_SERVICE_KEY", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "PUBLIC_URL",
+        "SESSION_SECRET",
     ] { env.insert(name.clone(), "x") }
-    env.insert("LITELLM_URL", "http://127.0.0.1:1")
     env.insert("LONG_AUDIO_SECONDS", "10")
     env.insert("DB_PATH", std.path.join(folder, "d.db"))
     read_settings(env)?
@@ -147,7 +151,7 @@ fn rn_task(r: Runner, id: str, seconds: f64, mode: Mode = .Raw, created: i64 = 1
     let _ = try std.sys.Fs.write(task_audio(r.settings, id), wav)
     let task = Tasks.create(NewTask {
         id: id.clone(), owner: .Some(1), model: "dictee",
-        params: TaskParams { language: "fr", mode, glossary: [], instructions: .None },
+        params: TaskParams { language: "fr", mode, glossary: [] },
         response_format: "json", granularities: [], upload_sha256: "ab", duration: seconds,
     }, created)?
     if seconds > 40.0 { Tasks.set_cuts(id, [30.0])? }
@@ -617,40 +621,6 @@ test "EXE-02 et EXE-13 : l'avancement d'une réunion monte, ne recule pas et sur
     }
 }
 
-test "une tâche reformulée sans LLM garde le texte brut" {
-    provide { RnHost } {
-        let dir = std.r#test.TempDir.with_prefix("dictee-runner")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let settings = rn_prepare(dir.path())?
-        provide { Store.File(settings.db_path), RnFake } {
-            RnControl.says(["un deux trois quatre"])
-            let r = Runner.new(settings, rn_tuning())
-            defer r.close()
-            scope {
-                let serving = fork { r.serve() }
-                let body: Option<()> = try {
-                    r.submit(rn_task(r, "c1", 3.0, .Clean)?, .None)
-                    assert rn_end(r, "c1") == "completed:-"
-                    let found = Tasks.find("c1")?
-                    let .Some(done) = found else {
-                    assert false
-                    return
-                }
-                    let .Some(result) = done.result else {
-                    assert false
-                    return
-                }
-                    assert result.decision == .Some("llm_failed") && result.cleaned == .Some("un deux trois quatre")
-                    assert result.language == "fr"
-                }
-                assert body is .Some(_)
-                r.stop()
-                std.tasks.Task.cancel(move serving)
-            }
-        }
-    }
-}
-
 test "EXE-12 : le ménage efface les tâches expirées et les vieux dossiers orphelins, à sa période" {
     provide { RnHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-runner")?
@@ -690,14 +660,14 @@ test "EXE-12 : le ménage efface les tâches expirées et les vieux dossiers orp
 test "la ligne de journal d'une tâche ne porte aucun texte" {
     let task = Task {
         id: "trn_x", owner: .None, model: "dictee",
-        params: TaskParams { language: "fr", mode: .Clean, glossary: [], instructions: .None },
+        params: TaskParams { language: "fr", mode: .Diarize, glossary: [] },
         response_format: "json", granularities: [], upload_sha256: "ab", status: .Failed,
         error_code: .Some("upstream_error"), error_message: .Some("secret"), duration: 65.0, progress: 0.0,
         cuts: .None, result: .None, attempts: 2, created_at: 1, started_at: .None, completed_at: .None,
         expires_at: .None,
     }
-    assert task_line(task, RunStats {}) == "task=trn_x user=default mode=clean audio_s=65.0 chunks=- starts=2 retries=0 engine_ms=0 llm_ms=- status=failed error=upstream_error"
-    assert task_line(task, RunStats { chunks: .Some(2), retries: 1, engine_ms: 1200, llm_ms: .Some(300) }).contains("chunks=2 starts=2 retries=1 engine_ms=1200 llm_ms=300")
+    assert task_line(task, RunStats {}) == "task=trn_x user=default mode=diarize audio_s=65.0 chunks=- starts=2 retries=0 engine_ms=0 status=failed error=upstream_error"
+    assert task_line(task, RunStats { chunks: .Some(2), retries: 1, engine_ms: 1200 }).contains("chunks=2 starts=2 retries=1 engine_ms=1200")
 }
 
 test "CSP-08 : le flux découpe le fichier et rend chaque morceau corrigé, aux instants du fichier" {

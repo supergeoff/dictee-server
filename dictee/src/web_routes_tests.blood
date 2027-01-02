@@ -23,8 +23,7 @@ fn ask_site(method: str, target: str, headers: Vec<(str, str)>, body: str) -> An
     env.insert("OIDC_CLIENT_SECRET", "secret-oidc")
     env.insert("SESSION_SECRET", SITE_SECRET.clone())
     env.insert("ADMIN_API_KEY", "cle-admin-de-test")
-    env.insert("LITELLM_URL", "http://127.0.0.1:1")
-    for name in ["LITELLM_API_KEY", "OPENWEBUI_SERVICE_KEY", "CRISPASR_API_KEY"] { env.insert(name.clone(), "cle-de-test") }
+    for name in ["OPENWEBUI_SERVICE_KEY"] { env.insert(name.clone(), "cle-de-test") }
     let read: Option<Settings> = try read_settings(env)
     let settings = read.get()?
     let app = App.new(settings, "/tmp")
@@ -69,7 +68,7 @@ test "aucun POST n'agit sans le jeton de sa propre session" {
         prepare_store(db)?
         provide {
             Store.File(db), WebCache.Memory, OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
-            Crispasr("http://127.0.0.1:1", "cle", "vad-turns"), CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            DeadFiles, DeadLive,
         } {
             // WEB-11 : les routes POST de la page sont toutes dans `targets`.
             for path in ["/", "/login", "/auth/callback", "/voice/preview", "/icon.svg", "/apple-touch-icon.png", "/fonts/Figtree-Variable.ttf", "/htmx.min.js"] {
@@ -79,7 +78,7 @@ test "aucun POST n'agit sans le jeton de sa propre session" {
             let bob = Accounts.upsert_user("sub-bob", "bob@exemple.test", "Bob")?
             let _ = Accounts.create_key(anna, "banc")?
             let mine = session_of(anna, "sub-anna", "jeton-anna")
-            let targets = ["/keys", "/keys/1/revoke", "/keys/1/delete", "/settings", "/settings/reset-instructions", "/logout"]
+            let targets = ["/keys", "/keys/1/revoke", "/keys/1/delete", "/settings", "/logout"]
             for target in targets {
                 assert page_of(target) is .Some(found) && found.1 == "POST"
                 for body in ["label=x&glossary=x", "label=x&csrf=jeton-bob", "label=x&csrf=", "label=x&csrf=jeton-ann"] {
@@ -122,7 +121,7 @@ test "les redirections ne quittent pas le site" {
         prepare_store(db)?
         provide {
             Store.File(db), WebCache.Memory, OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
-            Crispasr("http://127.0.0.1:1", "cle", "vad-turns"), CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            DeadFiles, DeadLive,
         } {
             let home = ask_site("GET", "/?next=//autre.exemple.test", [], "")?
             assert home.status == 302 && (home.header("location") ?? "") == "/login"
@@ -143,7 +142,7 @@ test "les redirections ne quittent pas le site" {
     }
 }
 
-test "WEB-14 les consignes par défaut sont rangées vides et la page les montre dans les deux cas" {
+test "la page ne propose plus de consignes, et leur remise à zéro n'existe plus" {
     provide { SiteHost } {
         let dir = std.r#test.TempDir.with_prefix("dictee-web")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -151,22 +150,13 @@ test "WEB-14 les consignes par défaut sont rangées vides et la page les montre
         prepare_store(db)?
         provide {
             Store.File(db), WebCache.Memory, OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
-            Crispasr("http://127.0.0.1:1", "cle", "vad-turns"), CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            DeadFiles, DeadLive,
         } {
             let anna = Accounts.upsert_user("sub-anna", "anna@exemple.test", "Anna")?
             let mine = session_of(anna, "sub-anna", "jeton-anna")
-            let shown = "aria-label=\"Consignes de reformulation\">You clean up raw speech-to-text transcripts."
-            for (sent, stored) in [("", ""), (DEFAULT_INSTRUCTIONS, ""), ("Court.", "Court.")] {
-                let body = "csrf=jeton-anna&instructions=${form_encode([("x", sent.clone())])[2..]}"
-                assert ask_site("POST", "/settings", form_headers(mine), body)?.status == 303
-                assert Accounts.settings_of(anna)?.instructions == stored
-                let page = std.text.from_utf8_lossy(ask_site("GET", "/", [("cookie", "session=$mine")], "")?.body)
-                if stored.is_empty() {
-                    assert page.contains(shown)
-                } else {
-                    assert page.contains("aria-label=\"Consignes de reformulation\">Court.</textarea>")
-                }
-            }
+            let page = std.text.from_utf8_lossy(ask_site("GET", "/", [("cookie", "session=$mine")], "")?.body)
+            assert page.contains("id=\"glossaire\"") && !page.contains("Consignes de reformulation")
+            assert ask_site("POST", "/settings/reset-instructions", form_headers(mine), "csrf=jeton-anna")?.status == 404
         }
     }
 }

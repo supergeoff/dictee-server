@@ -89,18 +89,18 @@ pub fn run_cpu(container: str) -> f64 needs { std.sys.Process } fails { RunFail 
     value
 }
 
-/// Attend que le CPU du moteur de transcription retombe deux relevés de suite : un contrôle qui part sur un moteur
+/// Attend que le CPU de dictee, qui transcrit, retombe deux relevés de suite : un contrôle qui part sur un dictee
 /// encore occupé mesurerait autre chose que ce qu'il dit.
 pub fn run_wait_idle(state: RunState) needs { RunWorld } fails { RunFail } {
     let started = std.sys.Clock.now()
     let calm: u64 = 0
     let last: f64 = 0.0
     while run_since(started) < 90.0 {
-        last = run_cpu(state.engine_container)?
+        last = run_cpu(state.dictee)?
         calm = if last < IDLE_CPU { calm + 1 } else { 0 }
         if calm == 2 { return }
     }
     fail RunFail {
-        message: "${state.engine} ne retombe pas sous ${fixed(IDLE_CPU, 0)} % de CPU en 90 s (dernier relevé ${fixed(last, 0)} %)",
+        message: "dictee ne retombe pas sous ${fixed(IDLE_CPU, 0)} % de CPU en 90 s (dernier relevé ${fixed(last, 0)} %)",
     }
 }

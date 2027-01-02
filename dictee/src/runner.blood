@@ -283,12 +283,8 @@ pub fn task_line(task: Task, stats: RunStats) -> str {
         .Some(n) => "$n",
         .None => "-",
     }
-    let llm: str = match stats.llm_ms {
-        .Some(n) => "$n",
-        .None => "-",
-    }
     let error: str = task.error_code ?? "-"
-    "task=${task.id} user=$user mode=${task.params.mode.name()} audio_s=${py_fixed(task.duration, 1)} chunks=$chunks starts=${task.attempts} retries=${stats.retries} engine_ms=${stats.engine_ms} llm_ms=$llm status=${task.status.name()} error=$error"
+    "task=${task.id} user=$user mode=${task.params.mode.name()} audio_s=${py_fixed(task.duration, 1)} chunks=$chunks starts=${task.attempts} retries=${stats.retries} engine_ms=${stats.engine_ms} status=${task.status.name()} error=$error"
 }
 
 /// Efface un dossier et ce qu'il contient ; un reste qui résiste est repris par le ménage.

@@ -1,0 +1,764 @@
+namespace dictee
+
+fn open_refusal(dir: str) -> str needs { std.sys.Fs, std.tasks.Tasks, ears.card.Cards } {
+    try {
+        let _ = open_file_models(dir)?
+        ""
+    } catch { BadModel { message } => message }
+}
+
+fn live_open_refusal(dir: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let _ = open_live_models(dir)?
+        ""
+    } catch { BadModel { message } => message }
+}
+
+/// Le nombre de modèles du direct ouverts, 0 quand l'un est refusé.
+fn live_count(dir: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let live = open_live_models(dir)?
+        live.all.len()
+    } catch { BadModel { .. } => 0 }
+}
+
+/// Les premiers octets d'un GGUF 3 sans tenseur, dont le seul réglage est l'architecture `arch`.
+fn gguf_of(arch: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.append_copy(std.bytes.of_str("GGUF"))
+    // version 3 sur 4 octets, zéro tenseur, un réglage
+    for (n, width) in [(3u64, 4u64), (0, 8), (1, 8)] { little(mut out, n, width) }
+    little(mut out, "general.architecture".len(), 8)
+    out.append_copy(std.bytes.of_str("general.architecture"))
+    little(mut out, 8, 4)
+    little(mut out, arch.len(), 8)
+    out.append_copy(std.bytes.of_str(arch))
+    out
+}
+
+fn little(mut out: Vec<u8>, n: u64, width: u64) {
+    for i in 0..width { out.push(((n >> (8 * i)) & 255).to_u8()) }
+}
+
+test "un modèle absent, tronqué ou d'une autre famille est refusé par son nom" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, ears.card.Cards.No } {
+        let dir = std.test.TempDir.new_in("/tmp", "models")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let folder: str = dir.path().clone()
+        assert open_refusal(folder).starts_with("asr.gguf : ")
+        std.sys.Fs.write("$folder/asr.gguf", Vec.filled<u8>(16, 0))?
+        assert open_refusal(folder).starts_with("asr.gguf : ")
+        std.sys.Fs.write("$folder/asr.gguf", gguf_of("sortformer"))?
+        assert open_refusal(folder) == "asr.gguf : ce modèle n'est pas un Cohere Transcribe"
+    }
+}
+
+test "le direct nomme le fichier qui manque" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new_in("/tmp", "models")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let folder: str = dir.path().clone()
+        assert live_open_refusal(folder).starts_with("vad.onnx.gz : ")
+    }
+}
+
+/// Avec les vrais fichiers, dans le dossier que nomme DICTEE_TEST_MODELS ; sans elle, ne fait rien.
+@tag("models")
+test "les vrais modèles s'ouvrent" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks, ears.card.Cards.No } {
+        let folder = std.sys.Env.var("DICTEE_TEST_MODELS") ?? ""
+        assert folder.is_empty() || (open_refusal(folder) == "" && live_count(folder) == 2)
+    }
+}
+
+/// Un faux `Writer` : note pour chaque appel la longueur du son, la langue et le silence de tête. À l'appel `cancel_at`,
+/// il le signale sur `reached` et attend d'être annulé.
+layer FakeWriter(calls: std.sync.Channel<(u64, str, bool)>, reached: std.sync.Channel<bool>, cancel_at: u64): Writer
+    needs { std.tasks.Tasks } {
+    fn write(sound: [f32], language: str, _threads: u64) -> str {
+        let quiet = true
+        for i in 0..std.num.min(7680, sound.len()) { if sound[i] != 0.0 { quiet = false } }
+        let lang: str = language.clone()
+        let _ = calls.try_send((sound.len(), lang, quiet))
+        let n = calls.len()
+        if n == cancel_at {
+            let _ = reached.try_send(true)
+            let _ = try std.tasks.sleep(std.time.seconds(10))
+        }
+        "mot$n fin"
+    }
+}
+
+/// Les appels notés, dans l'ordre.
+fn written_calls(calls: std.sync.Channel<(u64, str, bool)>) -> Vec<(u64, str, bool)> {
+    let out: Vec<(u64, str, bool)> = []
+    while calls.try_recv() is .Ok(call) { out.push((call.0, call.1.clone(), call.2)) }
+    out
+}
+
+/// Les images parlées et le son, constant, de `seconds` secondes de voix.
+fn voice_of(seconds: u64) -> (Vec<f32>, Vec<bool>) {
+    (Vec.filled<f32>(seconds * 16000, 0.5), Vec.filled<bool>(seconds * 25, true))
+}
+
+test "70 s de voix partent en sons de 30 s au plus, dans la langue demandée" {
+    let calls = std.sync.Channel.unbounded<(u64, str, bool)>()
+    let reached = std.sync.Channel.unbounded<bool>()
+    provide { std.tasks.PoolTasks, FakeWriter(calls, reached, 0) } {
+        let (x, speech) = voice_of(70)
+        let heard = hear_piece(x.view_of(), speech.view_of(), "fr-CA", 100.0, .Some("0"), 4)
+        assert heard is .Some(_)
+        let words = heard ?? []
+        let seen = written_calls(calls)
+        assert seen.len() >= 3 && words.len() == 2 * seen.len()
+        let total: u64 = 0
+        for call in seen {
+            assert call.0 <= 480_000 && call.1 == "fr-CA" && call.2
+            total += call.0 - 7680
+        }
+        assert total == x.len()
+        assert words[0].text == "mot1" && words[0].start == 100.0 && words[words.len() - 1].end == 170.0
+        for i in 1..words.len() { assert words[i].start >= words[i - 1].end }
+        assert (words[0].speaker ?? "") == "0"
+    }
+    std.sync.Channel.release(move calls)
+    std.sync.Channel.release(move reached)
+}
+
+test "un son plus court que ses images parlées reste dans ses bornes" {
+    let calls = std.sync.Channel.unbounded<(u64, str, bool)>()
+    let reached = std.sync.Channel.unbounded<bool>()
+    provide { std.tasks.PoolTasks, FakeWriter(calls, reached, 0) } {
+        let x = Vec.filled<f32>(1000, 0.5)
+        let speech = Vec.filled<bool>(2, true)
+        assert hear_piece(x.view_of(), speech.view_of(), "auto", 0.0, .None, 4) is .Some(_)
+        assert written_calls(calls)[0].0 == 8680
+    }
+    std.sync.Channel.release(move calls)
+    std.sync.Channel.release(move reached)
+}
+
+test "un morceau sans voix n'appelle jamais le Writer" {
+    let calls = std.sync.Channel.unbounded<(u64, str, bool)>()
+    let reached = std.sync.Channel.unbounded<bool>()
+    provide { std.tasks.PoolTasks, FakeWriter(calls, reached, 0) } {
+        let x = Vec.filled<f32>(160_000, 0.0)
+        let speech = Vec.filled<bool>(250, false)
+        let heard = hear_piece(x.view_of(), speech.view_of(), "fr", 0.0, .None, 4)
+        assert heard is .Some(_)
+        let words = heard ?? []
+        assert words.len() == 0 && calls.len() == 0
+    }
+    std.sync.Channel.release(move calls)
+    std.sync.Channel.release(move reached)
+}
+
+test "un appelant annulé n'obtient rien, et la partie en cours est la dernière" {
+    // Annulé à la première partie, puis à la dernière.
+    for cancel_at in [1u64, 3] {
+        let calls = std.sync.Channel.unbounded<(u64, str, bool)>()
+        let reached = std.sync.Channel.unbounded<bool>()
+        let gave_nothing = std.sync.Channel.unbounded<bool>()
+        provide { std.tasks.PoolTasks, FakeWriter(calls, reached, cancel_at) } {
+            let (x, speech) = voice_of(70)
+            // Le second bras gagne dès que la partie `cancel_at` est en cours, et annule alors le premier.
+            race {
+                {
+                    let heard = hear_piece(x.view_of(), speech.view_of(), "fr", 0.0, .None, 4)
+                    let _ = gave_nothing.try_send(heard is .None)
+                },
+                { let _ = try reached.recv() },
+            }
+        }
+        assert gave_nothing.try_recv() is .Ok(true)
+        assert calls.len() == cancel_at
+        std.sync.Channel.release(move calls)
+        std.sync.Channel.release(move reached)
+        std.sync.Channel.release(move gave_nothing)
+    }
+}
+
+test "la langue donnée à Cohere est sans région, et vide pour auto" {
+    assert cohere_language("fr") == "fr"
+    assert cohere_language("pt-BR") == "pt"
+    assert cohere_language("EN_us") == "en"
+    assert cohere_language("auto") == ""
+    assert cohere_language("") == ""
+}
+
+test "un morceau lit le PCM d'un WAV, et refuse ce qui n'en est pas un" {
+    let wav = wav_header(4)
+    wav.append_copy([0u8, 64, 0, 192])
+    assert samples_of(wav.view_of()) is .Some(_)
+    assert (samples_of(wav.view_of()) ?? []) == [0.5f32, -0.5]
+    assert samples_of(b"pas un WAV du tout") is .None
+    assert samples_of([]) is .None
+}
+
+fn who_refusal(dir: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let _ = open_who(dir)?
+        ""
+    } catch { BadModel { message } => message }
+}
+
+fn vad_refusal(dir: str) -> str needs { std.sys.Fs } {
+    try {
+        let _ = open_vad(dir)?
+        ""
+    } catch { BadModel { message } => message }
+}
+
+fn live_file_refusal(dir: str, name: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let _ = open_live_model(dir, name, [])?
+        ""
+    } catch { BadModel { message } => message }
+}
+
+test "des octets quelconques sont refusés par le nom du fichier, sans arrêt du programme" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new_in("/tmp", "models")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let folder: str = dir.path().clone()
+        let junk: Vec<u8> = []
+        for i in 0..4096u64 { junk.push(((i * 131 + 7) % 251).to_u8()) }
+        for bytes in [junk.clone(), std.compress.gzip.compress(junk.view_of())] {
+            for name in ["vad.onnx.gz", "diar.gguf", "live-fr.tzf.gz"] { std.sys.Fs.write("$folder/$name", bytes)? }
+            assert vad_refusal(folder).starts_with("vad.onnx.gz : ")
+            assert who_refusal(folder).starts_with("diar.gguf : ")
+            assert live_file_refusal(folder, "live-fr.tzf.gz").starts_with("live-fr.tzf.gz : ")
+        }
+    }
+}
+
+/// La voix vient du WAV 16 kHz que nomme DICTEE_TEST_WAV, les modèles de DICTEE_TEST_MODELS ; sans l'un d'eux, ne
+/// fait rien.
+@tag("models")
+test "Cohere écrit une phrase connue" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks, ears.card.Cards.No } {
+        let folder = std.sys.Env.var("DICTEE_TEST_MODELS") ?? ""
+        let path = std.sys.Env.var("DICTEE_TEST_WAV") ?? ""
+        if folder.is_empty() || path.is_empty() { return }
+        let asr = open_cohere(folder)?
+        let vad = open_vad(folder)?
+        let wav = std.sys.Fs.read(path)?
+        provide { CohereWriter(asr), SileroOnly(vad) } {
+            for language in ["fr", "auto"] {
+                let started = std.sys.Clock.now()
+                let heard = hear_chunk(wav.view_of(), language, 4)?
+                let ms = (std.sys.Clock.now() - started) / 1_000_000
+                // Les longueurs et la durée seulement : jamais le texte.
+                std.sys.Stdio.eprintln("$language : ${heard.text.len()} octets, ${heard.words.len()} mots, $ms ms, audio ${wav.len() / 32000} s")
+                assert heard.words.len() >= 2 && !heard.text.is_empty()
+                for i in 1..heard.words.len() { assert heard.words[i].start >= heard.words[i - 1].end }
+            }
+        }
+    }
+}
+
+/// silero seul, pour un morceau : le test n'ouvre pas Nemotron.
+layer SileroOnly(vad: ears.vad.Vad): Listening needs { std.tasks.Tasks } {
+    fn voiced(x: [f32]) -> Vec<bool> { ears.whole.voiced(vad, 0.5, 0.35, x, true) }
+    fn parts(_x: [f32]) -> Option<Vec<ears.talk.Part>> { .None }
+}
+
+/// Une fausse écoute : tout est de la voix, et les tours sont ceux de `turns`, donnés en (personne, début, fin) en
+/// images de 40 ms.
+layer FakeListening(turns: Vec<(u64, u64, u64)>): Listening {
+    fn voiced(x: [f32]) -> Vec<bool> { Vec.filled<bool>(x.len() / 640, true) }
+    fn parts(_x: [f32]) -> Option<Vec<ears.talk.Part>> {
+        let out: Vec<ears.talk.Part> = []
+        for t in turns { out.push(ears.talk.Part { who: t.0, from: t.1 * 4, to: t.2 * 4, a: t.1, b: t.2 }) }
+        .Some(out)
+    }
+}
+
+/// Note l'entrée (vrai) et la sortie de chaque appel, sous le nom que porte la langue, et ses fils.
+layer SlowWriter(log: std.sync.Channel<(str, bool, u64)>, ms: i64): Writer needs { std.tasks.Tasks } {
+    fn write(sound: [f32], language: str, threads: u64) -> str {
+        let name: str = language.clone()
+        let _ = log.try_send((name.clone(), true, threads))
+        // Un calcul partagé entre fils, comme Cohere : l'attente d'un jeton ne doit pas bloquer celui qui le tient.
+        shared_work()
+        let _ = try std.tasks.sleep(std.time.millis(ms))
+        let _ = log.try_send((name, false, threads))
+        "mot${sound.len()}"
+    }
+}
+
+fn shared_work() needs { std.tasks.Tasks } {
+    let scratch = Vec.filled<f32>(64, 0.0)
+    std.tasks.par_for_chunks_mut(mut scratch, 4, { _: u64, mut o: [f32] => { for i in 0..o.len() { o[i] = 1.0 } } })
+}
+
+fn events(log: std.sync.Channel<(str, bool, u64)>) -> Vec<(str, bool, u64)> {
+    let out: Vec<(str, bool, u64)> = []
+    while log.try_recv() is .Ok(e) { out.push((e.0.clone(), e.1, e.2)) }
+    out
+}
+
+/// Un WAV de `seconds` secondes d'un son constant.
+fn wav_of(seconds: u64) -> Vec<u8> {
+    let wav = wav_header(seconds * 32000)
+    for _ in 0..seconds * 16000 { wav.append_copy([0u8, 32]) }
+    wav
+}
+
+/// Les jetons libres de `tokens`, qui sont aussitôt rendus.
+fn free_tokens(tokens: std.sync.Channel<bool>) -> u64 {
+    let n: u64 = 0
+    while tokens.try_recv() is .Ok(_) { n += 1 }
+    for _ in 0..n { give_back(tokens) }
+    n
+}
+
+/// Les échantillons lus d'un fichier de `bytes`.
+fn read_back(bytes: Vec<u8>) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.write("/son.wav", bytes)
+    let found: Option<Vec<f32>> = try sound_of("/son.wav")
+    found
+}
+
+test "le son d'un fichier est lu en entier, par tranches" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Plus d'une tranche de lecture.
+        let x = read_back(wav_of(70)) ?? []
+        assert x.len() == 70 * 16000 && x[0] == 0.25 && x[x.len() - 1] == 0.25
+        assert read_back(Vec.filled<u8>(100, 7)) is .None
+    }
+}
+
+test "une réunion donne les mots de chaque personne dans son tour, puis ses segments A et B" {
+    let log = std.sync.Channel.unbounded<(str, bool, u64)>()
+    // Le dernier tour dépasse la fin du son, et un autre commence après elle.
+    let turns: Vec<(u64, u64, u64)> = [(0u64, 0u64, 50u64), (1, 50, 400), (0, 500, 600)]
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, FakeListening(turns), SlowWriter(log, 0) } {
+        let written = try std.sys.Fs.write("/reunion.wav", wav_of(10))
+        assert written is .Ok(_)
+        let running = no_meeting()
+        let meetings = tokens_of(1)
+        let calls = tokens_of(2)
+        let answer = try hear_meeting(meetings, running, calls, "/reunion.wav", "fr", 5)
+        assert answer is .Ok(_)
+        let heard = if answer is .Ok(final) { final.words.clone() } else { [] }
+        let text = if answer is .Ok(final) { final.text.clone() } else { "" }
+        assert heard.len() == 2 && text == "${heard[0].text} ${heard[1].text}"
+        assert (heard[0].speaker ?? "") == "0" && (heard[1].speaker ?? "") == "1"
+        assert heard[0].start == 0.0 && heard[0].end == 2.0
+        assert heard[1].start == 2.0 && heard[1].end == 10.0
+        let words = label_speakers(heard.view_of())
+        let segments: Vec<Segment> = build_segments(words.view_of()) ?? []
+        assert segments.len() == 2 && segments[0].speaker == "A" && segments[1].speaker == "B"
+        // Une réunion prend la moitié des fils, arrondie à l'unité supérieure.
+        for e in events(log) { assert e.2 == 3 }
+        assert free_tokens(meetings) == 1 && free_tokens(calls) == 2
+        release_running(move running)
+        release_tokens(move meetings)
+        release_tokens(move calls)
+    }
+    std.sync.Channel.release(move log)
+}
+
+/// Deux tours qui se suivent à 2 s, écoutés avec leurs marges : le second commence 1,1 s avant la fin du premier.
+layer PaddedListening(): Listening {
+    fn voiced(x: [f32]) -> Vec<bool> { Vec.filled<bool>(x.len() / 640, true) }
+    fn parts(_x: [f32]) -> Option<Vec<ears.talk.Part>> {
+        let out: Vec<ears.talk.Part> = []
+        out.push(ears.talk.Part { who: 0, from: 0, to: 200, a: 0, b: 53 })
+        out.push(ears.talk.Part { who: 1, from: 200, to: 400, a: 22, b: 103 })
+        .Some(out)
+    }
+}
+
+test "les marges d'écoute ne débordent pas sur les instants des mots" {
+    let calls_seen = std.sync.Channel.unbounded<(u64, str, bool)>()
+    let reached = std.sync.Channel.unbounded<bool>()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, PaddedListening(), FakeWriter(calls_seen, reached, 0) } {
+        let written = try std.sys.Fs.write("/reunion.wav", wav_of(5))
+        assert written is .Ok(_)
+        let running = no_meeting()
+        let meetings = tokens_of(MEETINGS_AT_ONCE)
+        let calls = tokens_of(CALLS_AT_ONCE)
+        let answer = try hear_meeting(meetings, running, calls, "/reunion.wav", "fr", 4)
+        assert answer is .Ok(_)
+        let words = if answer is .Ok(final) { final.words.clone() } else { [] }
+        assert words.len() == 4
+        // Tout le son écouté part au Writer, marges comprises.
+        let seen = written_calls(calls_seen)
+        assert seen[0].0 == 7680 + 53 * 640 && seen[1].0 == 7680 + 81 * 640
+        for i in 0..words.len() {
+            let from: f64 = if i < 2 { 0.0 } else { 2.0 }
+            assert words[i].start >= from && words[i].end <= from + 2.0 && words[i].start <= words[i].end
+        }
+        assert words[1].end == 2.0 && words[2].start == 2.0 && words[3].end == 4.0
+        release_running(move running)
+        release_tokens(move meetings)
+        release_tokens(move calls)
+    }
+    std.sync.Channel.release(move calls_seen)
+    std.sync.Channel.release(move reached)
+}
+
+/// Une écoute annulée pendant sa dernière tranche, où personne ne parle : le résultat est rendu malgré tout.
+layer LateListening(reached: std.sync.Channel<bool>): Listening needs { std.tasks.Tasks } {
+    fn voiced(x: [f32]) -> Vec<bool> { Vec.filled<bool>(x.len() / 640, true) }
+    fn parts(_x: [f32]) -> Option<Vec<ears.talk.Part>> {
+        let _ = reached.try_send(true)
+        let _ = try std.tasks.sleep(std.time.seconds(10))
+        .Some([])
+    }
+}
+
+test "une réunion annulée pendant la dernière écoute, sans tour, est indisponible et non vide" {
+    let calls_seen = std.sync.Channel.unbounded<(u64, str, bool)>()
+    let never = std.sync.Channel.unbounded<bool>()
+    let reached = std.sync.Channel.unbounded<bool>()
+    let unavailable = std.sync.Channel.unbounded<bool>()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, LateListening(reached), FakeWriter(calls_seen, never, 0) } {
+        let written = try std.sys.Fs.write("/reunion.wav", wav_of(1))
+        assert written is .Ok(_)
+        let running = no_meeting()
+        let meetings = tokens_of(MEETINGS_AT_ONCE)
+        let calls = tokens_of(CALLS_AT_ONCE)
+        race {
+            {
+                let heard = try hear_meeting(meetings, running, calls, "/reunion.wav", "fr", 4)
+                let _ = unavailable.try_send(heard is .Err(.Unavailable))
+            },
+            { let _ = try reached.recv() },
+        }
+        assert unavailable.try_recv() is .Ok(true)
+        release_running(move running)
+        release_tokens(move meetings)
+        release_tokens(move calls)
+    }
+    std.sync.Channel.release(move calls_seen)
+    std.sync.Channel.release(move never)
+    std.sync.Channel.release(move reached)
+    std.sync.Channel.release(move unavailable)
+}
+
+/// Une réunion, qui doit aboutir.
+fn meets(
+    meetings: std.sync.Channel<bool>, running: std.sync.Mutex<Option<(str, u64)>>, calls: std.sync.Channel<bool>,
+    name: str,
+) needs { Writer, Listening, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } {
+    let heard = try hear_meeting(meetings, running, calls, "/reunion.wav", name, 4)
+    assert heard is .Ok(_)
+}
+
+/// `n` dictées lancées ensemble : dit pour chacune si elle a abouti.
+fn dictations(calls: std.sync.Channel<bool>, wav: [u8], n: u64) -> Vec<bool>
+    needs { Writer, Listening, std.tasks.Tasks } {
+    let name = "d$n"
+    scope {
+        let one = fork { (try hear_dictation(calls, wav, name, 4)) is .Ok(_) }
+        let others: Vec<bool> = if n > 1 { dictations(calls, wav, n - 1) } else { [] }
+        others.push(std.tasks.Task.join_ok(move one))
+        others
+    }
+}
+
+test "au plus 2 appels au Writer et une réunion à la fois, et une dictée passe pendant une réunion" {
+    let log = std.sync.Channel.unbounded<(str, bool, u64)>()
+    let turns: Vec<(u64, u64, u64)> = []
+    for i in 0..10u64 { turns.push((i % 2, i * 25, (i + 1) * 25)) }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, FakeListening(turns), SlowWriter(log, 20) } {
+        let written = try std.sys.Fs.write("/reunion.wav", wav_of(10))
+        assert written is .Ok(_)
+        let wav = wav_of(1)
+        let running = no_meeting()
+        let meetings = tokens_of(MEETINGS_AT_ONCE)
+        let calls = tokens_of(CALLS_AT_ONCE)
+        let good = std.sync.Channel.unbounded<bool>()
+        let early: Vec<(str, bool, u64)> = []
+        scope {
+            let first = fork { meets(meetings, running, calls, "r0") }
+            let second = fork { meets(meetings, running, calls, "r1") }
+            // Les dictées partent quand la première réunion écrit : son entrée est gardée pour la suite.
+            if (try log.recv()) is .Ok(e) { early.push((e.0.clone(), e.1, e.2)) }
+            let heard = dictations(calls, wav.view_of(), 5)
+            std.tasks.Task.join_ok(move second)
+            std.tasks.Task.join_ok(move first)
+            for ok in heard { let _ = good.try_send(ok) }
+        }
+        assert good.len() == 5
+        while good.try_recv() is .Ok(ok) { assert ok }
+        let seen = early.clone()
+        for e in events(log) { seen.push((e.0.clone(), e.1, e.2)) }
+        assert seen.len() == 2 * (2 * 10 + 5)
+        let active: u64 = 0
+        let peak: u64 = 0
+        let first: str = seen[0].0.clone()
+        let first_left: u64 = 0
+        let last_dictation: u64 = 0
+        let other_started: u64 = seen.len()
+        for i in 0..seen.len() {
+            let (name, enters, threads) = (seen[i].0.clone(), seen[i].1, seen[i].2)
+            if enters { active += 1 } else { active -= 1 }
+            peak = std.num.max(peak, active)
+            if name.starts_with("d") {
+                assert threads == 4
+                last_dictation = i
+            } else if name == first {
+                first_left = i
+            } else {
+                other_started = std.num.min(other_started, i)
+            }
+        }
+        assert peak == CALLS_AT_ONCE
+        assert first_left < other_started
+        assert last_dictation < first_left
+        assert free_tokens(meetings) == MEETINGS_AT_ONCE && free_tokens(calls) == CALLS_AT_ONCE
+        std.sync.Channel.release(move good)
+        release_running(move running)
+        release_tokens(move meetings)
+        release_tokens(move calls)
+    }
+    std.sync.Channel.release(move log)
+}
+
+/// Prend `held` jetons de `gate`, lance une demande, l'annule après 100 ms, puis rend les jetons. Dit si elle a
+/// abandonné aussitôt, sur un échec.
+fn gives_up(
+    meetings: std.sync.Channel<bool>, running: std.sync.Mutex<Option<(str, u64)>>, calls: std.sync.Channel<bool>,
+    held: u64, meeting: bool,
+) -> bool needs { Writer, Listening, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let wav = wav_of(1)
+    let gave_up = std.sync.Channel.unbounded<bool>()
+    // Sans jeton d'appel à prendre, c'est le jeton des réunions qui est pris.
+    if held == 0 { let _ = meetings.try_recv() }
+    for _ in 0..held { let _ = calls.try_recv() }
+    let started = std.sys.Clock.now()
+    race {
+        {
+            let failed = if meeting {
+                (try hear_meeting(meetings, running, calls, "/reunion.wav", "fr", 4)) is .Err(_)
+            } else {
+                (try hear_dictation(calls, wav.view_of(), "fr", 4)) is .Err(_)
+            }
+            let _ = gave_up.try_send(failed)
+        },
+        { let _ = try std.tasks.sleep(std.time.millis(100)) },
+    }
+    let prompt = std.sys.Clock.now() - started < 2_000_000_000
+    let failed = gave_up.try_recv() is .Ok(true)
+    if held == 0 { give_back(meetings) }
+    for _ in 0..held { give_back(calls) }
+    std.sync.Channel.release(move gave_up)
+    prompt && failed
+}
+
+test "une demande annulée pendant l'attente s'arrête aussitôt et ne garde aucun jeton" {
+    let log = std.sync.Channel.unbounded<(str, bool, u64)>()
+    let turns: Vec<(u64, u64, u64)> = [(0u64, 0u64, 25u64)]
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, FakeListening(turns), SlowWriter(log, 0) } {
+        let written = try std.sys.Fs.write("/reunion.wav", wav_of(1))
+        assert written is .Ok(_)
+        let running = no_meeting()
+        let meetings = tokens_of(1)
+        let calls = tokens_of(2)
+        // L'attente d'un appel, puis celle d'une réunion, puis celle d'un appel pendant une réunion.
+        for (held, meeting) in [(2u64, false), (0, true), (2, true)] {
+            assert gives_up(meetings, running, calls, held, meeting)
+            assert free_tokens(meetings) == 1 && free_tokens(calls) == 2
+        }
+        assert log.len() == 0
+        release_running(move running)
+        release_tokens(move meetings)
+        release_tokens(move calls)
+    }
+    std.sync.Channel.release(move log)
+}
+
+test "une réunion annulée entre deux tours est indisponible et n'appelle plus le Writer, une réunion en échec rend son jeton" {
+    let calls_seen = std.sync.Channel.unbounded<(u64, str, bool)>()
+    let reached = std.sync.Channel.unbounded<bool>()
+    let turns: Vec<(u64, u64, u64)> = [(0u64, 0u64, 25u64), (1, 25, 50), (0, 50, 75)]
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, FakeListening(turns), FakeWriter(calls_seen, reached, 1) } {
+        let written = try std.sys.Fs.write("/reunion.wav", wav_of(3))
+        assert written is .Ok(_)
+        let running = no_meeting()
+        let meetings = tokens_of(1)
+        let calls = tokens_of(2)
+        let unavailable = std.sync.Channel.unbounded<bool>()
+        race {
+            {
+                let heard = try hear_meeting(meetings, running, calls, "/reunion.wav", "fr", 4)
+                let _ = unavailable.try_send(heard is .Err(.Unavailable))
+            },
+            { let _ = try reached.recv() },
+        }
+        assert unavailable.try_recv() is .Ok(true)
+        assert calls_seen.len() == 1
+        assert free_tokens(meetings) == 1 && free_tokens(calls) == 2
+        let missing = try hear_meeting(meetings, running, calls, "/absent.wav", "fr", 4)
+        assert missing is .Err(.Failed)
+        assert free_tokens(meetings) == 1
+        std.sync.Channel.release(move unavailable)
+        release_running(move running)
+        release_tokens(move meetings)
+        release_tokens(move calls)
+    }
+    std.sync.Channel.release(move calls_seen)
+    std.sync.Channel.release(move reached)
+}
+
+/// Avec les vrais modèles, rien ne signale le milieu d'un calcul : le test attend une durée.
+fn wait_ms(ms: i64) needs { std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.millis(ms))
+}
+
+fn say_time(label: str, started: u64) needs { std.sys.Stdio, std.sys.Clock } {
+    std.sys.Stdio.eprintln("$label : ${(std.sys.Clock.now() - started) / 1_000_000} ms")
+}
+
+/// La réunion vient du WAV 16 kHz que nomme DICTEE_TEST_MEETING, la dictée de DICTEE_TEST_WAV, les modèles de
+/// DICTEE_TEST_MODELS ; sans l'un d'eux, ne fait rien. DICTEE_TEST_THREADS borne les fils (4 sans elle).
+@tag("models")
+test "une réunion avec ses personnes, une dictée pendant elle, et son annulation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks, ears.card.Cards.No } {
+        let folder = std.sys.Env.var("DICTEE_TEST_MODELS") ?? ""
+        let meeting = std.sys.Env.var("DICTEE_TEST_MEETING") ?? ""
+        let path = std.sys.Env.var("DICTEE_TEST_WAV") ?? ""
+        if folder.is_empty() || meeting.is_empty() || path.is_empty() { return }
+        let threads = std.num.parse_u64(std.sys.Env.var("DICTEE_TEST_THREADS") ?? "4") ?? 4
+        let models = open_file_models(folder)?
+        let wav = std.sys.Fs.read(path)?
+        provide { CohereWriter(models.asr), BloodFile(models, threads) } {
+            // Les longueurs et les durées seulement : jamais le texte.
+            let started = std.sys.Clock.now()
+            let alone = FileTranscriber.transcribe_chunk(wav.view_of(), "fr")?
+            say_time("dictée seule", started)
+            assert !alone.text.is_empty()
+            let started = std.sys.Clock.now()
+            scope {
+                let running = fork { try FileTranscriber.transcribe_speakers(meeting, "fr") }
+                wait_ms(8000)
+                let asked = std.sys.Clock.now()
+                let during = try FileTranscriber.transcribe_chunk(wav.view_of(), "fr")
+                say_time("dictée pendant la réunion", asked)
+                assert !running.is_finished()
+                assert during is .Ok(_)
+                let heard = std.tasks.Task.join_ok(move running)
+                say_time("réunion", started)
+                assert heard is .Ok(_)
+                if heard is .Ok(final) {
+                    let words = label_speakers(final.words.view_of())
+                    let people = Map.new<str, bool>()
+                    for w in words { people.insert(w.speaker.clone() ?? "", true) }
+                    std.sys.Stdio.eprintln("${final.words.len()} mots, ${people.len()} personnes")
+                    assert people.len() >= 2
+                }
+            }
+            // Annulée après quelques secondes, pendant l'écriture ou l'écoute.
+            for after in [500i64, 5000] {
+                let started = std.sys.Clock.now()
+                race {
+                    { let _ = try FileTranscriber.transcribe_speakers(meeting, "fr") },
+                    { wait_ms(after) },
+                }
+                let late = (std.sys.Clock.now() - started) / 1_000_000 - after.to_u64()
+                std.sys.Stdio.eprintln("annulée à $after ms, rendue $late ms après")
+                assert late < 5000
+            }
+            // Les jetons sont rendus : la dictée passe encore.
+            assert (try FileTranscriber.transcribe_chunk(wav.view_of(), "fr")) is .Ok(_)
+        }
+    }
+}
+
+test "l'avancement d'une réunion s'arrête à 95 % de sa durée" {
+    assert meeting_progress(0.0, 100.0) == 0.0
+    assert meeting_progress(1.0, 100.0) == MEETING_SPEED
+    assert meeting_progress(100000.0, 100.0) == 95.0
+}
+
+/// Un Writer qui signale chaque appel, puis attend qu'on le laisse finir.
+layer GatedWriter(reached: std.sync.Channel<bool>, go: std.sync.Channel<bool>): Writer needs { std.tasks.Tasks } {
+    fn write(sound: [f32], language: str, threads: u64) -> str {
+        let _ = reached.try_send(true)
+        let _ = try go.recv()
+        "mot"
+    }
+}
+
+/// Vrai quand aucune réunion n'est notée en cours.
+fn idle(running: std.sync.Mutex<Option<(str, u64)>>) -> bool {
+    running.with { mut r => r is .None }
+}
+
+fn hears(
+    meetings: std.sync.Channel<bool>, running: std.sync.Mutex<Option<(str, u64)>>, calls: std.sync.Channel<bool>,
+    path: str,
+) needs { Writer, Listening, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } {
+    let heard = try hear_meeting(meetings, running, calls, path, "fr", 4)
+    assert heard is .Ok(_)
+}
+
+test "une réunion en attente reste à 0, puis compte depuis son vrai départ, jusqu'à 95 %" {
+    let reached = std.sync.Channel.unbounded<bool>()
+    let go = std.sync.Channel.unbounded<bool>()
+    let turns: Vec<(u64, u64, u64)> = [(0u64, 0u64, 25u64)]
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, FakeListening(turns), GatedWriter(reached, go) } {
+        assert (try std.sys.Fs.write("/a.wav", wav_of(1))) is .Ok(_)
+        assert (try std.sys.Fs.write("/b.wav", wav_of(1))) is .Ok(_)
+        let running = no_meeting()
+        let meetings = tokens_of(MEETINGS_AT_ONCE)
+        let calls = tokens_of(CALLS_AT_ONCE)
+        scope {
+            let first = fork { hears(meetings, running, calls, "/a.wav") }
+            let _ = try reached.recv()
+            let second = fork { hears(meetings, running, calls, "/b.wav") }
+            std.sys.Clock.TestControl.advance(std.time.millis(500))
+            assert running_progress(running, "/a.wav", 10.0) == 0.5 * MEETING_SPEED
+            assert running_progress(running, "/b.wav", 10.0) == 0.0
+            let _ = go.try_send(true)
+            let _ = try reached.recv()
+            assert running_progress(running, "/a.wav", 10.0) == 0.0
+            assert running_progress(running, "/b.wav", 10.0) == 0.0
+            std.sys.Clock.TestControl.advance(std.time.millis(500))
+            assert running_progress(running, "/b.wav", 10.0) == 0.5 * MEETING_SPEED
+            std.sys.Clock.TestControl.advance(std.time.seconds(3600))
+            assert running_progress(running, "/b.wav", 10.0) == 9.5
+            let _ = go.try_send(true)
+            std.tasks.Task.join_ok(move second)
+            std.tasks.Task.join_ok(move first)
+        }
+        assert idle(running)
+        release_running(move running)
+        release_tokens(move meetings)
+        release_tokens(move calls)
+    }
+    std.sync.Channel.release(move reached)
+    std.sync.Channel.release(move go)
+}
+
+test "une réunion en échec ou annulée n'est plus notée en cours" {
+    let reached = std.sync.Channel.unbounded<bool>()
+    let go = std.sync.Channel.unbounded<bool>()
+    let turns: Vec<(u64, u64, u64)> = [(0u64, 0u64, 25u64)]
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, FakeListening(turns), GatedWriter(reached, go) } {
+        assert (try std.sys.Fs.write("/a.wav", wav_of(1))) is .Ok(_)
+        let running = no_meeting()
+        let meetings = tokens_of(MEETINGS_AT_ONCE)
+        let calls = tokens_of(CALLS_AT_ONCE)
+        let missing = try hear_meeting(meetings, running, calls, "/absent.wav", "fr", 4)
+        assert missing is .Err(.Failed)
+        assert idle(running)
+        race {
+            { let _ = try hear_meeting(meetings, running, calls, "/a.wav", "fr", 4) },
+            {
+                let _ = try reached.recv()
+                assert !idle(running)
+            },
+        }
+        assert idle(running)
+        release_running(move running)
+        release_tokens(move meetings)
+        release_tokens(move calls)
+    }
+    std.sync.Channel.release(move reached)
+    std.sync.Channel.release(move go)
+}

@@ -3,8 +3,8 @@ namespace dictee
 fn required() -> Map<str, str> {
     let env = Map.new<str, str>()
     for name in [
-        "LITELLM_URL", "LITELLM_API_KEY", "OPENWEBUI_SERVICE_KEY", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET",
-        "PUBLIC_URL", "SESSION_SECRET", "CRISPASR_API_KEY",
+        "OPENWEBUI_SERVICE_KEY", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET",
+        "PUBLIC_URL", "SESSION_SECRET",
     ] { env.insert(name.clone(), "x") }
     env
 }
@@ -17,59 +17,68 @@ fn refusal(name: str, value: str) -> str {
 
 test "les valeurs par défaut" {
     let s = read_settings(required())?
-    assert s.cleanup_model == "simple" && s.default_voice == "Lucien" && s.long_audio_seconds == 600.0
+    assert s.default_voice == "Lucien" && s.long_audio_seconds == 600.0
     assert s.max_upload_mb == 300 && s.max_queued_long == 3 && s.task_retention_hours == 24.0
     assert s.db_path == "/data/dictee.db" && s.tasks_dir() == "/data/tasks"
-    assert s.crispasr_url == "http://crispasr:8080" && s.diar_method == "sortformer"
-    assert s.live_max_sessions == 2 && s.live_threads == 4 && s.live_stream_args.is_empty()
+    assert s.model_dir == "/models/current" && s.stt_threads == 4 && s.live_max_sessions == 2
     assert s.tts_url == "http://phonon:8880" && s.tts_sample_rate == 24000 && s.tts_max_concurrent == 1
+}
+
+test "dictee démarre sans passerelle LLM" {
+    let env = required()
+    for name in ["LITELLM_URL", "LITELLM_API_KEY", "CLEANUP_MODEL"] { let _ = env.remove(name) }
+    assert (try read_settings(env)) is .Ok(_)
 }
 
 test "les refus nomment la variable" {
     assert refusal("SESSION_SECRET", "  ") == "missing required environment variables: SESSION_SECRET"
-    assert refusal("CRISPASR_API_KEY", "") == "missing required environment variables: CRISPASR_API_KEY"
     assert refusal("MAX_UPLOAD_MB", "beaucoup") == "MAX_UPLOAD_MB must be a int, got 'beaucoup'"
     assert refusal("TASK_RETENTION_HOURS", "un") == "TASK_RETENTION_HOURS must be a float, got 'un'"
     assert refusal("TTS_MAX_CONCURRENT", "0") == "TTS_MAX_CONCURRENT must be at least 1, got 0"
     assert refusal("LIVE_MAX_SESSIONS", "-1") == "LIVE_MAX_SESSIONS must be at least 1, got -1"
-    assert refusal("STT_ENGINE", "nemo") == "STT_ENGINE must be one of crispasr, got 'nemo'"
+    assert refusal("STT_ENGINE", "crispasr") == "STT_ENGINE must be one of blood, got 'crispasr'"
+    assert refusal("LIVE_ENGINE", "crispasr-stream") == "LIVE_ENGINE must be one of blood, got 'crispasr-stream'"
+    assert refusal("STT_THREADS", "0") == "STT_THREADS must be at least 1, got 0"
+    assert refusal("STT_ENGINE", "blood") == "" && refusal("LIVE_ENGINE", "blood") == ""
     assert refusal("TASK_RETENTION_HOURS", "1.5") == "" && refusal("TTS_MAX_CONCURRENT", "1") == ""
 }
 
-test "LIVE_STREAM_ARGS se découpe comme une ligne de shell" {
-    assert shell_words("--keep 'a b' \"c \\\" d\"  e\\ f ''")? == ["--keep", "a b", "c \" d", "e f", ""]
-    assert (try shell_words("--keep 'a")).is_err()
+test "dictee ne lit plus aucun réglage de l'ancien moteur" {
+    for name in [
+        "ASR_BACKEND", "CRISPASR_URL", "DIAR_METHOD", "LIVE_COMMAND", "LIVE_MODEL_PATH",
+        "LIVE_VAD_MODEL_PATH", "LIVE_STREAM_ARGS", "LIVE_THREADS",
+    ] {
+        for read in SETTING_NAMES { assert read != name }
+    }
+    let seen: u64 = 0
+    for read in SETTING_NAMES {
+        if read == "MODEL_DIR" || read == "STT_THREADS" { seen += 1 }
+    }
+    assert seen == 2
 }
 
 test "CFG-04 et CFG-05 chaque variable remplace sa valeur par défaut" {
     let env = required()
     let values: Vec<(str, str)> = [
-        ("CLEANUP_MODEL", "autre"), ("DEFAULT_VOICE", "Sofia"), ("LONG_AUDIO_SECONDS", "120"), ("MAX_UPLOAD_MB", "50"),
+        ("DEFAULT_VOICE", "Sofia"), ("LONG_AUDIO_SECONDS", "120"), ("MAX_UPLOAD_MB", "50"),
         ("MAX_QUEUED_LONG", "5"), ("TASK_RETENTION_HOURS", "1.5"), ("DB_PATH", "/var/lib/dictee/main.db"),
-        ("CRISPASR_URL", "http://moteur.exemple.test:9000"), ("DIAR_METHOD", "pyannote"),
-        ("LIVE_COMMAND", "/opt/crispasr/crispasr"), ("LIVE_MODEL_PATH", "/m/live.gguf"),
-        ("LIVE_VAD_MODEL_PATH", "/m/v.bin"), ("LIVE_MAX_SESSIONS", "3"), ("LIVE_THREADS", "2"),
-        ("LIVE_STREAM_ARGS", "--stream-length 8000 --keep 'a b'"), ("TTS_URL", "http://voix.exemple.test:8880"),
-        ("TTS_SAMPLE_RATE", "16000"), ("TTS_MAX_CONCURRENT", "4"),
+        ("MODEL_DIR", "/srv/modeles"), ("STT_THREADS", "6"), ("LIVE_MAX_SESSIONS", "3"),
+        ("TTS_URL", "http://voix.exemple.test:8880"), ("TTS_SAMPLE_RATE", "16000"), ("TTS_MAX_CONCURRENT", "4"),
     ]
     for v in values { env.insert(v.0.clone(), v.1.clone()) }
     let s = read_settings(env)?
-    assert s.cleanup_model == "autre" && s.default_voice == "Sofia" && s.long_audio_seconds == 120.0
+    assert s.default_voice == "Sofia" && s.long_audio_seconds == 120.0
     assert s.max_upload_mb == 50 && s.max_queued_long == 5 && s.task_retention_hours == 1.5
     assert s.db_path == "/var/lib/dictee/main.db" && s.tasks_dir() == "/var/lib/dictee/tasks"
-    assert s.crispasr_url == "http://moteur.exemple.test:9000" && s.diar_method == "pyannote"
-    assert s.live_command == "/opt/crispasr/crispasr" && s.live_model_path == "/m/live.gguf"
-    assert s.live_vad_model_path == "/m/v.bin" && s.live_max_sessions == 3 && s.live_threads == 2
-    // CFG-09 : les guillemets gardent « a b » en un seul argument.
-    assert s.live_stream_args == ["--stream-length", "8000", "--keep", "a b"]
+    assert s.model_dir == "/srv/modeles" && s.stt_threads == 6 && s.live_max_sessions == 3
     assert s.tts_url == "http://voix.exemple.test:8880" && s.tts_sample_rate == 16000 && s.tts_max_concurrent == 4
 }
 
 test "CFG-04 les variables obligatoires sont lues, et toutes les absentes sont nommées à la fois" {
     let s = read_settings(required())?
     for value in [
-        s.litellm_url, s.litellm_api_key, s.openwebui_service_key, s.oidc_issuer, s.oidc_client_id,
-        s.oidc_client_secret, s.public_url, s.session_secret, s.crispasr_api_key,
+        s.openwebui_service_key, s.oidc_issuer, s.oidc_client_id,
+        s.oidc_client_secret, s.public_url, s.session_secret,
     ] { assert value == "x" }
     let said = try { let _ = read_settings(Map.new<str, str>())?; "" } catch { BadSettings { message } => message }
     for name in required().keys() { assert said.contains(name) }

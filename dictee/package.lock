@@ -19,6 +19,15 @@ Lock {
       path: "pkg/crypto"
     }
     LockedDep {
+      name: "ears"
+      url: "https://github.com/forktheseguys/blood-stt.git"
+      version: "0.1.2"
+      commit: "2fb772b29bbe92bda003717d8d09748d4e8bf197"
+      hash: "blake3:0e30b9d1ab97edc86c5344593d82949f717b73d53660d7283751b2f8a5281e3c"
+      path: "pkg/ears"
+      caps: [.Clock, .Fs, .Scheduler]
+    }
+    LockedDep {
       name: "html"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

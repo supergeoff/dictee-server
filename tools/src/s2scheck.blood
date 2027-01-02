@@ -3,7 +3,7 @@
 /// service. Il se lance à la racine du dépôt.
 namespace tools
 
-const VALIDATE: str = "from speech_to_speech.config import load_config, validate_config; validate_config(load_config('/config/conversation.yaml')); print('Configuration valide')"
+const VALIDATE: str = "from speech_to_speech.config import load_config, validate_config; validate_config(load_config('/config/conversation.yaml')); import yaml; assert yaml.safe_load(open('/config/conversation.yaml'))['blocks']['stt']['settings']['openai_stt_base_url'] == 'http://dictee:8000/v1', 'la transcription doit passer par dictee'; print('Configuration valide')"
 
 /// Charge le VAD silero par le code de speech-to-speech, comme au démarrage du service : il échoue quand la version de
 /// speech-to-speech ne sait pas charger silero avec le torch de l'image. Il télécharge silero depuis GitHub.
@@ -16,7 +16,7 @@ pub fn s2s_commands(reference: str, root: str) -> Vec<Vec<str>> {
         [
             "run", "--rm", "--entrypoint", "python",
             "-e", "LITELLM_URL=http://litellm.invalid/v1", "-e", "CONVERSATION_LITELLM_KEY=test",
-            "-e", "CRISPASR_API_KEY=test", "-v", "$root/s2s/conversation.yaml:/config/conversation.yaml:ro",
+            "-e", "DICTEE_API_KEY=test", "-v", "$root/s2s/conversation.yaml:/config/conversation.yaml:ro",
             "conversation-check", "-c", VALIDATE,
         ],
         ["run", "--rm", "--entrypoint", "python", "conversation-check", "-c", VAD],

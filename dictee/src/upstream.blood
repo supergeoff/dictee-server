@@ -250,3 +250,36 @@ pub fn Answer.header(a: Answer, name: str) -> Option<str> {
     .None
 }
 
+/// L'adresse d'un service sans ses barres finales.
+fn base_url(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    url[0..end].clone()
+}
+
+fn text_part(text: str) -> Part {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(std.bytes.of_str(text))
+    .Bytes(std.bytes.Bytes.into_vec(move bytes))
+}
+
+/// Envoie un appel à un service en amont et rend sa réponse réussie. Une panne ou un 503 (modèle en chargement) le dit
+/// indisponible, un 429 saturé, tout autre statut d'erreur en échec.
+fn send_engine(call: Call) -> Answer
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Fs, http.HostLookup
+    } fails { EngineError } {
+    let got: Option<Answer> = try exchange(call)
+    let answer = move got ?? fail EngineError.Unavailable
+    if answer.status == 503 { fail EngineError.Unavailable }
+    if answer.status == 429 { fail EngineError.Overloaded }
+    if answer.status >= 400 { fail EngineError.Failed }
+    answer
+}
+
+/// Le champ `key` d'un corps JSON qui est un objet.
+fn json_field(body: [u8], key: str) -> std.json.Value fails { EngineError } {
+    let .Ok(value) = try std.json.decode_value_bytes(body, 64) else { fail EngineError.Failed }
+    let .Ok(field) = try value.get(key) else { fail EngineError.Failed }
+    field.clone()
+}

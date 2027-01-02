@@ -39,31 +39,18 @@ test "de longues suites d'espaces ou de parenthèses se lisent vite" {
     assert std.perf.now_ns() - start < 1_000_000_000
 }
 
-test "le bloc donné au LLM" {
+test "les termes seuls, tels qu'un moteur les reçoit" {
     let entries = parse_glossary("Nemotron (souvent entendu : némo trône, nemo tron)\nMagpie")
     assert std.text.join(glossary_terms(entries.view_of()), ",") == "Nemotron,Magpie"
-    assert glossary_prompt(entries.view_of()) == "Glossary:\n- Nemotron (often heard as: némo trône, nemo tron)\n- Magpie"
-    assert glossary_prompt([]) == ""
-}
-
-test "les consignes par défaut tiennent sur une ligne sans espace de bord" {
-    assert DEFAULT_INSTRUCTIONS.starts_with("You clean up raw speech-to-text transcripts.")
-    assert DEFAULT_INSTRUCTIONS.ends_with("Return only the cleaned transcript.")
-    assert py_strip(DEFAULT_INSTRUCTIONS) == DEFAULT_INSTRUCTIONS && !DEFAULT_INSTRUCTIONS.contains("\n")
 }
 
 test "chaque réglage vide prend seul sa valeur par défaut" {
     let none = effective_profile(StoredSettings {}, "Lucien")
-    assert none.glossary.is_empty() && none.instructions == DEFAULT_INSTRUCTIONS && none.voice == "Lucien"
-    let blank = effective_profile(StoredSettings { glossary: " \n\t\n", instructions: "  \n", voice: " " }, "Lucien")
-    assert blank.glossary.is_empty() && blank.instructions == DEFAULT_INSTRUCTIONS && blank.voice == "Lucien"
-    let voice = effective_profile(StoredSettings { voice: "Marco" }, "Lucien")
-    assert voice.instructions == DEFAULT_INSTRUCTIONS && voice.voice == "Marco"
-    let stored = effective_profile(
-        StoredSettings { glossary: "Magpie", instructions: "  Keep it short.\n", voice: " Marco " },
-        "Lucien",
-    )
-    assert stored.instructions == "Keep it short." && stored.voice == "Marco" && stored.glossary.len() == 1
+    assert none.glossary.is_empty() && none.voice == "Lucien"
+    let blank = effective_profile(StoredSettings { glossary: " \n\t\n", voice: " " }, "Lucien")
+    assert blank.glossary.is_empty() && blank.voice == "Lucien"
+    let stored = effective_profile(StoredSettings { glossary: "Magpie", voice: " Marco " }, "Lucien")
+    assert stored.voice == "Marco" && stored.glossary.len() == 1
 }
 
 test "le prompt complète le glossaire sans doublon" {
@@ -73,11 +60,11 @@ test "le prompt complète le glossaire sans doublon" {
     let same = merge_glossary(parse_glossary("Nemotron"), "  \n")
     assert shown(same.view_of()) == "Nemotron="
     let profile = with_extra_glossary(
-        effective_profile(StoredSettings { glossary: "Nemotron", instructions: "Court.", voice: "Marco" }, "Lucien"),
+        effective_profile(StoredSettings { glossary: "Nemotron", voice: "Marco" }, "Lucien"),
         "Magpie",
     )
     assert shown(profile.glossary.view_of()) == "Nemotron=;Magpie="
-    assert profile.instructions == "Court." && profile.voice == "Marco"
+    assert profile.voice == "Marco"
 }
 
 test "les bornes du glossaire sont incluses" {
