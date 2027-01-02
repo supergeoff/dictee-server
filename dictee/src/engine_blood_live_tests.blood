@@ -2,8 +2,8 @@
 namespace dictee
 
 /// La fausse oreille. Chaque son commence par une valeur, son « niveau » : le niveau k ajoute la k-ième lettre quand
-/// elle n'est pas déjà la dernière, et le niveau 9 remplace tout par « z », comme un texte stable révisé. `sizes` note la
-/// longueur de chaque son entendu. La langue `ja` n'est connue d'aucun modèle.
+/// elle n'est pas déjà la dernière, et le niveau 9 remplace tout par « z », comme un texte stable révisé. Les niveaux 21 à
+/// 25 remplacent le texte par une autre graphie des mêmes mots. `sizes` note la longueur de chaque son entendu. La langue `ja` n'est connue d'aucun modèle.
 layer FakeEar(sizes: std.sync.Channel<u64>): Ear {
     fn open(language: str) -> Option<Hearing> {
         if language == "ja" { return .None }
@@ -13,7 +13,10 @@ layer FakeEar(sizes: std.sync.Channel<u64>): Ear {
     fn hear(mut h: Hearing, x: [f32]) -> str {
         let _ = sizes.try_send(x.len())
         let level = (x[x.len() / 2] * 32768.0).to_f64().round_ties_even().to_i64()
-        if level == 9 {
+        if level >= 21 && level <= 25 {
+            let spellings = ["a...", "a b", "A, b c", "a", "a b c"]
+            h.text = spellings[level.to_u64() - 21].clone()
+        } else if level == 9 {
             h.text = "z"
         } else if level >= 1 && level <= 8 {
             let word: str = "abcdefgh"[level.to_u64() - 1..level.to_u64()].clone()
@@ -144,11 +147,27 @@ test "Commit sans aucun mot rend un texte vide" {
     std.sync.Channel.release(move sizes)
 }
 
-test "un texte stable qui ne commence plus par ce qui est parti n'émet rien, et Final corrige" {
+test "un mot parti et révisé n'est pas renvoyé, et Final corrige" {
     let sizes = std.sync.Channel.unbounded<u64>()
     provide { std.tasks.PoolTasks, FakeEar(sizes), EarLive(1) } {
         let messages: Vec<LiveIn> = [sound_at(1, 2), sound_at(9, 2), .Commit]
         assert heard("fr", move messages, 1) == lines(["opened", "partial:a", "final:z", "committed", "closed"])
+    }
+    std.sync.Channel.release(move sizes)
+}
+
+test "une graphie qui change sur un mot parti ne retient pas les mots suivants" {
+    let sizes = std.sync.Channel.unbounded<u64>()
+    provide { std.tasks.PoolTasks, FakeEar(sizes), EarLive(1) } {
+        // Les points d'une pause disparaissent.
+        assert heard("fr", [sound_at(21, 2), sound_at(22, 2), .Commit], 1)
+            == lines(["opened", "partial:a...", "partial: b", "final:a b", "committed", "closed"])
+        // Une majuscule et une virgule arrivent.
+        assert heard("fr", [sound_at(22, 2), sound_at(23, 2), .Commit], 1)
+            == lines(["opened", "partial:a b", "partial: c", "final:A, b c", "committed", "closed"])
+        // Moins de mots : rien ne part, et ce qui est parti reste compté.
+        assert heard("fr", [sound_at(22, 2), sound_at(24, 2), sound_at(25, 2), .Commit], 1)
+            == lines(["opened", "partial:a b", "partial: c", "final:a b c", "committed", "closed"])
     }
     std.sync.Channel.release(move sizes)
 }
@@ -161,6 +180,20 @@ test "Clear jette la prise en cours, entendue ou encore en attente" {
         assert heard("fr", move waiting, 2) == lines([
             "opened", "partial:a", "final:a", "committed", "cleared", "partial:c", "final:c", "committed", "closed",
         ])
+        // Deux Clear en retard sont confirmés tous les deux.
+        let input = std.sync.Channel.new<LiveIn>(0)
+        let output = std.sync.Channel.new<LiveOut>(0)
+        let twice: Vec<LiveIn> = [sound_at(1, 2), .Clear, sound_at(2, 2), .Clear, sound_at(3, 2), .Commit]
+        for m in twice { send(input, m.clone()) }
+        scope {
+            let session = fork { LiveTranscriber.session(LiveOptions { sample_rate: 16000, language: "fr" }, input, output) }
+            assert until(output, "committed")
+                == lines(["opened", "cleared", "cleared", "partial:c", "final:c", "committed"])
+            std.sync.Channel.close(input)
+            let _ = std.tasks.Task.join(move session)
+        }
+        std.sync.Channel.release(move input)
+        std.sync.Channel.release(move output)
         // Déjà entendu.
         let input = std.sync.Channel.new<LiveIn>(0)
         let output = std.sync.Channel.new<LiveOut>(0)

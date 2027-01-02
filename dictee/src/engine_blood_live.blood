@@ -120,9 +120,9 @@ struct Dictation {
     /// Les octets de son en attente, et ceux déjà calculés du premier élément.
     bytes: u64 = 0
     used: u64 = 0
-    /// La prise de parole en cours, et ce qui en est parti en `Partial`.
+    /// La prise de parole en cours, et le nombre de ses mots partis en `Partial`.
     hearing: Option<Hearing> = .None
-    sent: str = ""
+    sent: u64 = 0
 }
 
 /// Mène la session jusqu'à la fermeture de l'entrée, l'annulation ou un échec. À chaque tour, toute l'entrée est lue,
@@ -166,7 +166,7 @@ priv fn take(mut d: Dictation, move message: LiveIn, output: std.sync.Channel<Li
         .Commit => d.waiting.push(.Commit),
         .Clear => {
             // Le son de la prise vidée qui attend encore ne sera pas calculé.
-            while !d.waiting.is_empty() && !(d.waiting[d.waiting.len() - 1] is .Commit) {
+            while !d.waiting.is_empty() && d.waiting[d.waiting.len() - 1] is .Sound(_) {
                 if (d.waiting.pop() ?? .Commit) is .Sound(pcm) {
                     // Le premier élément a pu être calculé en partie, ce qui est déjà décompté.
                     let done: u64 = if d.waiting.is_empty() { d.used } else { 0 }
@@ -198,7 +198,7 @@ priv fn step(mut d: Dictation, output: std.sync.Channel<LiveOut>) -> bool needs 
     let tail = resampler_finish(mut d.resampler)
     if next is .Clear {
         d.hearing = .None
-        d.sent = ""
+        d.sent = 0
         return output.send(.Cleared).is_ok()
     }
     // Les derniers échantillons du rééchantillonnage appartiennent à la prise validée ; `Final` porte leurs mots.
@@ -213,7 +213,7 @@ priv fn step(mut d: Dictation, output: std.sync.Channel<LiveOut>) -> bool needs 
         },
         .None => "",
     }
-    d.sent = ""
+    d.sent = 0
     output.send(.Final(text)).is_ok() && output.send(.Committed).is_ok()
 }
 
@@ -234,14 +234,31 @@ priv fn heard_by(mut d: Dictation, x: [f32]) -> str needs { Ear } {
     stable
 }
 
+/// Vrai si `word` porte au moins une lettre ou un chiffre.
+priv fn is_word(word: str) -> bool {
+    for c: u32 in word.chars() {
+        if std.text.is_alphanumeric(std.text.Char(c)) { return true }
+    }
+    false
+}
+
 /// Donne du son à l'oreille et envoie en `Partial` les mots stables qui ne sont pas encore partis.
 priv fn hear_sound(mut d: Dictation, x: [f32], output: std.sync.Channel<LiveOut>) -> bool needs { Ear } {
     if x.is_empty() { return true }
     if !opened(mut d, output) { return false }
     let stable = heard_by(mut d, x)
-    // Un texte stable qui ne commence plus par ce qui est parti n'émet rien : `Final` corrige.
-    if stable.len() <= d.sent.len() || !stable.starts_with(d.sent) { return true }
-    let delta: str = stable[d.sent.len()..].clone()
-    d.sent = move stable
+    // Les mots partis se comptent : leur graphie peut encore changer (casse, virgule, points d'une pause), ce que
+    // `Final` corrige. Un signe seul n'est pas un mot.
+    let words: Vec<str> = []
+    for word in py_split(stable) {
+        if is_word(word) { words.push(word.clone()) }
+    }
+    if words.len() <= d.sent { return true }
+    let delta = ""
+    for i in d.sent..words.len() {
+        if i > 0 { delta.push(" ") }
+        delta.push(words[i])
+    }
+    d.sent = words.len()
     output.send(.Partial(delta)).is_ok()
 }
