@@ -115,7 +115,7 @@ La langue est donnée à chaque appel, et le modèle la devine quand elle est `a
 
 Pour une réunion, Nemotron écoute d'abord tout le fichier par tranches de 30 s, puis chaque tour de parole est découpé et écrit comme un morceau. Le résultat est une suite de mots portant leur locuteur, donc `label_speakers`, `build_segments` et les formats restent tels quels.
 
-`ready()` rend toujours vrai, puisque les modèles sont chargés avant l'écoute. `speakers_progress` garde son estimation à partir du temps écoulé, avec une vitesse relevée sur le serveur.
+`ready()` rend toujours vrai, puisque les modèles sont chargés avant l'écoute. `speakers_progress` estime l'avancement à partir du temps écoulé depuis le vrai départ de la réunion, avec une vitesse relevée sur le serveur ; une réunion qui attend son tour reste à 0.
 
 ### Instants des mots
 
