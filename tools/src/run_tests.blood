@@ -178,6 +178,25 @@ test "un modèle du compose se lit avec sa valeur par défaut" {
     assert found == ["ASR_MODEL_URL=https://a/b.gguf"]
 }
 
+fn run_stale(env: str) -> Vec<str> {
+    let models: Vec<str> = ["ASR_MODEL_URL=https://a/new.gguf", "ASR_MODEL_SHA256=abc", "VAD_MODEL_URL=https://a/vad"]
+    run_stale_models(env, models.view_of())
+}
+
+test "un .env gardé ne remplace un modèle du compose que si sa valeur diffère" {
+    assert run_stale("ASR_MODEL_URL=https://a/new.gguf\nASR_MODEL_SHA256=abc\nVAD_MODEL_URL=https://a/vad\n").is_empty()
+    assert run_stale("HF_TOKEN=x\n").is_empty()
+    assert run_stale("ASR_MODEL_URL=\nASR_MODEL_SHA256=''\n").is_empty()
+    assert run_stale("VAD_MODEL_URL=https://a/old\nASR_MODEL_URL=https://a/old.gguf\n") == ["ASR_MODEL_URL", "VAD_MODEL_URL"]
+    assert run_stale("ASR_MODEL_URL=\"https://a/new.gguf\"\nASR_MODEL_SHA256='abc' # note\n").is_empty()
+    assert run_stale("export ASR_MODEL_SHA256 = abc # note\n").is_empty()
+    assert run_stale("ASR_MODEL_SHA256=\"old\"\n") == ["ASR_MODEL_SHA256"]
+    assert run_stale("# ASR_MODEL_SHA256=old\n  #VAD_MODEL_URL=old\n").is_empty()
+    // Comme compose, la dernière ligne d'un nom l'emporte.
+    assert run_stale("ASR_MODEL_SHA256=old\nASR_MODEL_SHA256=abc\n").is_empty()
+    assert run_stale("ASR_MODEL_SHA256=abc\nexport ASR_MODEL_SHA256=old\n") == ["ASR_MODEL_SHA256"]
+}
+
 test "l'aide ne cite plus les commandes de l'ancien moteur" {
     assert USAGE.contains("integration") && USAGE.contains("s2s-check")
     assert !USAGE.contains("check-crispasr") && !USAGE.contains("live-words")

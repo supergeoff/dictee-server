@@ -19,8 +19,57 @@ pub fn run_model_lines(compose: str) -> Vec<str> {
     out
 }
 
-/// Le `.env` de test pour `compose.integration.yaml` : les valeurs OIDC sont factices. Les modèles y sont recopiés pour
-/// qu'on les remplace sans toucher au compose.
+/// La valeur d'une ligne de `.env` comme compose la lit : sans ses guillemets, ni le commentaire qui la suit.
+fn run_env_unquoted(raw: str) -> str {
+    let text: str = raw.trim()
+    for quote in ["\"", "'"] {
+        if !text.starts_with(quote) { continue }
+        let rest: str = text[1..].clone()
+        let end = rest.find(quote) ?? continue
+        return rest[0..end].clone()
+    }
+    text[0..text.find(" #") ?? text.len()].trim()
+}
+
+/// Les noms des modèles auxquels le texte d'un `.env` donne une autre valeur que `defaults` (des lignes `NOM=valeur`).
+/// Une ligne absente, vide ou en commentaire laisse la valeur du compose.
+pub fn run_stale_models(env: str, defaults: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for model in defaults {
+        let cut = model.find("=") ?? continue
+        let name: str = model[0..cut].clone()
+        let value = ""
+        for line in env.lines() {
+            let text: str = line.trim()
+            let text: str = if text.starts_with("export ") { text[7..].trim() } else { text }
+            let at = text.find("=") ?? continue
+            if text[0..at].trim() == name { value = run_env_unquoted(text[at + 1..].clone()) }
+        }
+        if !value.is_empty() && value != model[cut + 1..] { out.push(name) }
+    }
+    out
+}
+
+/// Vrai si le `.env` gardé laisse les modèles du compose ; sinon, dit pourquoi, sans aucune valeur.
+fn run_keeps_models() -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let models = run_model_lines(std.sys.Fs.read_text("compose.integration.yaml") ?? "")
+    let env: Option<str> = (try std.sys.Fs.read_text(".env")).ok()
+    let .Some(env) = env else {
+        run_eprint("lecture de .env impossible")
+        return false
+    }
+    if models.is_empty() {
+        run_eprint("modèles introuvables dans compose.integration.yaml : lancer la commande à la racine du dépôt")
+        return false
+    }
+    let stale = run_stale_models(env, models.view_of())
+    if stale.is_empty() { return true }
+    run_eprint("le .env présent remplace des modèles du compose : ${std.text.join(stale, ", ")}. Le régénérer : blood run tools.main -- make-env > .env")
+    false
+}
+
+/// Le `.env` de test pour `compose.integration.yaml` : les valeurs OIDC sont factices. Les modèles y sont recopiés du
+/// compose.
 pub fn run_env_file(hf_token: str, ptts_model: str, service_key: str, session_secret: str, models: [str]) -> str {
     let lines: [str; 12] = [
         "DEFAULT_VOICE=Lucien",
@@ -106,9 +155,10 @@ fn run_write_env(text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 /// La sous-commande `integration` : la stack complète avec les vrais modèles, puis tous les contrôles. La stack reste
-/// démarrée à la fin, `down` l'arrête. Un `.env` déjà présent est gardé.
+/// démarrée à la fin, `down` l'arrête. Un `.env` déjà présent est gardé, sauf s'il remplace un modèle du compose : la
+/// commande s'arrête alors avant toute construction.
 pub fn run_integration() -> u8 needs { RunWorld } {
-    // Un `.env` présent n'est pas lu ici, et n'est donc jamais écrasé, quel que soit son contenu.
+    // Un `.env` présent n'est jamais écrasé, quel que soit son contenu.
     let present: Option<bool> = try std.sys.Fs.exists(".env")
     let .Some(present) = present else {
         run_eprint("impossible de savoir si .env existe : il n'est ni lu ni écrit")
@@ -120,6 +170,8 @@ pub fn run_integration() -> u8 needs { RunWorld } {
             run_eprint("écriture de .env impossible")
             return 1
         }
+    } else if !run_keeps_models() {
+        return 1
     }
     let up = run_compose(["up", "-d", "--build"], true)
     if up.code != 0 {
