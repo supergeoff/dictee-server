@@ -1,0 +1,374 @@
+/// Tests de la dictée en direct intégrée : des sessions avec une fausse oreille, puis avec les vrais TinyASR.
+namespace dictee
+
+/// La fausse oreille. Chaque son commence par une valeur, son « niveau » : le niveau k ajoute la k-ième lettre quand
+/// elle n'est pas déjà la dernière, et le niveau 9 remplace tout par « z », comme un texte stable révisé. `sizes` note la
+/// longueur de chaque son entendu. La langue `ja` n'est connue d'aucun modèle.
+layer FakeEar(sizes: std.sync.Channel<u64>): Ear {
+    fn open(language: str) -> Option<Hearing> {
+        if language == "ja" { return .None }
+        .Some(Hearing { model: 0, voice: .None, text: "" })
+    }
+
+    fn hear(mut h: Hearing, x: [f32]) -> str {
+        let _ = sizes.try_send(x.len())
+        let level = (x[x.len() / 2] * 32768.0).to_f64().round_ties_even().to_i64()
+        if level == 9 {
+            h.text = "z"
+        } else if level >= 1 && level <= 8 {
+            let word: str = "abcdefgh"[level.to_u64() - 1..level.to_u64()].clone()
+            if !h.text.ends_with(word) {
+                if !h.text.is_empty() { h.text.push(" ") }
+                h.text.push(word)
+            }
+        }
+        h.text.clone()
+    }
+
+    fn end(mut h: Hearing) -> str { h.text.clone() }
+}
+
+/// Les sessions de `BloodLive`, avec l'oreille de l'appelant à la place des modèles.
+layer EarLive(max_sessions: u64): LiveTranscriber needs { Ear, std.tasks.Tasks } {
+    let open: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn server_vad() -> bool { false }
+
+    fn many_commits() -> bool { true }
+
+    fn session(options: LiveOptions, input: std.sync.Channel<LiveIn>, output: std.sync.Channel<LiveOut>) {
+        hold_session(open, max_sessions, options, input, output)
+    }
+}
+
+/// `tenths` dixièmes de seconde à 16 kHz, au niveau `level`.
+fn sound_at(level: u8, tenths: u64) -> LiveIn {
+    let pcm: Vec<u8> = []
+    for _ in 0..1600 * tenths {
+        pcm.push(level)
+        pcm.push(0u8)
+    }
+    .Audio(pcm)
+}
+
+/// Les événements d'une session qui trouve `messages` déjà en attente, jusqu'au `commits`-ième `committed`.
+fn heard(language: str, move messages: Vec<LiveIn>, commits: u64) -> Vec<str> needs { LiveTranscriber, std.tasks.Tasks } {
+    let input = std.sync.Channel.new<LiveIn>(0)
+    let output = std.sync.Channel.new<LiveOut>(0)
+    for m in messages { send(input, m.clone()) }
+    let seen: Vec<str> = []
+    scope {
+        let lang: str = language.clone()
+        let session = fork { LiveTranscriber.session(LiveOptions { sample_rate: 16000, language: lang.clone() }, input, output) }
+        for _ in 0..commits {
+            for e in until(output, "committed") { seen.push(e.clone()) }
+        }
+        std.sync.Channel.close(input)
+        let _ = std.tasks.Task.join(move session)
+        for e in until(output, "closed") { seen.push(e.clone()) }
+    }
+    std.sync.Channel.release(move input)
+    std.sync.Channel.release(move output)
+    seen
+}
+
+fn lines(list: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in list { out.push(l.clone()) }
+    out
+}
+
+test "chaque mot stable part une seule fois, puis Commit rend le texte entier" {
+    let sizes = std.sync.Channel.unbounded<u64>()
+    provide { std.tasks.PoolTasks, FakeEar(sizes), EarLive(1) } {
+        let messages: Vec<LiveIn> = [sound_at(1, 2), sound_at(2, 2), sound_at(2, 2), sound_at(3, 2), .Commit]
+        assert heard("fr", move messages, 1)
+            == lines(["opened", "partial:a", "partial: b", "partial: c", "final:a b c", "committed", "closed"])
+    }
+    std.sync.Channel.release(move sizes)
+}
+
+test "un son est donné à l'oreille par parts de 0,2 s au plus" {
+    let sizes = std.sync.Channel.unbounded<u64>()
+    provide { std.tasks.PoolTasks, FakeEar(sizes), EarLive(1) } {
+        let _ = heard("fr", [sound_at(1, 5), .Commit], 1)
+        let seen: Vec<u64> = []
+        while sizes.try_recv() is .Ok(n) { seen.push(n) }
+        assert seen == [3200u64, 3200, 1600]
+    }
+    std.sync.Channel.release(move sizes)
+}
+
+test "la fin du rééchantillonnage va à l'oreille avant la fin de la prise" {
+    let sizes = std.sync.Channel.unbounded<u64>()
+    provide { std.tasks.PoolTasks, FakeEar(sizes), EarLive(1) } {
+        let input = std.sync.Channel.new<LiveIn>(0)
+        let output = std.sync.Channel.new<LiveOut>(0)
+        // 0,5 s à 24 kHz, puis une seconde prise : chacune rend 8 000 échantillons à 16 kHz.
+        for _ in 0..2 {
+            send(input, .Audio(Vec.filled<u8>(24000, 0)))
+            send(input, .Commit)
+        }
+        scope {
+            let session = fork { LiveTranscriber.session(LiveOptions { sample_rate: 24000, language: "fr" }, input, output) }
+            let _ = until(output, "committed")
+            let _ = until(output, "committed")
+            std.sync.Channel.close(input)
+            let _ = std.tasks.Task.join(move session)
+        }
+        let total: u64 = 0
+        while sizes.try_recv() is .Ok(n) { total += n }
+        assert total == 16000
+        std.sync.Channel.release(move input)
+        std.sync.Channel.release(move output)
+    }
+    std.sync.Channel.release(move sizes)
+}
+
+test "deux Commit rendent deux textes dans l'ordre, sans mot de l'un dans l'autre" {
+    let sizes = std.sync.Channel.unbounded<u64>()
+    provide { std.tasks.PoolTasks, FakeEar(sizes), EarLive(1) } {
+        let messages: Vec<LiveIn> = [sound_at(1, 2), .Commit, sound_at(2, 2), .Commit]
+        assert heard("fr", move messages, 2) == lines([
+            "opened", "partial:a", "final:a", "committed", "partial:b", "final:b", "committed", "closed",
+        ])
+    }
+    std.sync.Channel.release(move sizes)
+}
+
+test "Commit sans aucun mot rend un texte vide" {
+    let sizes = std.sync.Channel.unbounded<u64>()
+    provide { std.tasks.PoolTasks, FakeEar(sizes), EarLive(1) } {
+        assert heard("fr", [.Commit], 1) == lines(["opened", "final:", "committed", "closed"])
+    }
+    std.sync.Channel.release(move sizes)
+}
+
+test "un texte stable qui ne commence plus par ce qui est parti n'émet rien, et Final corrige" {
+    let sizes = std.sync.Channel.unbounded<u64>()
+    provide { std.tasks.PoolTasks, FakeEar(sizes), EarLive(1) } {
+        let messages: Vec<LiveIn> = [sound_at(1, 2), sound_at(9, 2), .Commit]
+        assert heard("fr", move messages, 1) == lines(["opened", "partial:a", "final:z", "committed", "closed"])
+    }
+    std.sync.Channel.release(move sizes)
+}
+
+test "Clear jette la prise en cours, entendue ou encore en attente" {
+    let sizes = std.sync.Channel.unbounded<u64>()
+    provide { std.tasks.PoolTasks, FakeEar(sizes), EarLive(1) } {
+        // En attente : le son d'avant le Clear n'est pas entendu, celui d'avant le Commit l'est.
+        let waiting: Vec<LiveIn> = [sound_at(1, 2), .Commit, sound_at(2, 2), .Clear, sound_at(3, 2), .Commit]
+        assert heard("fr", move waiting, 2) == lines([
+            "opened", "partial:a", "final:a", "committed", "cleared", "partial:c", "final:c", "committed", "closed",
+        ])
+        // Déjà entendu.
+        let input = std.sync.Channel.new<LiveIn>(0)
+        let output = std.sync.Channel.new<LiveOut>(0)
+        scope {
+            let session = fork { LiveTranscriber.session(LiveOptions { sample_rate: 16000, language: "fr" }, input, output) }
+            send(input, sound_at(1, 2))
+            assert until(output, "partial:a") == lines(["opened", "partial:a"])
+            send(input, .Clear)
+            assert next(output) == "cleared"
+            send(input, sound_at(2, 2))
+            send(input, .Commit)
+            assert until(output, "committed") == lines(["partial:b", "final:b", "committed"])
+            std.sync.Channel.close(input)
+            let _ = std.tasks.Task.join(move session)
+        }
+        std.sync.Channel.release(move input)
+        std.sync.Channel.release(move output)
+    }
+    std.sync.Channel.release(move sizes)
+}
+
+test "une session de trop est refusée, et la place se libère à la fin d'une autre" {
+    let sizes = std.sync.Channel.unbounded<u64>()
+    provide { std.tasks.PoolTasks, FakeEar(sizes), EarLive(1) } {
+        let input = std.sync.Channel.new<LiveIn>(0)
+        let output = std.sync.Channel.new<LiveOut>(0)
+        scope {
+            let session = fork { LiveTranscriber.session(LiveOptions { sample_rate: 16000, language: "fr" }, input, output) }
+            assert next(output) == "opened"
+            assert heard("fr", [], 0) == lines(["failed:EngineOverloaded", "closed"])
+            std.tasks.Task.cancel(move session)
+        }
+        assert next(output) == "closed"
+        assert heard("fr", [.Commit], 1)[0] == "opened"
+        std.sync.Channel.release(move input)
+        std.sync.Channel.release(move output)
+    }
+    std.sync.Channel.release(move sizes)
+}
+
+test "une langue qu'aucun modèle ne connaît échoue, et rend sa place" {
+    let sizes = std.sync.Channel.unbounded<u64>()
+    provide { std.tasks.PoolTasks, FakeEar(sizes), EarLive(1) } {
+        assert heard("ja", [], 0) == lines(["failed:EngineError", "closed"])
+        assert heard("fr", [.Commit], 1)[0] == "opened"
+    }
+    std.sync.Channel.release(move sizes)
+}
+
+test "sans langue imposée, le français" {
+    assert wanted_language("auto") == "fr"
+    assert wanted_language("AUTO") == "fr"
+    assert wanted_language("") == "fr"
+    assert wanted_language("en-US") == "en-US"
+}
+
+test "au-delà de 120 s en attente le son est refusé, et la session continue" {
+    let sizes = std.sync.Channel.unbounded<u64>()
+    provide { std.tasks.PoolTasks, FakeEar(sizes), EarLive(1) } {
+        let messages: Vec<LiveIn> = []
+        for _ in 0..130 { messages.push(sound_at(1, 10)) }
+        messages.push(.Commit)
+        // Une fois la file calculée, le son est de nouveau pris.
+        let input = std.sync.Channel.new<LiveIn>(0)
+        let output = std.sync.Channel.new<LiveOut>(0)
+        for m in messages { send(input, m.clone()) }
+        scope {
+            let session = fork { LiveTranscriber.session(LiveOptions { sample_rate: 16000, language: "fr" }, input, output) }
+            assert next(output) == "opened"
+            for _ in 0..10 { assert next(output) == "overloaded" }
+            assert until(output, "committed") == lines(["partial:a", "final:a", "committed"])
+            send(input, sound_at(2, 2))
+            send(input, .Commit)
+            assert until(output, "committed") == lines(["partial:b", "final:b", "committed"])
+            std.sync.Channel.close(input)
+            let _ = std.tasks.Task.join(move session)
+        }
+        std.sync.Channel.release(move input)
+        std.sync.Channel.release(move output)
+    }
+    std.sync.Channel.release(move sizes)
+}
+
+test "la fermeture de l'entrée ferme la sortie sans autre message" {
+    let sizes = std.sync.Channel.unbounded<u64>()
+    provide { std.tasks.PoolTasks, FakeEar(sizes), EarLive(1) } {
+        let input = std.sync.Channel.new<LiveIn>(0)
+        let output = std.sync.Channel.new<LiveOut>(0)
+        send(input, sound_at(1, 2))
+        send(input, .Commit)
+        std.sync.Channel.close(input)
+        LiveTranscriber.session(LiveOptions { sample_rate: 16000, language: "fr" }, input, output)
+        assert until(output, "closed") == lines(["opened", "closed"])
+        std.sync.Channel.release(move input)
+        std.sync.Channel.release(move output)
+    }
+    std.sync.Channel.release(move sizes)
+}
+
+/// La mémoire du processus, en Mo, d'après `/proc/self/status` ; `field` vaut `VmRSS` ou `VmHWM`.
+fn memory_mb(field: str) -> u64 needs { std.sys.Fs } {
+    let status: str = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    for line in status.split("\n") {
+        if !line.starts_with(field) { continue }
+        let digits = ""
+        for c: u32 in line.chars() {
+            if c >= '0' && c <= '9' { digits.push_scalar(c) }
+        }
+        return (std.num.parse_f64(digits) ?? 0.0).to_u64() / 1024
+    }
+    0
+}
+
+/// Envoie `pcm` (16 kHz) à la vitesse de la parole, par parts de 0,1 s, avec un Commit au milieu et un à la fin. Rend,
+/// pour chacun, les millisecondes entre le Commit et son `Final`, et le nombre d'octets et de `Partial` de sa prise.
+fn real_time(pcm: [u8], language: str) -> Vec<(u64, u64, u64)> needs { LiveTranscriber, std.sys.Clock, std.tasks.Tasks } {
+    let input = std.sync.Channel.new<LiveIn>(0)
+    let output = std.sync.Channel.new<LiveOut>(0)
+    let found: Vec<(u64, u64, u64)> = []
+    scope {
+        let lang: str = language.clone()
+        let session = fork { LiveTranscriber.session(LiveOptions { sample_rate: 16000, language: lang.clone() }, input, output) }
+        assert next(output) == "opened"
+        let half = pcm.len() / 6400 * 3200
+        let partials: u64 = 0
+        for (from, to) in [(0u64, half), (half, pcm.len())] {
+            let started = std.sys.Clock.now()
+            let at = from
+            while at < to {
+                let end = std.num.min(at + 3200, to)
+                send(input, .Audio(pcm[at..end].to_vec()))
+                at = end
+                let due = started + (at - from) * 31250
+                let now = std.sys.Clock.now()
+                if due > now { let _ = try std.tasks.sleep(std.time.nanos(due - now)) }
+                while output.try_recv() is .Ok(e) { if e is .Partial(_) { partials += 1 } }
+            }
+            let asked = std.sys.Clock.now()
+            send(input, .Commit)
+            loop {
+                let .Ok(event) = move try output.recv() else { break }
+                if event is .Final(text) {
+                    found.push(((std.sys.Clock.now() - asked) / 1_000_000, text.len(), partials))
+                }
+                if event is .Partial(_) { partials += 1 }
+                if event is .Committed { break }
+            }
+            partials = 0
+        }
+        std.sync.Channel.close(input)
+        let _ = std.tasks.Task.join(move session)
+    }
+    std.sync.Channel.release(move input)
+    std.sync.Channel.release(move output)
+    found
+}
+
+/// Les millisecondes de calcul d'une session qui trouve tout `pcm` en attente.
+fn all_at_once(pcm: [u8]) -> u64 needs { LiveTranscriber, std.sys.Clock, std.tasks.Tasks } {
+    let input = std.sync.Channel.new<LiveIn>(0)
+    let output = std.sync.Channel.new<LiveOut>(0)
+    send(input, .Audio(pcm.to_vec()))
+    send(input, .Commit)
+    let started = std.sys.Clock.now()
+    scope {
+        let session = fork { LiveTranscriber.session(LiveOptions { sample_rate: 16000, language: "fr" }, input, output) }
+        let _ = until(output, "committed")
+        std.sync.Channel.close(input)
+        let _ = std.tasks.Task.join(move session)
+    }
+    std.sync.Channel.release(move input)
+    std.sync.Channel.release(move output)
+    (std.sys.Clock.now() - started) / 1_000_000
+}
+
+/// La voix vient du WAV 16 kHz que nomme DICTEE_TEST_WAV, les modèles de DICTEE_TEST_MODELS ; sans l'un d'eux, ne
+/// fait rien. Les journaux portent des durées et des longueurs, jamais de texte.
+@tag("models")
+test "deux dictées en direct simultanées rendent leur texte final en moins d'une seconde" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let folder = std.sys.Env.var("DICTEE_TEST_MODELS") ?? ""
+        let path = std.sys.Env.var("DICTEE_TEST_WAV") ?? ""
+        if folder.is_empty() || path.is_empty() { return }
+        let models = open_live_models(folder)?
+        provide { VoiceEar(models, 4) } {
+            assert (Ear.open("fr") ?? Hearing { model: 9, voice: .None, text: "" }).model == 0
+            assert (Ear.open("auto") ?? Hearing { model: 9, voice: .None, text: "" }).model == 0
+            assert (Ear.open("en") ?? Hearing { model: 9, voice: .None, text: "" }).model == 1
+            assert Ear.open("ja") is .None
+        }
+        let wav = std.sys.Fs.read(path)?
+        // L'en-tête WAV de 44 octets est sauté.
+        let pcm = wav.view_of()[44..wav.len()]
+        let seconds = pcm.len() / 32000
+        std.sys.Stdio.eprintln("modèles ouverts : ${memory_mb("VmRSS")} Mo")
+        provide { BloodLive(models, 2, 4) } {
+            let both = std.tasks.par_map_dynamic(["fr", "auto"], 1) { language => real_time(pcm, language) }
+            std.sys.Stdio.eprintln("deux sessions : ${memory_mb("VmRSS")} Mo, au plus haut ${memory_mb("VmHWM")} Mo")
+            for s in 0..both.len() {
+                for i in 0..both[s].len() {
+                    let (ms, bytes, partials) = both[s][i]
+                    std.sys.Stdio.eprintln("session $s, prise $i : final en $ms ms, $bytes octets, $partials partiels")
+                    assert ms < 1000 && bytes > 0 && partials > 0
+                }
+                assert both[s].len() == 2
+            }
+            let ms = all_at_once(pcm)
+            std.sys.Stdio.eprintln("calcul seul : $ms ms pour $seconds s d'audio")
+        }
+    }
+}

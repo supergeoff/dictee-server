@@ -68,3 +68,18 @@ test "la sortie dure autant que l'entrée, à un échantillon près" {
         }
     }
 }
+
+test "un envoi vide et un octet impair en trop ne changent rien" {
+    for rate in [16000u64, 24000] {
+        let r = resampler_new(rate)
+        assert resampler_push(mut r, []).len() == 0
+        let pcm = tone(440.0, rate, 960)
+        let odd = pcm.clone()
+        odd.push(7u8)
+        let plain = resampled(mut r, pcm.view_of(), 960)
+        let out = resampler_push(mut r, odd.view_of())
+        assert resampler_push(mut r, []).len() == 0
+        for v in resampler_finish(mut r) { out.push(v) }
+        assert out == plain
+    }
+}
