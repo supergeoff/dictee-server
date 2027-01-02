@@ -4,6 +4,7 @@
 /// dossier avec `open` (macOS), sauf avec `--no-open`.
 namespace tools
 
+const VOICE_URL: str = "http://127.0.0.1:18003"
 const VOICE_TEXT: str = "Bonjour, voici la voix qui lira vos textes. Elle servira aussi au mode appel d'Open WebUI."
 
 /// Vrai pour le début d'un mp3 : une étiquette ID3, ou une trame MPEG couche 3.
