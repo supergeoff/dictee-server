@@ -1,0 +1,103 @@
+/// Le rééchantillonnage du direct vers 16 kHz, par un filtre passe-bas (sinus cardinal fenêtré par Hann) qui garde son
+/// état d'un envoi au suivant : découper le son autrement ne change rien à la sortie.
+namespace dictee
+
+/// La fréquence de sortie. Les positions se comptent en entiers, en 1/16000 d'échantillon d'entrée.
+const OUT_RATE: u64 = 16000
+
+/// L'état du filtre pour une fréquence d'entrée.
+priv struct Resampler {
+    rate: u64
+    /// Le plus grand diviseur commun des deux fréquences : le pas entre deux distances possibles au filtre.
+    step: u64
+    /// Les échantillons d'entrée que le filtre lit de chaque côté d'un instant.
+    reach: u64
+    /// Le filtre à chaque distance `j * step / 16000` d'un échantillon, jusqu'à `reach`.
+    kernel: Vec<f32>
+    /// Les échantillons d'entrée encore utiles, précédés au départ de `reach` zéros.
+    held: Vec<f32>
+    /// L'instant de la prochaine sortie : l'échantillon `at` de `held`, plus `frac / 16000`.
+    at: u64
+    frac: u64
+}
+
+priv fn resampler_new(rate: u64) -> Resampler {
+    let step = rate
+    let rest = OUT_RATE
+    while rest > 0 {
+        let next = step % rest
+        step = rest
+        rest = next
+    }
+    // La coupure est à 0,45 fois la plus petite des deux fréquences, et le filtre s'arrête à son 16e passage par zéro,
+    // soit à `16 * rate / (0,9 * low)` échantillons d'entrée.
+    let low = std.num.min(rate, OUT_RATE)
+    let width = (160 * rate).to_f64() / (9 * low).to_f64()
+    let reach = (160 * rate + 9 * low - 1) / (9 * low)
+    let kernel: Vec<f32> = []
+    if rate != OUT_RATE {
+        for j in 0..reach * OUT_RATE / step + 1 { kernel.push(tap((j * step).to_f64() / OUT_RATE.to_f64(), width)) }
+    }
+    Resampler { rate, step, reach, kernel, held: Vec.filled<f32>(reach, 0.0), at: reach, frac: 0 }
+}
+
+/// Le filtre à `d` échantillons d'entrée de son centre, nul à partir de `width`, où il fait 16 passages par zéro.
+priv fn tap(d: f64, width: f64) -> f32 {
+    if d >= width { return 0.0 }
+    let x = std.f64.PI * 16.0 * d / width
+    let sinc = if x == 0.0 { 1.0 } else { x.sin() / x }
+    (sinc * (0.5 + 0.5 * (std.f64.PI * d / width).cos())).to_f32()
+}
+
+/// Ajoute du PCM16 mono petit-boutiste, en échantillons entiers, et rend la sortie à 16 kHz qu'il permet de calculer.
+priv fn resampler_push(mut r: Resampler, pcm: [u8]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if r.rate == OUT_RATE {
+        for i in 0..pcm.len() / 2 { out.push(ears.voice.sample(pcm, 2 * i)) }
+        return out
+    }
+    for i in 0..pcm.len() / 2 { r.held.push(ears.voice.sample(pcm, 2 * i)) }
+    while r.at + r.reach < r.held.len() { out.push(resampler_next(mut r)) }
+    // Ce que le filtre ne lira plus est oublié.
+    let gone = r.at + 1 - r.reach
+    let kept: Vec<f32> = []
+    for i in gone..r.held.len() { kept.push(r.held[i]) }
+    r.held = move kept
+    r.at -= gone
+    out
+}
+
+/// Rend les derniers échantillons, le son suivant étant pris pour du silence, et remet l'état à neuf.
+priv fn resampler_finish(mut r: Resampler) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if r.rate == OUT_RATE { return out }
+    let end = r.held.len()
+    for _ in 0..r.reach { r.held.push(0.0) }
+    while r.at < end { out.push(resampler_next(mut r)) }
+    r.held = Vec.filled<f32>(r.reach, 0.0)
+    r.at = r.reach
+    r.frac = 0
+    out
+}
+
+/// L'échantillon de sortie à l'instant courant, qui avance ensuite de `rate / 16000` échantillon d'entrée.
+priv fn resampler_next(mut r: Resampler) -> f32 {
+    let sum = 0.0f32
+    let weights = 0.0f32
+    // L'échantillon `at` et ceux d'avant, puis ceux d'après.
+    for m in 0..r.reach {
+        let w = r.kernel[(m * OUT_RATE + r.frac) / r.step]
+        sum += w * r.held[r.at - m]
+        weights += w
+    }
+    for m in 1..r.reach + 1 {
+        let w = r.kernel[(m * OUT_RATE - r.frac) / r.step]
+        sum += w * r.held[r.at + m]
+        weights += w
+    }
+    r.frac += r.rate
+    r.at += r.frac / OUT_RATE
+    r.frac %= OUT_RATE
+    // La division par la somme des poids garde un son constant à son niveau.
+    sum / weights
+}
