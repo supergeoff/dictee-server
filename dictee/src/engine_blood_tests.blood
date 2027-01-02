@@ -712,14 +712,14 @@ test "une réunion en attente reste à 0, puis compte depuis son vrai départ, j
             let _ = try reached.recv()
             let second = fork { hears(meetings, running, calls, "/b.wav") }
             std.sys.Clock.TestControl.advance(std.time.millis(500))
-            assert running_progress(running, "/a.wav", 10.0) == 5.0
+            assert running_progress(running, "/a.wav", 10.0) == 0.5 * MEETING_SPEED
             assert running_progress(running, "/b.wav", 10.0) == 0.0
             let _ = go.try_send(true)
             let _ = try reached.recv()
             assert running_progress(running, "/a.wav", 10.0) == 0.0
             assert running_progress(running, "/b.wav", 10.0) == 0.0
-            std.sys.Clock.TestControl.advance(std.time.millis(200))
-            assert running_progress(running, "/b.wav", 10.0) == 2.0
+            std.sys.Clock.TestControl.advance(std.time.millis(500))
+            assert running_progress(running, "/b.wav", 10.0) == 0.5 * MEETING_SPEED
             std.sys.Clock.TestControl.advance(std.time.seconds(3600))
             assert running_progress(running, "/b.wav", 10.0) == 9.5
             let _ = go.try_send(true)

@@ -85,7 +85,14 @@ L'image de dictee se compile pour AVX2 par défaut. L'argument de construction `
 
 ### Mémoire et durées
 
-Les mesures suivantes viennent d'une machine de test à 4 cœurs, **pas du serveur de production, qui reste à mesurer**. Les durées des fichiers sont celles d'une compilation AVX2 avec `STT_THREADS=4`, où une réunion utilise 2 fils.
+Sur le serveur de production (6 cœurs AMD EPYC-Milan, sans AVX-512), un essai isolé du 2 janvier 2027 donne, sur des phrases françaises mises bout à bout :
+
+| Mesure | `STT_THREADS=4` | `STT_THREADS=6` |
+|---|---|---|
+| Dictée de 14 s | 1,0 s | 0,8 s |
+| Réunion de 15 min avec locuteurs | 113 s | 85 s |
+
+Les mesures suivantes viennent d'une machine de test à 4 cœurs. Les durées des fichiers sont celles d'une compilation AVX2 avec `STT_THREADS=4`, où une réunion utilise 2 fils.
 
 | Mesure | Résultat |
 |---|---|
@@ -158,7 +165,7 @@ curl -X POST https://<adresse>/v1/audio/transcriptions/trn_…/cancel -H "Author
 L'objet de la tâche donne :
 
 - `status`, qui vaut `queued` (en file), `in_progress` (en cours), `completed` (réussie), `failed` (en échec) ou `cancelled` (annulée) ;
-- `progress`, de 0 à 1 : la part des morceaux traités, ou, pour une réunion, une estimation. Le moteur n'annonce pas d'avancement pour une réunion : dictee l'estime d'après le temps écoulé, à raison de dix secondes d'audio par seconde, une valeur provisoire en attendant la mesure sur le serveur, et l'arrête à 0,95 tant que la tâche n'est pas finie. La barre peut donc attendre longtemps à 0,95 ;
+- `progress`, de 0 à 1 : la part des morceaux traités, ou, pour une réunion, une estimation. Le moteur n'annonce pas d'avancement pour une réunion : dictee l'estime d'après le temps écoulé, à raison de huit secondes d'audio par seconde, la vitesse mesurée sur le serveur, et l'arrête à 0,95 tant que la tâche n'est pas finie. La barre peut donc attendre longtemps à 0,95 ;
 - `output`, une fois la tâche réussie : la réponse dans le format demandé par l'envoi ou le GET, un objet JSON pour `json`, `verbose_json` et `diarized_json`, un texte pour `text`, `srt` et `vtt` ; le VTT avec locuteurs porte des balises comme `<v A>` ;
 - `error`, pour une tâche en échec : un `code` et un `message` ;
 - `created_at`, `completed_at` et `expires_at`, des dates en secondes Unix, ainsi que `duration`, la durée de l'audio en secondes.
