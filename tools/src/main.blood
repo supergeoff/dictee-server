@@ -1,6 +1,9 @@
 /// Les outils du dépôt, une sous-commande par ligne.
 namespace tools
 
+/// L'aide, écrite sur la sortie d'erreur quand la sous-commande manque ou est inconnue.
+pub const USAGE: str = "usage: blood run tools.main -- integration | down | make-env | run | voices | compat | probe-litellm | sync-stack-ui | assets | s2s-check"
+
 pub fn main() -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.TlsRoots, std.sys.Dns, std.sys.Process
@@ -14,8 +17,6 @@ pub fn main() -> u8 needs {
             "down" => run_down(),
             "make-env" => run_make_env(),
             "run" => run_integration_checks(rest.view_of()),
-            "check-crispasr" => run_check_crispasr(rest.view_of()),
-            "live-words" => run_live_words(rest.view_of()),
             "voices" => run_voices(rest.view_of()),
             "compat" => compat(rest),
             "probe-litellm" | "probe" => probe(),
@@ -23,7 +24,7 @@ pub fn main() -> u8 needs {
             "assets" => assets("."),
             "s2s-check" => s2s_check(),
             _ => {
-                std.sys.Stdio.eprintln("usage: blood run tools.main -- integration | down | make-env | run | check-crispasr | live-words | voices | compat | probe-litellm | sync-stack-ui | assets | s2s-check")
+                std.sys.Stdio.eprintln(USAGE)
                 2
             },
         }

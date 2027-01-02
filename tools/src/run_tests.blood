@@ -152,17 +152,43 @@ test "values of the env file" {
     assert run_env_in("AB=1\n", "A") is .None
 }
 
-test "the test env file carries the given values and one engine key twice" {
-    let text = run_env_file("jeton", "hf://m@c", "cle", "service", "secret")
-    assert (run_env_in(text, "CRISPASR_API_KEY") ?? "") == "cle"
-    assert (run_env_in(text, "CRISPASR_API_KEYS") ?? "") == "cle"
-    assert (run_env_in(text, "OPENWEBUI_SERVICE_KEY") ?? "") == "service"
-    assert (run_env_in(text, "HF_TOKEN") ?? "") == "jeton"
-    assert (run_env_in(text, "PTTS_MODEL") ?? "") == "hf://m@c"
-    assert text.ends_with("ggml-silero-v6.2.0.bin\n")
-    let lines: u64 = 0
-    for _ in text.lines() { lines += 1 }
-    assert lines == 28
+test "le .env d'essai porte les dix modèles du compose et rien de l'ancien moteur" {
+    provide { std.sys.SystemFs } {
+        let compose = std.sys.Fs.read_text("compose.integration.yaml")?
+        let models = run_model_lines(compose)
+        assert models.len() == 10
+        let text = run_env_file("jeton", "hf://m@c", "service", "secret", models.view_of())
+        assert (run_env_in(text, "OPENWEBUI_SERVICE_KEY") ?? "") == "service"
+        assert (run_env_in(text, "SESSION_SECRET") ?? "") == "secret"
+        assert (run_env_in(text, "HF_TOKEN") ?? "") == "jeton"
+        assert (run_env_in(text, "PTTS_MODEL") ?? "") == "hf://m@c"
+        for prefix in ["ASR_MODEL", "DIAR_MODEL", "VAD_MODEL", "LIVE_FR_MODEL", "LIVE_EN_MODEL"] {
+            assert (run_env_in(text, "${prefix}_URL") ?? "").starts_with("https://")
+            assert (run_env_in(text, "${prefix}_SHA256") ?? "").len() == 64
+        }
+        for gone in ["CRISPASR", "DIAR_METHOD", "LITELLM_", "CLEANUP_MODEL"] { assert !text.contains(gone) }
+        let lines: u64 = 0
+        for _ in text.lines() { lines += 1 }
+        assert lines == 22
+    }
+}
+
+test "un modèle du compose se lit avec sa valeur par défaut" {
+    let found = run_model_lines("      ASR_MODEL_URL: \"$${ASR_MODEL_URL:-https://a/b.gguf}\"\n      MODEL_DIR: /models\n")
+    assert found == ["ASR_MODEL_URL=https://a/b.gguf"]
+}
+
+test "l'aide ne cite plus les commandes de l'ancien moteur" {
+    assert USAGE.contains("integration") && USAGE.contains("s2s-check")
+    assert !USAGE.contains("check-crispasr") && !USAGE.contains("live-words")
+}
+
+test "s2s-check attend la transcription par dictee" {
+    let commands = s2s_commands("ref", "/depot")
+    let all = ""
+    for args in commands { all.push(std.text.join(args.clone(), " ")) }
+    assert all.contains("DICTEE_API_KEY=test") && !all.contains("CRISPASR")
+    assert all.contains("http://dictee:8000/v1")
 }
 
 test "a command line splits like a shell" {
@@ -277,7 +303,7 @@ test "speakers and progress readings" {
 
 test "CPL-10 : sans HF_TOKEN ou PTTS_MODEL, rien n'est produit et la variable est nommée" {
     for (missing, present) in [("HF_TOKEN", "PTTS_MODEL"), ("PTTS_MODEL", "HF_TOKEN")] {
-        provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.SystemFs } {
             std.sys.Env.Test.set(present, "valeur")
             assert run_make_env() == 1
             assert std.sys.Stdio.Capture.stdout_text()? == ""

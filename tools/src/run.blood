@@ -161,10 +161,10 @@ pub fn run_integration_checks(args: [str]) -> u8 needs { RunWorld } {
     let empty: Vec<(u64, u64, f64)> = []
     let memory = Shared.new_mutex(move empty)
     let state = RunState {
-        key, engine_container: run_container("crispasr"), dictee: run_container("dictee"), memory,
+        key, dictee: run_container("dictee"), memory,
     }
     let containers: Vec<str> = []
-    for service in ["crispasr", "phonon", "dictee"] {
+    for service in ["phonon", "dictee"] {
         let id = run_container(service)
         if !id.is_empty() {
             state.services.push(service.clone())

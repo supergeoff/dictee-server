@@ -39,11 +39,11 @@ pub fn check_concurrency(mut state: RunState) -> str needs { RunWorld } fails { 
     run_expect(short.status == 200 && !short.text.is_empty(), "la courte : HTTP ${short.status} ${short.body}")?
     run_expect(long.0 == 200 && !long.1.is_empty(), "la longue : HTTP ${long.0} ${long.2}")?
     run_expect(long.3 > short.ended_at, "la longue était déjà finie quand la courte a répondu")?
-    let .Some(peak) = state.peak(state.engine, began) else {
-        fail RunFail { message: "aucun relevé de mémoire de ${state.engine} pendant la concurrence" }
+    let .Some(peak) = state.peak("dictee", began) else {
+        fail RunFail { message: "aucun relevé de mémoire de dictee pendant la concurrence" }
     }
-    let limit = run_memory_limit(state.engine)
-    let memory = "pic de ${state.engine} ${fixed(peak / 1073741824.0, 2)} Gio (limite ${fixed(limit / 1073741824.0, 0)} Gio)"
+    let limit = run_memory_limit("dictee")
+    let memory = "pic de dictee ${fixed(peak / 1073741824.0, 2)} Gio (limite ${fixed(limit / 1073741824.0, 0)} Gio)"
     run_expect(peak < limit, memory.clone())?
     "la courte répond en ${fixed(short.seconds, 1)} s, avant la longue qui finit à ${fixed((long.3 - began).to_f64() / 1e9, 1)} s ; $memory"
 }
@@ -205,13 +205,13 @@ pub fn check_stream_hangup(mut state: RunState) -> str needs { RunWorld } fails 
     let delay = "premier delta ${fixed((first_delta - sent_at).to_f64() / 1e9, 1)} s après la fin de l'envoi"
     run_info("audio long de ${fixed(LONG_SECONDS / 60.0, 0)} min : $delay (${fixed((first_delta - started).to_f64() / 1e9, 1)} s après le début), socket fermé ${fixed((hung_up - first_delta).to_f64() / 1e6, 0)} ms après")
     let cpu: Vec<f64> = []
-    while run_since(hung_up) < HANGUP_WINDOW { cpu.push(run_cpu(state.engine_container)?) }
+    while run_since(hung_up) < HANGUP_WINDOW { cpu.push(run_cpu(state.dictee)?) }
     let shown: Vec<str> = []
     for value in cpu { shown.push(fixed(value, 0)) }
-    run_info("CPU de ${state.engine} après le raccroché, pendant ${fixed(HANGUP_WINDOW, 0)} s : [${std.text.join(shown, ", ")}] % (le premier couvre l'instant du raccroché)")
+    run_info("CPU de dictee après le raccroché, pendant ${fixed(HANGUP_WINDOW, 0)} s : [${std.text.join(shown, ", ")}] % (le premier couvre l'instant du raccroché)")
     // Seul le CPU prouve que le fichier abandonné n'est plus traité.
     let last = if cpu.is_empty() { 0.0 } else { cpu[cpu.len() - 1] }
-    run_expect(last < BUSY_CPU, "${state.engine} encore à ${fixed(last, 0)} % de CPU ${fixed(HANGUP_WINDOW, 0)} s après le raccroché")?
+    run_expect(last < BUSY_CPU, "dictee encore à ${fixed(last, 0)} % de CPU ${fixed(HANGUP_WINDOW, 0)} s après le raccroché")?
     let short = run_result(state.key, "dictee", state.fresh_dialogue()?.view_of())?
     run_expect(short.status == 200 && !short.text.is_empty(), "la courte après le raccroché : HTTP ${short.status} ${short.body}")?
     let limit = 2.0 * state.rest_seconds + 5.0
