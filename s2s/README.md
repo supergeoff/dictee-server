@@ -20,6 +20,8 @@ La sonde `blood run tools.main -- probe-litellm` mesure ce que la passerelle ren
 
 `openai_stt_max_window_s: 6` borne à 6 secondes l'audio envoyé à chaque transcription. Sans ce réglage, le service renvoie tout l'audio du tour de parole à chaque transcription partielle, et sur un moteur sans carte graphique le délai monte avec la durée de la prise de parole (2,6 s pour un tour d'environ 15 s). Avec lui, le service coupe le tour au creux le plus calme de la dernière seconde et demie de chaque fenêtre, transcrit chaque fenêtre close une seule fois et ne retranscrit que la fin : sur un tour de 25 s, la transcription finale prend 0,5 s et aucune requête ne dépasse 1,4 s. Une coupe peut tomber dans un mot quand la parole ne marque pas de pause, et la ponctuation change aux coupes ; une fenêtre de 8 secondes coupe moins souvent, pour 0,15 s de plus.
 
+Les délais de transcription cités pour `openai_stt_max_window_s` et ceux du relevé ci-dessous ont été mesurés avec l'ancien moteur de transcription, et ne valent pas pour le moteur intégré.
+
 `speculative_reopen_ms: 400` est le temps pendant lequel le service attend une reprise de la parole avant de publier la transcription finale, qu'Open WebUI attend pour demander la réponse. La valeur par défaut est de 800 ms : avec 400 ms, la transcription arrive 0,4 s plus tôt (mesuré avec de faux moteurs), mais une courte pause au milieu d'une phrase risque davantage de déclencher la réponse. Une phrase que Smart Turn juge inachevée garde son attente de 2 s.
 
 `stream_batch_sentences: 1` envoie chaque phrase du LLM à la synthèse dès qu'elle est complète. La valeur par défaut attend trois phrases : avec de faux moteurs et un LLM qui rend une phrase toutes les 0,5 s, le premier son arrive 1 s plus tôt.

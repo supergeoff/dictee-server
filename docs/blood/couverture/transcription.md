@@ -2,13 +2,12 @@
 
 | Comportement | Cas du banc, ou test Blood |
 |---|---|
-| TRX-01 | `TRX-01/*` (modèles, casse, `diarized_json` forcé, sans modèle, envois mp3 et ogg) |
-| TRX-02 | `TRX-02/{json,text,srt,vtt,verbose-json}`, `TRX-01/diarized-json-sur-clean` |
+| TRX-01 | `TRX-01/*` (modèles, casse, `diarized_json` forcé, sans modèle, envois mp3 et ogg). `dictee/src/modes_tests.blood` : « le modèle et le format choisissent le traitement », « dictee-clean rend le texte brut, comme un nom inconnu » |
 | TRX-03 | `TRX-03/*` (inconnu, casse, vide, champ répété, priorités entre erreurs, champs autour du fichier, fichier absent) |
 | TRX-04 | `TRX-04/*` |
 | TRX-05 | `TRX-05/refusees` |
 | TRX-06 | `TRX-06/*`. Sans test pour la demande de textes partiels : le moteur de fichiers porté n'en rend aucun et son interface ne permet pas d'en demander. |
-| TRX-07 | `TRX-07/*` pour le glossaire de la correction et de la reformulation. CrispASR ne reçoit aucun terme : `dictee/src/engine_file_tests.blood` : « CSP-01 un morceau part en multipart avec la clé, sans aucun terme » ; le complément du glossaire par le prompt : `dictee/src/profile_tests.blood` : « le prompt complète le glossaire sans doublon ». |
+| TRX-07 | Le moteur de fichiers ne reçoit aucun terme. La correction : `TRX-07/*` ; le complément du glossaire par le prompt : `dictee/src/profile_tests.blood` : « le prompt complète le glossaire sans doublon ». |
 | TRX-08 | `TRX-08/*` |
 | TRX-09 | `TRX-09/*`, `SSE-04/morceaux-vides` |
 | TRX-10 | `TRX-10/sans-personne` |
