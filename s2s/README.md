@@ -22,6 +22,8 @@ La sonde `blood run tools.main -- probe-litellm` mesure ce que la passerelle ren
 
 Les délais de transcription cités pour `openai_stt_max_window_s` et ceux du relevé ci-dessous ont été mesurés avec l'ancien moteur de transcription, et ne valent pas pour le moteur intégré.
 
+`model_name: rewrite` désigne l'alias de la passerelle le plus rapide, sans réflexion. L'alias `simple`, utilisé auparavant, n'avait pas de réflexion non plus. Mesuré le 2 janvier 2027 sur 30 requêtes uniques par alias, hors du service, avec un prompt long et un outil de délégation fictif, le premier texte ou appel d'outil arrive en 0,38 s à la médiane contre 0,75 s, et le choix entre répondre et déléguer est juste 26 fois sur 30 contre 18. La clé `CONVERSATION_LITELLM_KEY` doit autoriser cet alias avant la mise à jour du montage, sinon la passerelle refuse chaque réponse.
+
 `speculative_reopen_ms: 400` est le temps pendant lequel le service attend une reprise de la parole avant de publier la transcription finale, qu'Open WebUI attend pour demander la réponse. La valeur par défaut est de 800 ms : avec 400 ms, la transcription arrive 0,4 s plus tôt (mesuré avec de faux moteurs), mais une courte pause au milieu d'une phrase risque davantage de déclencher la réponse. Une phrase que Smart Turn juge inachevée garde son attente de 2 s.
 
 `stream_batch_sentences: 1` envoie chaque phrase du LLM à la synthèse dès qu'elle est complète. La valeur par défaut attend trois phrases : avec de faux moteurs et un LLM qui rend une phrase toutes les 0,5 s, le premier son arrive 1 s plus tôt.
