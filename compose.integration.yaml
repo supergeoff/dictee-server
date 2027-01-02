@@ -9,7 +9,8 @@ x-dictee-build: &dictee-build
 
 services:
   # Télécharge les modèles de transcription avant le démarrage de dictee. Les adresses portent une révision et chaque
-  # fichier son empreinte : un fichier déjà conforme n'est pas retéléchargé.
+  # fichier son empreinte : un fichier déjà conforme n'est pas retéléchargé. Le `.env` peut remplacer un modèle ; les
+  # valeurs par défaut écrites ici sont la référence, et `make-env` les y relit.
   dictee-models:
     build: *dictee-build
     image: dictee-server-integration
@@ -18,16 +19,16 @@ services:
     user: "0"
     command: ["dictee", "pull-models"]
     environment:
-      ASR_MODEL_URL: "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q4_K_M.gguf"
-      ASR_MODEL_SHA256: "96685bb54510d43e6cd7c729d02931a232466721cc4de3cec5d5d4f3438bcf81"
-      DIAR_MODEL_URL: "https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/52a432672732425e4c19765b9fec9b5810e6f4ba/Nemotron-3-Diarization.q8_0.gguf"
-      DIAR_MODEL_SHA256: "08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1"
-      VAD_MODEL_URL: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/688bb321efd4609a4ff1378647faba0a6ce4e48e/models/silero_vad.onnx.gz"
-      VAD_MODEL_SHA256: "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13"
-      LIVE_FR_MODEL_URL: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/688bb321efd4609a4ff1378647faba0a6ce4e48e/models/fr-de.tzf.gz"
-      LIVE_FR_MODEL_SHA256: "bad824503ae2250abab9004e36e863746e540209e01200a2294314e185a6b226"
-      LIVE_EN_MODEL_URL: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/688bb321efd4609a4ff1378647faba0a6ce4e48e/models/en-es-it-pt.tzf.gz"
-      LIVE_EN_MODEL_SHA256: "7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20"
+      ASR_MODEL_URL: "${ASR_MODEL_URL:-https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q4_K_M.gguf}"
+      ASR_MODEL_SHA256: "${ASR_MODEL_SHA256:-96685bb54510d43e6cd7c729d02931a232466721cc4de3cec5d5d4f3438bcf81}"
+      DIAR_MODEL_URL: "${DIAR_MODEL_URL:-https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/52a432672732425e4c19765b9fec9b5810e6f4ba/Nemotron-3-Diarization.q8_0.gguf}"
+      DIAR_MODEL_SHA256: "${DIAR_MODEL_SHA256:-08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1}"
+      VAD_MODEL_URL: "${VAD_MODEL_URL:-https://huggingface.co/TelegramMessenger/TinyASR/resolve/688bb321efd4609a4ff1378647faba0a6ce4e48e/models/silero_vad.onnx.gz}"
+      VAD_MODEL_SHA256: "${VAD_MODEL_SHA256:-4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13}"
+      LIVE_FR_MODEL_URL: "${LIVE_FR_MODEL_URL:-https://huggingface.co/TelegramMessenger/TinyASR/resolve/688bb321efd4609a4ff1378647faba0a6ce4e48e/models/fr-de.tzf.gz}"
+      LIVE_FR_MODEL_SHA256: "${LIVE_FR_MODEL_SHA256:-bad824503ae2250abab9004e36e863746e540209e01200a2294314e185a6b226}"
+      LIVE_EN_MODEL_URL: "${LIVE_EN_MODEL_URL:-https://huggingface.co/TelegramMessenger/TinyASR/resolve/688bb321efd4609a4ff1378647faba0a6ce4e48e/models/en-es-it-pt.tzf.gz}"
+      LIVE_EN_MODEL_SHA256: "${LIVE_EN_MODEL_SHA256:-7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20}"
     volumes:
       - dictee-models:/models
     deploy:

@@ -652,3 +652,9 @@ test "une réunion avec ses personnes, une dictée pendant elle, et son annulati
         }
     }
 }
+
+test "l'avancement d'une réunion s'arrête à 95 % de sa durée" {
+    assert meeting_progress(0.0, 100.0) == 0.0
+    assert meeting_progress(1.0, 100.0) == MEETING_SPEED
+    assert meeting_progress(100000.0, 100.0) == 95.0
+}

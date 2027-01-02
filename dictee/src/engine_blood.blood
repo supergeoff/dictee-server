@@ -192,13 +192,18 @@ layer BloodFile(models: FileModels, threads: u64): FileTranscriber
         }
     }
 
-    fn speakers_progress(elapsed: f64, _duration: f64) -> f64 {
-        elapsed * MEETING_SPEED
+    fn speakers_progress(elapsed: f64, duration: f64) -> f64 {
+        meeting_progress(elapsed, duration)
     }
 
     fn ready() -> bool {
         true
     }
+}
+
+/// L'avancement estimé d'une réunion, en secondes d'audio, plafonné à 95 % : seule sa fin montre 100 %.
+pub fn meeting_progress(elapsed: f64, duration: f64) -> f64 {
+    (elapsed * MEETING_SPEED).min(duration * 0.95)
 }
 
 /// La moitié des fils, arrondie à l'unité supérieure : la part d'une réunion, qui en laisse à une dictée.
