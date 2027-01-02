@@ -4,7 +4,7 @@ dictee est un point d'entrée audio auto-hébergé. Il sert la transcription, la
 
 Chaque utilisateur se connecte avec un fournisseur OIDC sur une petite page de configuration, où il gère ses clés, son glossaire et sa voix.
 
-La spec est dans [`docs/superpowers/specs/2026-10-31-dictee-server-design.md`](docs/superpowers/specs/2026-10-31-dictee-server-design.md), mise à jour pour décrire les tâches, le découpage en morceaux, la dictée en direct et les moteurs par rôle. Le moteur intégré a sa propre spec, [`docs/superpowers/specs/2027-01-01-moteur-blood-design.md`](docs/superpowers/specs/2027-01-01-moteur-blood-design.md), et l'histoire du passage aux moteurs par rôle est dans [`docs/superpowers/specs/2026-11-28-moteurs-audio-design.md`](docs/superpowers/specs/2026-11-28-moteurs-audio-design.md). Les règles du dépôt pour les agents sont dans [`AGENTS.md`](AGENTS.md).
+La spec est dans [`docs/superpowers/specs/2026-10-31-dictee-server-design.md`](docs/superpowers/specs/2026-10-31-dictee-server-design.md), mise à jour pour décrire les tâches, le découpage en morceaux, la dictée en direct et les moteurs par rôle. Le moteur intégré a sa propre spec, [`docs/archive/2027-01-01-moteur-blood-design.md`](docs/archive/2027-01-01-moteur-blood-design.md), et l'histoire du passage aux moteurs par rôle est dans [`docs/archive/2026-11-28-moteurs-audio-design.md`](docs/archive/2026-11-28-moteurs-audio-design.md). Les règles du dépôt pour les agents sont dans [`AGENTS.md`](AGENTS.md).
 
 Les écrans de la page de configuration sont dessinés dans [`design/dictee-server.bleed`](design/dictee-server.bleed), qui s'ouvre avec [Bleed](https://github.com/anomalyco/bleed). Le code fait foi, et un changement d'écran se reporte dans ce fichier. La feuille de style et la police viennent de [Stack UI](https://github.com/supergeoff/stack-ui), version épinglée dans `dictee/package.blood`. Après un changement de version, `blood pkg update stack_ui_web` met à jour `package.lock`, à recopier dans `dictee/package.lock`.
 
@@ -25,13 +25,7 @@ La version Python reste au tag `pre-blood`.
 
 ## Les moteurs
 
-Trois rôles audio passent chacun par un moteur, que trois variables du `.env` nomment. Une valeur absente ou vide vaut le moteur du tableau. Chaque rôle n'a aujourd'hui qu'un moteur : un autre nom arrête dictee au démarrage, avec le nom de la variable. Un ancien `.env` qui porte `STT_ENGINE=crispasr` ou `LIVE_ENGINE=crispasr-stream` empêche donc le démarrage. La couche qui sépare les routes des moteurs permet d'en brancher d'autres sans toucher aux routes.
-
-**Mise à niveau.** Un ancien `.env` porte des variables `ASR_MODEL_URL`, `ASR_MODEL_SHA256`, `DIAR_MODEL_URL`, `DIAR_MODEL_SHA256`, `VAD_MODEL_URL` et `VAD_MODEL_SHA256` qui désignent les modèles de l'ancien moteur. Si le compose du déploiement reprend ces noms pour `dictee-models`, les anciens fichiers sont téléchargés et dictee refuse de démarrer. Avant de déployer :
-
-1. retirez ou remplacez ces six variables, ou écrivez les valeurs en toutes lettres dans le compose ;
-2. retirez `STT_ENGINE` et `LIVE_ENGINE` ;
-3. déployez dictee, avec `DICTEE_API_KEY` renseignée pour s2s, avant le nouveau `s2s/conversation.yaml`.
+Trois rôles audio passent chacun par un moteur, que trois variables du `.env` nomment. Une valeur absente ou vide vaut le moteur du tableau. Chaque rôle n'a aujourd'hui qu'un moteur : un autre nom arrête dictee au démarrage, avec le nom de la variable. La couche qui sépare les routes des moteurs permet d'en brancher d'autres sans toucher aux routes.
 
 | Variable | Rôle | Valeur | Moteur |
 |---|---|---|---|
@@ -108,7 +102,7 @@ La même réunion de 2 min 26 a pris 10,9 s avec AVX-512 et 4 fils, contre 23 s 
 
 Une seule réunion se transcrit à la fois, et Cohere écrit deux parties de 30 s au plus en même temps, réunions comprises. Une demande de plus attend son tour, et une dictée courte passe entre deux parties d'une réunion.
 
-Le dossier `crispasr/` reste dans le dépôt comme solution de repli, que dictee n'utilise pas. En local, l'essai d'intégration fabrique un `.env` d'essai s'il manque, et git l'ignore.
+En local, l'essai d'intégration fabrique un `.env` d'essai s'il manque, et git l'ignore.
 
 ## Utiliser l'API
 

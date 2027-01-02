@@ -11,7 +11,7 @@ Les cas sont dans `bench/src/cases_speech*.blood` et leurs enregistrements dans 
 | CPL-05 | `CPL-05/erreur-de-configuration`, `CPL-04/journal-sur-la-sortie-d-erreur-et-CPL-05/sigterm`, `CFG-01/*` |
 | CPL-06 | `CPL-06/duree-du-cookie`, `CPL-06/session-de-13-jours`, `CPL-06/session-de-15-jours` |
 | CPL-07 | `s2s/gate/src/gate_tests.blood` : « CPL-07 et GAT-10 : le port du relais, l'adresse du service et le délai de connexion » |
-| CPL-08 | `crispasr/src/pull_tests.blood` : « le nom des scripts choisit la commande », « un modèle n'est installé qu'une fois vérifié », « CPL-08 : un fichier conforme n'est pas retéléchargé ». Pour `dictee pull-models` : `dictee/src/pull_tests.blood` : « un modèle n'est installé qu'une fois vérifié », « les cinq fichiers conformes ne sont pas retéléchargés », « un fichier faux déjà en place est remplacé par le bon », « une variable manquante est nommée avant tout téléchargement » |
+| CPL-08 | `dictee/src/pull_tests.blood` : « un modèle n'est installé qu'une fois vérifié », « les cinq fichiers conformes ne sont pas retéléchargés », « un fichier faux déjà en place est remplacé par le bon », « une variable manquante est nommée avant tout téléchargement » |
 | CPL-09 | `tools/src/stackui_tests.blood` : « la copie de Stack UI vient d'un commit, et le binaire l'embarque », « une feuille sans l'URL de la police est refusée » |
 | CPL-10 | `tools/src/run_tests.blood` : « le .env d'essai porte les dix modèles du compose et rien de l'ancien moteur », « CPL-10 : sans HF_TOKEN ou PTTS_MODEL, rien n'est produit et la variable est nommée » |
 | CFG-01 | `CFG-01/*` |

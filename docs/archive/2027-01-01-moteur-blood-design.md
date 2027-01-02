@@ -3,7 +3,7 @@
 - **Date** : 1er janvier 2027
 - **Statut** : design validé le 1er janvier 2027
 - **Spec de référence touchée** : `2026-10-31-dictee-server-design.md`, mise à jour à la fin du chantier (sections 1, 3 à 8)
-- **Plan** : `../plans/2027-01-01-moteur-blood.md`
+- **Plan** : `2027-01-01-moteur-blood.md`
 
 ## Intention
 

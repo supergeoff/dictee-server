@@ -6,7 +6,7 @@ updates:
     cooldown: { default-days: 7 }
     groups: { actions: { patterns: ["*"] } }
   - package-ecosystem: docker
-    directories: ["/crispasr", "/dictee", "/s2s", "/s2s/gate"]
+    directories: ["/dictee", "/s2s", "/s2s/gate"]
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { docker: { patterns: ["*"] } }
