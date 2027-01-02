@@ -266,7 +266,7 @@ Une transcription de fichier sans `stream` crée une tâche, ou en rejoint une i
 - `status` prend les valeurs du mode `background` d'OpenAI : `queued`, `in_progress`, `completed`, `failed`, `cancelled`.
 - `created_at`, `completed_at` et `expires_at` sont des dates en secondes Unix. Les deux dernières valent `null` tant que la tâche n'est pas finie, qu'elle ait réussi, échoué ou été annulée.
 - `duration` est la durée de l'audio, en secondes.
-- `progress` va de 0 à 1 : c'est la part des morceaux traités pour un fichier entier. Pour une réunion, le moteur n'annonce pas d'avancement : dictee l'estime d'après le temps écoulé, à raison de huit secondes d'audio par seconde (vitesse mesurée sur le serveur), et l'arrête à 0,95 tant que la tâche n'est pas finie.
+- `progress` va de 0 à 1 : c'est la part des morceaux traités pour un fichier entier. Pour une réunion, le moteur n'annonce pas d'avancement : dictee l'estime d'après le temps écoulé, à raison de dix secondes d'audio par seconde (vitesse mesurée sur le serveur), et l'arrête à 0,95 tant que la tâche n'est pas finie.
 - `error` vaut `{"code", "message"}` pour une tâche en échec, et `null` sinon. Le code est `overloaded`, `upstream_error`, `interrupted`, ou `server_error` pour une panne imprévue (section 5.5).
 - `output` est toujours présent et vaut `null` tant que la tâche n'a pas réussi. Une fois la tâche réussie, c'est un objet pour `json`, `verbose_json` et `diarized_json`, ou une chaîne pour `text`, `srt` et `vtt`. Le VTT d'une tâche avec locuteurs porte des balises de voix comme `<v A>`.
 
@@ -327,7 +327,7 @@ La reformulation par LLM et le modèle `dictee-clean` ont été retirés. Une re
 
 ### 6.3 `dictee-diarize`
 
-Nemotron écoute d'abord tout le fichier par tranches de 30 s et en tire les tours de parole. Cohere écrit ensuite chaque tour comme un morceau, et chaque mot porte la personne de son tour. Le début et la fin d'un tour viennent de Nemotron, et les instants des mots ne les dépassent pas. Une seule réunion se transcrit à la fois. Pendant ce temps, dictee estime l'avancement d'après le temps écoulé (huit secondes d'audio par seconde, plafonné à 95 % du fichier), et `progress` s'écrit en base au plus toutes les 5 s. Un audio sans mot reconnu rend un texte vide.
+Nemotron écoute d'abord tout le fichier par tranches de 30 s et en tire les tours de parole. Cohere écrit ensuite chaque tour comme un morceau, et chaque mot porte la personne de son tour. Le début et la fin d'un tour viennent de Nemotron, et les instants des mots ne les dépassent pas. Une seule réunion se transcrit à la fois. Pendant ce temps, dictee estime l'avancement d'après le temps écoulé (dix secondes d'audio par seconde, plafonné à 95 % du fichier), et `progress` s'écrit en base au plus toutes les 5 s. Un audio sans mot reconnu rend un texte vide.
 
 dictee renomme les personnes A, B, C dans l'ordre de leur première apparition parmi les mots, et rattache un mot sans personne à la personne du mot qui le précède. Les mots consécutifs d'une même personne forment un segment, et chaque changement de personne ouvre un nouveau segment.
 

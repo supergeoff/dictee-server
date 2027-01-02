@@ -29,8 +29,8 @@ const LEAD_SAMPLES: u64 = 7680
 
 /// Un morceau d'une transcription en continu dure 15 secondes au plus.
 const BUILTIN_STREAM_CHUNK_S: f64 = 15.0
-/// Les secondes d'audio d'une réunion traitées par seconde, mesurées sur le serveur avec `STT_THREADS=4`.
-const MEETING_SPEED: f64 = 8.0
+/// Les secondes d'audio d'une réunion traitées par seconde, mesurées sur le serveur avec `STT_THREADS=6`.
+const MEETING_SPEED: f64 = 10.0
 /// Les réunions qui avancent à la fois, et les appels à Cohere en même temps, réunions comprises.
 const MEETINGS_AT_ONCE: u64 = 1
 const CALLS_AT_ONCE: u64 = 2

@@ -165,7 +165,7 @@ curl -X POST https://<adresse>/v1/audio/transcriptions/trn_…/cancel -H "Author
 L'objet de la tâche donne :
 
 - `status`, qui vaut `queued` (en file), `in_progress` (en cours), `completed` (réussie), `failed` (en échec) ou `cancelled` (annulée) ;
-- `progress`, de 0 à 1 : la part des morceaux traités, ou, pour une réunion, une estimation. Le moteur n'annonce pas d'avancement pour une réunion : dictee l'estime d'après le temps écoulé, à raison de huit secondes d'audio par seconde, la vitesse mesurée sur le serveur, et l'arrête à 0,95 tant que la tâche n'est pas finie. La barre peut donc attendre longtemps à 0,95 ;
+- `progress`, de 0 à 1 : la part des morceaux traités, ou, pour une réunion, une estimation. Le moteur n'annonce pas d'avancement pour une réunion : dictee l'estime d'après le temps écoulé, à raison de dix secondes d'audio par seconde, la vitesse mesurée sur le serveur avec `STT_THREADS=6`, et l'arrête à 0,95 tant que la tâche n'est pas finie. La barre peut donc attendre longtemps à 0,95 ;
 - `output`, une fois la tâche réussie : la réponse dans le format demandé par l'envoi ou le GET, un objet JSON pour `json`, `verbose_json` et `diarized_json`, un texte pour `text`, `srt` et `vtt` ; le VTT avec locuteurs porte des balises comme `<v A>` ;
 - `error`, pour une tâche en échec : un `code` et un `message` ;
 - `created_at`, `completed_at` et `expires_at`, des dates en secondes Unix, ainsi que `duration`, la durée de l'audio en secondes.
