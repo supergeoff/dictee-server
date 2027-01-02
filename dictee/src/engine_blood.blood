@@ -1,5 +1,6 @@
 /// Le moteur intégré (bibliothèque `ears` de blood-stt) : l'ouverture des modèles, qui ne changent plus ensuite et se
-/// partagent en lecture entre les requêtes, puis la transcription d'un morceau. Rien n'est journalisé ici.
+/// partagent en lecture entre les requêtes, puis la transcription d'un morceau ou d'une réunion, sous des limites de
+/// calculs simultanés. Rien n'est journalisé ici.
 namespace dictee
 
 /// Les modèles qui transcrivent les fichiers : Cohere Transcribe, silero et Nemotron.
@@ -25,6 +26,21 @@ const LIVE_FILES: [str; 2] = ["live-fr.tzf.gz", "live-en.tzf.gz"]
 const FRAME_SAMPLES: u64 = 640
 /// Le silence mis devant chaque partie, 480 ms : sans lui, le modèle peut manquer le premier mot.
 const LEAD_SAMPLES: u64 = 7680
+
+/// Un morceau d'une transcription en continu dure 15 secondes au plus.
+const BUILTIN_STREAM_CHUNK_S: f64 = 15.0
+/// Les secondes d'audio d'une réunion traitées par seconde, en attendant la mesure sur le serveur.
+const MEETING_SPEED: f64 = 10.0
+/// Les réunions qui avancent à la fois, et les appels à Cohere en même temps, réunions comprises.
+const MEETINGS_AT_ONCE: u64 = 1
+const CALLS_AT_ONCE: u64 = 2
+/// Nemotron écoute une réunion par tranches de 30 s.
+const LISTEN_SAMPLES: u64 = 480_000
+/// La durée, en centièmes de seconde, après laquelle un tour de parole est coupé à une respiration.
+const TURN_MOST: u64 = 2000
+/// Les octets lus à la fois dans le fichier d'une réunion, et ceux où son en-tête est cherché.
+const MEETING_READ_BYTES: u64 = 1 << 20
+const WAV_HEAD_BYTES: u64 = 4096
 
 priv fn open_file_models(dir: str) -> FileModels
     needs { std.sys.Fs, std.tasks.Tasks, ears.card.Cards } fails { BadModel } {
@@ -86,16 +102,181 @@ priv fn bad_model(name: str, path: str, why: str) -> BadModel {
     BadModel { message: "$name : $reason" }
 }
 
-/// Ce qui écrit un son de 30 s au plus. Les tests en donnent un faux.
+/// Ce qui écrit un son de 30 s au plus, avec `threads` fils au plus. Les tests en donnent un faux.
 pub shareable service Writer {
-    fn write(sound: [f32], language: str) -> str;
+    fn write(sound: [f32], language: str, threads: u64) -> str;
 }
 
 /// Cohere Transcribe sur le processeur.
 priv layer CohereWriter(asr: ears.cohere.Cohere): Writer needs { ears.card.Cards, std.tasks.Tasks } {
-    fn write(sound: [f32], language: str) -> str {
-        asr.hear(sound, cohere_language(language))
+    fn write(sound: [f32], language: str, threads: u64) -> str {
+        provide { ears.par.Few(threads) } { asr.hear(sound, cohere_language(language)) }
     }
+}
+
+/// Fait attendre chaque appel au `Writer` jusqu'à ce qu'un jeton de `calls` soit libre. Un appelant annulé pendant
+/// l'attente reçoit un texte vide, que `hear_piece` jette.
+priv layer TakingTurns(calls: std.sync.Channel<bool>): Writer needs { Writer } {
+    fn write(sound: [f32], language: str, threads: u64) -> str {
+        if (try calls.recv()) is .Err(_) { return "" }
+        defer give_back(calls)
+        Writer.write(sound, language, threads)
+    }
+}
+
+/// Un canal de `n` jetons libres : prendre un jeton le retire, le rendre le remet.
+priv fn tokens_of(n: u64) -> std.sync.Channel<bool> {
+    let tokens = std.sync.Channel.new<bool>(n)
+    for _ in 0..n { give_back(tokens) }
+    tokens
+}
+
+/// Le canal a la place de tous ses jetons : l'envoi passe toujours, même chez un appelant annulé.
+priv fn give_back(tokens: std.sync.Channel<bool>) {
+    let _ = tokens.try_send(true)
+}
+
+priv fn release_tokens(move tokens: std.sync.Channel<bool>) {
+    std.sync.Channel.release(move tokens)
+}
+
+/// Ce qui écoute sans écrire : silero et Nemotron. Les tests en donnent un faux.
+priv shareable service Listening {
+    /// Les images de 40 ms de `x` qui portent une voix.
+    fn voiced(x: [f32]) -> Vec<bool>;
+    /// Les tours de parole de `x`, dans l'ordre, ou `None` quand l'appelant est annulé.
+    fn parts(x: [f32]) -> Option<Vec<ears.talk.Part>>;
+}
+
+priv layer ModelsListening(models: FileModels): Listening needs { std.tasks.Tasks } {
+    fn voiced(x: [f32]) -> Vec<bool> {
+        ears.whole.voiced(models.vad, 0.5, 0.35, x, true)
+    }
+
+    fn parts(x: [f32]) -> Option<Vec<ears.talk.Part>> {
+        let room = ears.who.Room.new()
+        let at: u64 = 0
+        while at < x.len() {
+            if std.tasks.scope_cancelled() { return .None }
+            at = std.num.min(at + LISTEN_SAMPLES, x.len())
+            models.who.hear(mut room, x[..at], at == x.len())
+        }
+        .Some(ears.talk.parts(room.chances, TURN_MOST))
+    }
+}
+
+/// Le moteur de fichiers intégré. Une réunion à la fois, et deux appels à Cohere à la fois, réunions comprises ; une
+/// demande de plus attend son tour. `threads` borne les fils d'un morceau, et une réunion en prend la moitié.
+priv layer BloodFile(models: FileModels, threads: u64): FileTranscriber
+    needs { Writer, std.sys.Fs, std.tasks.Tasks } {
+    let meetings: std.sync.Channel<bool> = tokens_of(MEETINGS_AT_ONCE)
+    defer release_tokens(move meetings)
+    let calls: std.sync.Channel<bool> = tokens_of(CALLS_AT_ONCE)
+    defer release_tokens(move calls)
+
+    fn marks_speakers() -> bool {
+        true
+    }
+
+    fn stream_chunk_s() -> f64 {
+        BUILTIN_STREAM_CHUNK_S
+    }
+
+    fn transcribe_chunk(wav: [u8], language: str) -> Final fails { EngineError } {
+        provide { ears.par.Few(threads), ModelsListening(models) } { hear_dictation(calls, wav, language, threads)? }
+    }
+
+    fn transcribe_speakers(path: str, language: str) -> Final fails { EngineError } {
+        provide { ears.par.Few(half_of(threads)), ModelsListening(models) } {
+            hear_meeting(meetings, calls, path, language, threads)?
+        }
+    }
+
+    fn speakers_progress(elapsed: f64, _duration: f64) -> f64 {
+        elapsed * MEETING_SPEED
+    }
+
+    fn ready() -> bool {
+        true
+    }
+}
+
+/// La moitié des fils, arrondie à l'unité supérieure : la part d'une réunion, qui en laisse à une dictée.
+priv fn half_of(threads: u64) -> u64 {
+    (threads + 1) / 2
+}
+
+/// Un morceau, chaque appel au `Writer` sous un jeton de `calls`.
+priv fn hear_dictation(calls: std.sync.Channel<bool>, wav: [u8], language: str, threads: u64) -> Final
+    needs { Writer, Listening, std.tasks.Tasks } fails { EngineError } {
+    provide { TakingTurns(calls) } { hear_chunk(wav, language, threads)? }
+}
+
+/// Le fichier `path` avec la personne de chaque mot. La réunion garde le jeton de `meetings` du début à la fin, et
+/// attend pour chaque partie un jeton de `calls`, rendu aussitôt : une dictée passe entre deux. `threads` est le
+/// réglage entier, dont la réunion prend la moitié.
+priv fn hear_meeting(
+    meetings: std.sync.Channel<bool>, calls: std.sync.Channel<bool>, path: str, language: str, threads: u64,
+) -> Final needs { Writer, Listening, std.sys.Fs, std.tasks.Tasks } fails { EngineError } {
+    if (try meetings.recv()) is .Err(_) { fail EngineError.Unavailable }
+    defer give_back(meetings)
+    let x = sound_of(path)?
+    let turns = Listening.parts(x.view_of()) ?? fail EngineError.Unavailable
+    let words: Vec<Word> = []
+    provide { TakingTurns(calls) } {
+        for turn in turns {
+            if std.tasks.scope_cancelled() { fail EngineError.Unavailable }
+            // Un tour peut dépasser la fin du son.
+            let end = std.num.min(turn.b * FRAME_SAMPLES, x.len())
+            let start = std.num.min(turn.a * FRAME_SAMPLES, end)
+            if start == end { continue }
+            let sound = x.view_of()[start..end]
+            let speech = Listening.voiced(sound)
+            let heard = hear_piece(
+                sound, speech.view_of(), language, turn.a.to_f64() / 25.0, .Some("${turn.who}"), half_of(threads),
+            )
+            let .Some(found) = move heard else { fail EngineError.Unavailable }
+            for word in found { words.push(word.clone()) }
+        }
+    }
+    final_of(move words)
+}
+
+/// La phrase finale d'une suite de mots.
+priv fn final_of(move words: Vec<Word>) -> Final {
+    let text = ""
+    for word in words {
+        if !text.is_empty() { text.push(" ") }
+        text.push(word.text)
+    }
+    Final { text, words }
+}
+
+/// Les échantillons d'un fichier WAV PCM16 mono 16 kHz, lu par tranches : le son entier n'est gardé qu'une fois.
+priv fn sound_of(path: str) -> Vec<f32> needs { std.sys.Fs } fails { EngineError } {
+    let .Ok(file) = move try std.sys.Fs.open(path, .Read) else { fail EngineError.Failed }
+    defer std.sys.Fs.close_quiet(move file)
+    let size: Option<u64> = try std.sys.Fs.size(file)
+    let total = size ?? fail EngineError.Failed
+    let head = std.bytes.Bytes.new()
+    let got: Option<u64> = try std.sys.Fs.read_at(file, 0, std.num.min(WAV_HEAD_BYTES, total), mut head)
+    if got is .None { fail EngineError.Failed }
+    let data = data_of(head.view_of(), total) ?? fail EngineError.Failed
+    let (from, len) = (data.0, data.1 / 2 * 2)
+    let x = Vec.with_capacity<f32>(len / 2)
+    let chunk = std.bytes.Bytes.with_capacity(std.num.min(MEETING_READ_BYTES, len))
+    while x.len() < len / 2 {
+        if std.tasks.scope_cancelled() { fail EngineError.Unavailable }
+        let want = std.num.min(MEETING_READ_BYTES, len - 2 * x.len())
+        chunk.clear()
+        while chunk.len() < want {
+            let at = from + 2 * x.len() + chunk.len()
+            let got: Option<u64> = try std.sys.Fs.read_at(file, at, want - chunk.len(), mut chunk)
+            if (got ?? 0) == 0 { fail EngineError.Failed }
+        }
+        for i in 0..want / 2 { x.push(ears.voice.sample(chunk.view_of(), 2 * i)) }
+    }
+    x
 }
 
 /// La langue comme Cohere l'attend : un code sans région, ou rien pour qu'il la devine.
@@ -108,15 +289,16 @@ priv fn cohere_language(language: str) -> str {
 /// Écrit les parties parlées de `x` (16 kHz) l'une après l'autre. `speech` dit les images de 40 ms qui portent une
 /// voix, et les instants des mots sont décalés de `offset` secondes. Rend `None` quand l'appelant est annulé : la
 /// partie en cours est alors la dernière.
-priv fn hear_piece(x: [f32], speech: [bool], language: str, offset: f64, speaker: Option<str>) -> Option<Vec<Word>>
-    needs { Writer, std.tasks.Tasks } {
+priv fn hear_piece(
+    x: [f32], speech: [bool], language: str, offset: f64, speaker: Option<str>, threads: u64,
+) -> Option<Vec<Word>> needs { Writer, std.tasks.Tasks } {
     let words: Vec<Word> = []
     for p in ears.whole.pieces(speech, 1) {
         if std.tasks.scope_cancelled() { return .None }
         let sound = Vec.filled<f32>(LEAD_SAMPLES, 0.0)
         let end = std.num.min(p.1 * FRAME_SAMPLES, x.len())
         ears.num.append(mut sound, x[std.num.min(p.0 * FRAME_SAMPLES, end)..end])
-        let text = Writer.write(sound.view_of(), language)
+        let text = Writer.write(sound.view_of(), language, threads)
         for word in spread_words(text, speech, p.0, p.1, offset, speaker) { words.push(word.clone()) }
     }
     if std.tasks.scope_cancelled() { return .None }
@@ -125,35 +307,34 @@ priv fn hear_piece(x: [f32], speech: [bool], language: str, offset: f64, speaker
 
 /// Transcrit un morceau donné en octets WAV, comme `FileTranscriber.transcribe_chunk`. Un morceau sans voix rend un
 /// texte vide sans appeler Cohere, qui invente des mots dans le bruit.
-priv fn hear_chunk(vad: ears.vad.Vad, wav: [u8], language: str) -> Final
-    needs { Writer, std.tasks.Tasks } fails { EngineError } {
+priv fn hear_chunk(wav: [u8], language: str, threads: u64) -> Final
+    needs { Writer, Listening, std.tasks.Tasks } fails { EngineError } {
     let x = samples_of(wav) ?? fail EngineError.Failed
-    let speech = ears.whole.voiced(vad, 0.5, 0.35, x.view_of(), true)
-    let heard = hear_piece(x.view_of(), speech.view_of(), language, 0.0, .None)
+    let speech = Listening.voiced(x.view_of())
+    let heard = hear_piece(x.view_of(), speech.view_of(), language, 0.0, .None, threads)
     let .Some(words) = move heard else { fail EngineError.Unavailable }
-    let text = ""
-    for word in words {
-        if !text.is_empty() { text.push(" ") }
-        text.push(word.text)
-    }
-    Final { text, words }
+    final_of(move words)
 }
 
 /// Les échantillons du bloc `data` d'un WAV PCM16 mono 16 kHz, le seul son que dictee donne au moteur.
 priv fn samples_of(wav: [u8]) -> Option<Vec<f32>> {
-    if wav.len() < 12 || std.bytes.find(wav, 0, 4, b"RIFF") != 0 || std.bytes.find(wav, 8, 12, b"WAVE") != 8 {
+    let data = data_of(wav, wav.len())?
+    let x: Vec<f32> = []
+    for i in 0..data.1 / 2 { x.push(ears.voice.sample(wav, data.0 + 2 * i)) }
+    .Some(x)
+}
+
+/// Le début et la longueur, en octets, du bloc `data` d'un WAV de `total` octets dont `head` est le début.
+priv fn data_of(head: [u8], total: u64) -> Option<(u64, u64)> {
+    if head.len() < 12 || std.bytes.find(head, 0, 4, b"RIFF") != 0 || std.bytes.find(head, 8, 12, b"WAVE") != 8 {
         return .None
     }
     let at: u64 = 12
-    while at + 8 <= wav.len() {
+    while at + 8 <= head.len() {
         let size: u64 = 0
-        for i in 0..4u64 { size += wav[at + 4 + i].to_u64() << (8 * i) }
-        let end = std.num.min(at + 8 + size, wav.len())
-        if std.bytes.find(wav, at, at + 4, b"data") == at {
-            let x: Vec<f32> = []
-            for i in 0..(end - at - 8) / 2 { x.push(ears.voice.sample(wav, at + 8 + 2 * i)) }
-            return .Some(x)
-        }
+        for i in 0..4u64 { size += head[at + 4 + i].to_u64() << (8 * i) }
+        let end = std.num.min(at + 8 + size, total)
+        if std.bytes.find(head, at, at + 4, b"data") == at { return .Some((at + 8, end - at - 8)) }
         at = end + end % 2
     }
     .None

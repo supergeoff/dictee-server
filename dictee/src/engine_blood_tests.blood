@@ -75,7 +75,7 @@ test "les vrais modèles s'ouvrent" {
 /// il le signale sur `reached` et attend d'être annulé.
 layer FakeWriter(calls: std.sync.Channel<(u64, str, bool)>, reached: std.sync.Channel<bool>, cancel_at: u64): Writer
     needs { std.tasks.Tasks } {
-    fn write(sound: [f32], language: str) -> str {
+    fn write(sound: [f32], language: str, _threads: u64) -> str {
         let quiet = true
         for i in 0..std.num.min(7680, sound.len()) { if sound[i] != 0.0 { quiet = false } }
         let lang: str = language.clone()
@@ -106,7 +106,7 @@ test "70 s de voix partent en sons de 30 s au plus, dans la langue demandée" {
     let reached = std.sync.Channel.unbounded<bool>()
     provide { std.tasks.PoolTasks, FakeWriter(calls, reached, 0) } {
         let (x, speech) = voice_of(70)
-        let heard = hear_piece(x.view_of(), speech.view_of(), "fr-CA", 100.0, .Some("0"))
+        let heard = hear_piece(x.view_of(), speech.view_of(), "fr-CA", 100.0, .Some("0"), 4)
         assert heard is .Some(_)
         let words = heard ?? []
         let seen = written_calls(calls)
@@ -131,7 +131,7 @@ test "un son plus court que ses images parlées reste dans ses bornes" {
     provide { std.tasks.PoolTasks, FakeWriter(calls, reached, 0) } {
         let x = Vec.filled<f32>(1000, 0.5)
         let speech = Vec.filled<bool>(2, true)
-        assert hear_piece(x.view_of(), speech.view_of(), "auto", 0.0, .None) is .Some(_)
+        assert hear_piece(x.view_of(), speech.view_of(), "auto", 0.0, .None, 4) is .Some(_)
         assert written_calls(calls)[0].0 == 8680
     }
     std.sync.Channel.release(move calls)
@@ -144,7 +144,7 @@ test "un morceau sans voix n'appelle jamais le Writer" {
     provide { std.tasks.PoolTasks, FakeWriter(calls, reached, 0) } {
         let x = Vec.filled<f32>(160_000, 0.0)
         let speech = Vec.filled<bool>(250, false)
-        let heard = hear_piece(x.view_of(), speech.view_of(), "fr", 0.0, .None)
+        let heard = hear_piece(x.view_of(), speech.view_of(), "fr", 0.0, .None, 4)
         assert heard is .Some(_)
         let words = heard ?? []
         assert words.len() == 0 && calls.len() == 0
@@ -164,7 +164,7 @@ test "un appelant annulé n'obtient rien, et la partie en cours est la dernière
             // Le second bras gagne dès que la partie `cancel_at` est en cours, et annule alors le premier.
             race {
                 {
-                    let heard = hear_piece(x.view_of(), speech.view_of(), "fr", 0.0, .None)
+                    let heard = hear_piece(x.view_of(), speech.view_of(), "fr", 0.0, .None, 4)
                     let _ = gave_nothing.try_send(heard is .None)
                 },
                 { let _ = try reached.recv() },
@@ -243,16 +243,335 @@ test "Cohere écrit une phrase connue" {
         let asr = open_cohere(folder)?
         let vad = open_vad(folder)?
         let wav = std.sys.Fs.read(path)?
-        provide { CohereWriter(asr) } {
+        provide { CohereWriter(asr), SileroOnly(vad) } {
             for language in ["fr", "auto"] {
                 let started = std.sys.Clock.now()
-                let heard = hear_chunk(vad, wav.view_of(), language)?
+                let heard = hear_chunk(wav.view_of(), language, 4)?
                 let ms = (std.sys.Clock.now() - started) / 1_000_000
                 // Les longueurs et la durée seulement : jamais le texte.
                 std.sys.Stdio.eprintln("$language : ${heard.text.len()} octets, ${heard.words.len()} mots, $ms ms, audio ${wav.len() / 32000} s")
                 assert heard.words.len() >= 2 && !heard.text.is_empty()
                 for i in 1..heard.words.len() { assert heard.words[i].start >= heard.words[i - 1].end }
             }
+        }
+    }
+}
+
+/// silero seul, pour un morceau : le test n'ouvre pas Nemotron.
+layer SileroOnly(vad: ears.vad.Vad): Listening needs { std.tasks.Tasks } {
+    fn voiced(x: [f32]) -> Vec<bool> { ears.whole.voiced(vad, 0.5, 0.35, x, true) }
+    fn parts(_x: [f32]) -> Option<Vec<ears.talk.Part>> { .None }
+}
+
+/// Une fausse écoute : tout est de la voix, et les tours sont ceux de `turns`, donnés en (personne, début, fin) en
+/// images de 40 ms.
+layer FakeListening(turns: Vec<(u64, u64, u64)>): Listening {
+    fn voiced(x: [f32]) -> Vec<bool> { Vec.filled<bool>(x.len() / 640, true) }
+    fn parts(_x: [f32]) -> Option<Vec<ears.talk.Part>> {
+        let out: Vec<ears.talk.Part> = []
+        for t in turns { out.push(ears.talk.Part { who: t.0, from: t.1 * 4, to: t.2 * 4, a: t.1, b: t.2 }) }
+        .Some(out)
+    }
+}
+
+/// Note l'entrée (vrai) et la sortie de chaque appel, sous le nom que porte la langue, et ses fils.
+layer SlowWriter(log: std.sync.Channel<(str, bool, u64)>, ms: i64): Writer needs { std.tasks.Tasks } {
+    fn write(sound: [f32], language: str, threads: u64) -> str {
+        let name: str = language.clone()
+        let _ = log.try_send((name.clone(), true, threads))
+        // Un calcul partagé entre fils, comme Cohere : l'attente d'un jeton ne doit pas bloquer celui qui le tient.
+        shared_work()
+        let _ = try std.tasks.sleep(std.time.millis(ms))
+        let _ = log.try_send((name, false, threads))
+        "mot${sound.len()}"
+    }
+}
+
+fn shared_work() needs { std.tasks.Tasks } {
+    let scratch = Vec.filled<f32>(64, 0.0)
+    std.tasks.par_for_chunks_mut(mut scratch, 4, { _: u64, mut o: [f32] => { for i in 0..o.len() { o[i] = 1.0 } } })
+}
+
+fn events(log: std.sync.Channel<(str, bool, u64)>) -> Vec<(str, bool, u64)> {
+    let out: Vec<(str, bool, u64)> = []
+    while log.try_recv() is .Ok(e) { out.push((e.0.clone(), e.1, e.2)) }
+    out
+}
+
+/// Un WAV de `seconds` secondes d'un son constant.
+fn wav_of(seconds: u64) -> Vec<u8> {
+    let wav = wav_header(seconds * 32000)
+    for _ in 0..seconds * 16000 { wav.append_copy([0u8, 32]) }
+    wav
+}
+
+/// Les jetons libres de `tokens`, qui sont aussitôt rendus.
+fn free_tokens(tokens: std.sync.Channel<bool>) -> u64 {
+    let n: u64 = 0
+    while tokens.try_recv() is .Ok(_) { n += 1 }
+    for _ in 0..n { give_back(tokens) }
+    n
+}
+
+/// Les échantillons lus d'un fichier de `bytes`.
+fn read_back(bytes: Vec<u8>) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.write("/son.wav", bytes)
+    let found: Option<Vec<f32>> = try sound_of("/son.wav")
+    found
+}
+
+test "le son d'un fichier est lu en entier, par tranches" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Plus d'une tranche de lecture.
+        let x = read_back(wav_of(70)) ?? []
+        assert x.len() == 70 * 16000 && x[0] == 0.25 && x[x.len() - 1] == 0.25
+        assert read_back(Vec.filled<u8>(100, 7)) is .None
+    }
+}
+
+test "une réunion donne les mots de chaque personne dans son tour, puis ses segments A et B" {
+    let log = std.sync.Channel.unbounded<(str, bool, u64)>()
+    // Le dernier tour dépasse la fin du son, et un autre commence après elle.
+    let turns: Vec<(u64, u64, u64)> = [(0u64, 0u64, 50u64), (1, 50, 400), (0, 500, 600)]
+    provide { std.sys.MemFs, std.tasks.PoolTasks, FakeListening(turns), SlowWriter(log, 0) } {
+        let written = try std.sys.Fs.write("/reunion.wav", wav_of(10))
+        assert written is .Ok(_)
+        let meetings = tokens_of(1)
+        let calls = tokens_of(2)
+        let answer = try hear_meeting(meetings, calls, "/reunion.wav", "fr", 5)
+        assert answer is .Ok(_)
+        let heard = if answer is .Ok(final) { final.words.clone() } else { [] }
+        let text = if answer is .Ok(final) { final.text.clone() } else { "" }
+        assert heard.len() == 2 && text == "${heard[0].text} ${heard[1].text}"
+        assert (heard[0].speaker ?? "") == "0" && (heard[1].speaker ?? "") == "1"
+        assert heard[0].start == 0.0 && heard[0].end == 2.0
+        assert heard[1].start == 2.0 && heard[1].end == 10.0
+        let words = label_speakers(heard.view_of())
+        let segments: Vec<Segment> = build_segments(words.view_of()) ?? []
+        assert segments.len() == 2 && segments[0].speaker == "A" && segments[1].speaker == "B"
+        // Une réunion prend la moitié des fils, arrondie à l'unité supérieure.
+        for e in events(log) { assert e.2 == 3 }
+        assert free_tokens(meetings) == 1 && free_tokens(calls) == 2
+        release_tokens(move meetings)
+        release_tokens(move calls)
+    }
+    std.sync.Channel.release(move log)
+}
+
+/// Une réunion, qui doit aboutir.
+fn meets(meetings: std.sync.Channel<bool>, calls: std.sync.Channel<bool>, name: str)
+    needs { Writer, Listening, std.sys.Fs, std.tasks.Tasks, std.test.Asserts } {
+    let heard = try hear_meeting(meetings, calls, "/reunion.wav", name, 4)
+    assert heard is .Ok(_)
+}
+
+/// `n` dictées lancées ensemble : dit pour chacune si elle a abouti.
+fn dictations(calls: std.sync.Channel<bool>, wav: [u8], n: u64) -> Vec<bool>
+    needs { Writer, Listening, std.tasks.Tasks } {
+    let name = "d$n"
+    scope {
+        let one = fork { (try hear_dictation(calls, wav, name, 4)) is .Ok(_) }
+        let others: Vec<bool> = if n > 1 { dictations(calls, wav, n - 1) } else { [] }
+        others.push(std.tasks.Task.join_ok(move one))
+        others
+    }
+}
+
+test "au plus 2 appels au Writer et une réunion à la fois, et une dictée passe pendant une réunion" {
+    let log = std.sync.Channel.unbounded<(str, bool, u64)>()
+    let turns: Vec<(u64, u64, u64)> = []
+    for i in 0..10u64 { turns.push((i % 2, i * 25, (i + 1) * 25)) }
+    provide { std.sys.MemFs, std.tasks.PoolTasks, FakeListening(turns), SlowWriter(log, 20) } {
+        let written = try std.sys.Fs.write("/reunion.wav", wav_of(10))
+        assert written is .Ok(_)
+        let wav = wav_of(1)
+        let meetings = tokens_of(1)
+        let calls = tokens_of(2)
+        let good = std.sync.Channel.unbounded<bool>()
+        let early: Vec<(str, bool, u64)> = []
+        scope {
+            let first = fork { meets(meetings, calls, "r0") }
+            let second = fork { meets(meetings, calls, "r1") }
+            // Les dictées partent quand la première réunion écrit : son entrée est gardée pour la suite.
+            if (try log.recv()) is .Ok(e) { early.push((e.0.clone(), e.1, e.2)) }
+            let heard = dictations(calls, wav.view_of(), 5)
+            std.tasks.Task.join_ok(move second)
+            std.tasks.Task.join_ok(move first)
+            for ok in heard { let _ = good.try_send(ok) }
+        }
+        assert good.len() == 5
+        while good.try_recv() is .Ok(ok) { assert ok }
+        let seen = early.clone()
+        for e in events(log) { seen.push((e.0.clone(), e.1, e.2)) }
+        assert seen.len() == 2 * (2 * 10 + 5)
+        let running: u64 = 0
+        let first: str = seen[0].0.clone()
+        let first_left: u64 = 0
+        let last_dictation: u64 = 0
+        let other_started: u64 = seen.len()
+        for i in 0..seen.len() {
+            let (name, enters, threads) = (seen[i].0.clone(), seen[i].1, seen[i].2)
+            if enters { running += 1 } else { running -= 1 }
+            assert running <= 2
+            if name.starts_with("d") {
+                assert threads == 4
+                last_dictation = i
+            } else if name == first {
+                first_left = i
+            } else {
+                other_started = std.num.min(other_started, i)
+            }
+        }
+        assert first_left < other_started
+        assert last_dictation < first_left
+        assert free_tokens(meetings) == 1 && free_tokens(calls) == 2
+        std.sync.Channel.release(move good)
+        release_tokens(move meetings)
+        release_tokens(move calls)
+    }
+    std.sync.Channel.release(move log)
+}
+
+/// Prend `held` jetons de `gate`, lance une demande, l'annule après 100 ms, puis rend les jetons. Dit si elle a
+/// abandonné aussitôt, sur un échec.
+fn gives_up(meetings: std.sync.Channel<bool>, calls: std.sync.Channel<bool>, held: u64, meeting: bool) -> bool
+    needs { Writer, Listening, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let wav = wav_of(1)
+    let gave_up = std.sync.Channel.unbounded<bool>()
+    // Sans jeton d'appel à prendre, c'est le jeton des réunions qui est pris.
+    if held == 0 { let _ = meetings.try_recv() }
+    for _ in 0..held { let _ = calls.try_recv() }
+    let started = std.sys.Clock.now()
+    race {
+        {
+            let failed = if meeting {
+                (try hear_meeting(meetings, calls, "/reunion.wav", "fr", 4)) is .Err(_)
+            } else {
+                (try hear_dictation(calls, wav.view_of(), "fr", 4)) is .Err(_)
+            }
+            let _ = gave_up.try_send(failed)
+        },
+        { let _ = try std.tasks.sleep(std.time.millis(100)) },
+    }
+    let prompt = std.sys.Clock.now() - started < 2_000_000_000
+    let failed = gave_up.try_recv() is .Ok(true)
+    if held == 0 { give_back(meetings) }
+    for _ in 0..held { give_back(calls) }
+    std.sync.Channel.release(move gave_up)
+    prompt && failed
+}
+
+test "une demande annulée pendant l'attente s'arrête aussitôt et ne garde aucun jeton" {
+    let log = std.sync.Channel.unbounded<(str, bool, u64)>()
+    let turns: Vec<(u64, u64, u64)> = [(0u64, 0u64, 25u64)]
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, FakeListening(turns), SlowWriter(log, 0) } {
+        let written = try std.sys.Fs.write("/reunion.wav", wav_of(1))
+        assert written is .Ok(_)
+        let meetings = tokens_of(1)
+        let calls = tokens_of(2)
+        // L'attente d'un appel, puis celle d'une réunion, puis celle d'un appel pendant une réunion.
+        for (held, meeting) in [(2u64, false), (0, true), (2, true)] {
+            assert gives_up(meetings, calls, held, meeting)
+            assert free_tokens(meetings) == 1 && free_tokens(calls) == 2
+        }
+        assert log.len() == 0
+        release_tokens(move meetings)
+        release_tokens(move calls)
+    }
+    std.sync.Channel.release(move log)
+}
+
+test "une réunion annulée entre deux tours est indisponible et n'appelle plus le Writer, une réunion en échec rend son jeton" {
+    let calls_seen = std.sync.Channel.unbounded<(u64, str, bool)>()
+    let reached = std.sync.Channel.unbounded<bool>()
+    let turns: Vec<(u64, u64, u64)> = [(0u64, 0u64, 25u64), (1, 25, 50), (0, 50, 75)]
+    provide { std.sys.MemFs, std.tasks.PoolTasks, FakeListening(turns), FakeWriter(calls_seen, reached, 1) } {
+        let written = try std.sys.Fs.write("/reunion.wav", wav_of(3))
+        assert written is .Ok(_)
+        let meetings = tokens_of(1)
+        let calls = tokens_of(2)
+        let unavailable = std.sync.Channel.unbounded<bool>()
+        race {
+            {
+                let heard = try hear_meeting(meetings, calls, "/reunion.wav", "fr", 4)
+                let _ = unavailable.try_send(heard is .Err(.Unavailable))
+            },
+            { let _ = try reached.recv() },
+        }
+        assert unavailable.try_recv() is .Ok(true)
+        assert calls_seen.len() == 1
+        assert free_tokens(meetings) == 1 && free_tokens(calls) == 2
+        let missing = try hear_meeting(meetings, calls, "/absent.wav", "fr", 4)
+        assert missing is .Err(.Failed)
+        assert free_tokens(meetings) == 1
+        std.sync.Channel.release(move unavailable)
+        release_tokens(move meetings)
+        release_tokens(move calls)
+    }
+    std.sync.Channel.release(move calls_seen)
+    std.sync.Channel.release(move reached)
+}
+
+/// Avec les vrais modèles, rien ne signale le milieu d'un calcul : le test attend une durée.
+fn wait_ms(ms: i64) needs { std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.millis(ms))
+}
+
+fn say_time(label: str, started: u64) needs { std.sys.Stdio, std.sys.Clock } {
+    std.sys.Stdio.eprintln("$label : ${(std.sys.Clock.now() - started) / 1_000_000} ms")
+}
+
+/// La réunion vient du WAV 16 kHz que nomme DICTEE_TEST_MEETING, la dictée de DICTEE_TEST_WAV, les modèles de
+/// DICTEE_TEST_MODELS ; sans l'un d'eux, ne fait rien. DICTEE_TEST_THREADS borne les fils (4 sans elle).
+@tag("models")
+test "une réunion avec ses personnes, une dictée pendant elle, et son annulation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks, ears.card.Cards.No } {
+        let folder = std.sys.Env.var("DICTEE_TEST_MODELS") ?? ""
+        let meeting = std.sys.Env.var("DICTEE_TEST_MEETING") ?? ""
+        let path = std.sys.Env.var("DICTEE_TEST_WAV") ?? ""
+        if folder.is_empty() || meeting.is_empty() || path.is_empty() { return }
+        let threads = std.num.parse_u64(std.sys.Env.var("DICTEE_TEST_THREADS") ?? "4") ?? 4
+        let models = open_file_models(folder)?
+        let wav = std.sys.Fs.read(path)?
+        provide { CohereWriter(models.asr), BloodFile(models, threads) } {
+            // Les longueurs et les durées seulement : jamais le texte.
+            let started = std.sys.Clock.now()
+            let alone = FileTranscriber.transcribe_chunk(wav.view_of(), "fr")?
+            say_time("dictée seule", started)
+            assert !alone.text.is_empty()
+            let started = std.sys.Clock.now()
+            scope {
+                let running = fork { try FileTranscriber.transcribe_speakers(meeting, "fr") }
+                wait_ms(8000)
+                let asked = std.sys.Clock.now()
+                let during = try FileTranscriber.transcribe_chunk(wav.view_of(), "fr")
+                say_time("dictée pendant la réunion", asked)
+                assert !running.is_finished()
+                assert during is .Ok(_)
+                let heard = std.tasks.Task.join_ok(move running)
+                say_time("réunion", started)
+                assert heard is .Ok(_)
+                if heard is .Ok(final) {
+                    let words = label_speakers(final.words.view_of())
+                    let people = Map.new<str, bool>()
+                    for w in words { people.insert(w.speaker.clone() ?? "", true) }
+                    std.sys.Stdio.eprintln("${final.words.len()} mots, ${people.len()} personnes")
+                    assert people.len() >= 2
+                }
+            }
+            // Annulée après quelques secondes, pendant l'écriture ou l'écoute.
+            for after in [500i64, 5000] {
+                let started = std.sys.Clock.now()
+                race {
+                    { let _ = try FileTranscriber.transcribe_speakers(meeting, "fr") },
+                    { wait_ms(after) },
+                }
+                let late = (std.sys.Clock.now() - started) / 1_000_000 - after.to_u64()
+                std.sys.Stdio.eprintln("annulée à $after ms, rendue $late ms après")
+                assert late < 5000
+            }
+            // Les jetons sont rendus : la dictée passe encore.
+            assert (try FileTranscriber.transcribe_chunk(wav.view_of(), "fr")) is .Ok(_)
         }
     }
 }
