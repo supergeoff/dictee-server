@@ -2,7 +2,7 @@
 
 Ce document fixe ce que le portage doit rendre, et `PLAN.md` décrit comment on y arrive. Les questions de cadrage ont été tranchées le 28 décembre 2026.
 
-Depuis le 2 janvier 2027, dictee transcrit dans son propre processus avec la bibliothèque `ears` de blood-stt, et la reformulation par LLM est retirée (`docs/superpowers/specs/2027-01-01-moteur-blood-design.md`). Les comportements de la section 8 que ce chantier a retirés ne sont plus listés, et leurs numéros ne sont pas réutilisés.
+Depuis le 2 janvier 2027, dictee transcrit dans son propre processus avec la bibliothèque `ears` de blood-stt, et la reformulation par LLM est retirée (`docs/archive/2027-01-01-moteur-blood-design.md`). Les comportements de la section 8 que ce chantier a retirés ne sont plus listés, et leurs numéros ne sont pas réutilisés.
 
 ## 1. Périmètre
 
@@ -10,7 +10,7 @@ Depuis le 2 janvier 2027, dictee transcrit dans son propre processus avec la bib
 |---|---|
 | `dictee/` | Porté en Blood, avec ses tests. |
 | `s2s/gate/` | Porté en Blood, avec ses tests. |
-| `crispasr/pull-models.sh` et `serve.sh` | Portés en Blood. Le dossier reste comme repli, que dictee n'utilise pas. |
+| `crispasr/pull-models.sh` et `serve.sh` | Supprimés avec l'ancien moteur. `dictee pull-models` télécharge les modèles. |
 | `integration/`, `s2s/compat_test.py`, `s2s/probe_litellm.py`, `scripts/` | Portés en Blood, dans `tools/`. |
 | `Makefile` | Supprimé. Ses commandes passent dans `tools/`. |
 | `s2s/Dockerfile`, `s2s/conversation.yaml` | Gardés tels quels, car l'image installe un logiciel tiers en Python. |
@@ -49,17 +49,17 @@ Tous les autres comportements de la section 8 sont obligatoires.
 - Les clés `dk_`, les empreintes des réglages et les identifiants de tâches gardent leur forme.
 - Le cookie de session garde le format de Starlette, donc personne ne se reconnecte.
 - Les variables d'environnement suivent le README : celles de l'ancien moteur et de la reformulation ont disparu.
-- Les dossiers `dictee`, `s2s`, `s2s/gate` et `crispasr` restent des contextes de construction autonomes, et leur étape finale garde son nom, car la plateforme de déploiement les construit un par un.
+- Les dossiers `dictee`, `s2s` et `s2s/gate` restent des contextes de construction autonomes, et leur étape finale garde son nom, car la plateforme de déploiement les construit un par un.
 
 ## 4. Plateformes et performance
 
 - La cible est Linux x86_64 et arm64. L'image x86_64 est testée dans l'environnement de travail, et l'image arm64 l'est sur une machine arm64 si `integration` peut y tourner.
-- Les images `dictee` et `crispasr` partent de Debian slim. L'image du relais part d'Alpine avec un binaire lié à musl.
+- L'image `dictee` part de Debian slim. L'image du relais part d'Alpine avec un binaire lié à musl.
 - Sur le banc, la version Blood n'est ni plus lente ni plus gourmande en mémoire que l'original. On compare la médiane de cinq passages, avec 10 % de tolérance.
 
 ## 5. Architecture
 
-- **Workspace.** `workspace.blood` réunit `dictee`, `s2s/gate`, `crispasr` et `tools`. Il épingle `toolchain: "0.0.28"` pour tous les paquets.
+- **Workspace.** `workspace.blood` réunit `dictee`, `s2s/gate` et `tools`. Il épingle `toolchain: "0.0.28"` pour tous les paquets.
 - **Serveur.** Une tâche accepte les connexions et les donne à un nombre fixe de tâches de travail par un `Channel`. Les fonctions sans entrée-sortie de `pkg/http` lisent et écrivent le protocole, ce qui garde l'envoi de 300 Mo sur le disque et non en mémoire.
 - **Services.** L'horloge, le hasard, la base, les moteurs et les appels HTTP passent par des services (`needs`), que les tests remplacent. Les erreurs attendues passent par `fails`.
 - **Moteurs.** Trois services portent les rôles de transcription, de dictée en direct et de voix. Les routes ne nomment aucun moteur.
@@ -82,7 +82,7 @@ Tous ces paquets sont officiels et verrouillés sur le tag `v0.0.28`. Le seul pa
 
 ## 7. Fichiers non Blood autorisés à la fin
 
-- `dictee/Dockerfile`, `crispasr/Dockerfile`, `s2s/Dockerfile`, `s2s/gate/Dockerfile`, `.dockerignore` et `.gitignore`.
+- `dictee/Dockerfile`, `s2s/Dockerfile`, `s2s/gate/Dockerfile`, `.dockerignore` et `.gitignore`.
 - `.github/workflows/*.yml`, `compose.integration.yaml` et `s2s/conversation.yaml`.
 - `s2s/mounts-conversation.json`, et les fichiers JSON, texte, audio et `package.lock` qui servent de données.
 - `htmx.min.js`, sa licence et les images. La feuille de style et la police viennent du paquet `stack_ui_web`.
@@ -113,7 +113,7 @@ Chaque comportement a au moins un cas du banc ou un test Blood qui porte son num
 - `CFG-04` Les valeurs par défaut générales sont DEFAULT_VOICE `Lucien`, LONG_AUDIO_SECONDS 600.0, MAX_UPLOAD_MB 300, MAX_QUEUED_LONG 3, TASK_RETENTION_HOURS 24.0 et DB_PATH `/data/dictee.db`. Celles du moteur intégré sont MODEL_DIR `/models/current` et STT_THREADS 4. (source : test_settings.py)
 - `CFG-05` La valeur par défaut de la dictée en direct est LIVE_MAX_SESSIONS 2. Celles de la voix sont TTS_URL `http://phonon:8880`, TTS_SAMPLE_RATE 24000 et TTS_MAX_CONCURRENT 1. (source : test_settings.py)
 - `CFG-06` Un nombre illisible est refusé en nommant la variable, sous la forme « MAX_UPLOAD_MB must be a int, got '…' » ; TASK_RETENTION_HOURS accepte un nombre fractionnaire comme 1.5. TTS_MAX_CONCURRENT, LIVE_MAX_SESSIONS et STT_THREADS inférieurs à 1 sont refusés par « {NOM} must be at least 1 », et 1 est accepté. † (source : test_settings.py)
-- `CFG-07` STT_ENGINE et LIVE_ENGINE n'acceptent que `blood`, et TTS_ENGINE que `openai` ; toute autre valeur, `crispasr` compris, donne « {VAR} must be one of {acceptés}, got 'foo' ». (source : test_settings.py, test_engines.py)
+- `CFG-07` STT_ENGINE et LIVE_ENGINE n'acceptent que `blood`, et TTS_ENGINE que `openai` ; toute autre valeur donne « {VAR} must be one of {acceptés}, got 'foo' ». (source : test_settings.py, test_engines.py)
 - `CFG-08` Le dossier des tâches est `tasks`, à côté du fichier de la base. (source : test_settings.py)
 - `CFG-10` `(interne)` Les réglages sont immuables une fois lus. (source : test_settings.py)
 - `CFG-11` `(interne)` Chaque rôle a un seul adaptateur, et un nom de moteur inconnu est refusé en nommant sa variable. (source : test_engines.py)
@@ -398,7 +398,7 @@ Les comportements `CSP-01` à `CSP-07` décrivaient le protocole HTTP de CrispAS
 - `OUT-13` `run.py` exige 429 `long_audio_busy` pour la tâche longue de trop, avec une tâche `in_progress` et les autres `queued`. (source : integration/run.py)
 - `OUT-14` `run.py` exige qu'une tâche longue reprenne après un redémarrage sans recul d'avancement et finisse avec `starts=2`. (source : integration/run.py)
 - `OUT-15` `run.py` exige `input_audio_buffer.cleared` en 5 s au plus après `clear`, et le texte final en 60 s au plus. `run.py` exige que la mémoire de dictee reste sous 3 Gio pendant la concurrence. (source : integration/run.py)
-- `OUT-16` `(en attente de retrait)` Les contrôles propres à CrispASR ne sont plus branchés sur les outils. (source : integration/check_crispasr.py, integration/live_words.py)
+- `OUT-16` Les contrôles propres à CrispASR ne sont plus branchés sur les outils. (source : integration/check_crispasr.py, integration/live_words.py)
 
 ### Cas délicats pour le portage
 
@@ -442,6 +442,6 @@ La PR n'est ouverte comme prête que si tout ce qui suit est prouvé sur un clon
 
 Sinon, `blood/integration` reste poussée dans son meilleur état, sans PR ni tag.
 
-**Essai avec les vrais modèles.** Il tourne dans un clone à part qui est effacé ensuite, avec un fichier d'environnement hors du dépôt qui porte `HF_TOKEN`, `PTTS_MODEL` et `CRISPASR_VERSION`. Le contenu de ce fichier n'est jamais affiché. Tout ce que l'essai crée est retiré à la fin.
+**Essai avec les vrais modèles.** Il tourne dans un clone à part qui est effacé ensuite, avec un fichier d'environnement hors du dépôt qui porte `HF_TOKEN` et `PTTS_MODEL`. Le contenu de ce fichier n'est jamais affiché. Tout ce que l'essai crée est retiré à la fin.
 
 **Avant de redéployer.** Le contrôle de santé de dictee devient `["CMD", "dictee", "healthcheck"]` sur la plateforme de déploiement, et celui du relais `["CMD", "gate", "healthcheck"]` s'il en a un.

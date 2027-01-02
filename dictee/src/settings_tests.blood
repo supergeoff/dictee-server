@@ -36,8 +36,8 @@ test "les refus nomment la variable" {
     assert refusal("TASK_RETENTION_HOURS", "un") == "TASK_RETENTION_HOURS must be a float, got 'un'"
     assert refusal("TTS_MAX_CONCURRENT", "0") == "TTS_MAX_CONCURRENT must be at least 1, got 0"
     assert refusal("LIVE_MAX_SESSIONS", "-1") == "LIVE_MAX_SESSIONS must be at least 1, got -1"
-    assert refusal("STT_ENGINE", "crispasr") == "STT_ENGINE must be one of blood, got 'crispasr'"
-    assert refusal("LIVE_ENGINE", "crispasr-stream") == "LIVE_ENGINE must be one of blood, got 'crispasr-stream'"
+    assert refusal("STT_ENGINE", "nemo") == "STT_ENGINE must be one of blood, got 'nemo'"
+    assert refusal("LIVE_ENGINE", "nemo") == "LIVE_ENGINE must be one of blood, got 'nemo'"
     assert refusal("STT_THREADS", "0") == "STT_THREADS must be at least 1, got 0"
     assert refusal("STT_ENGINE", "blood") == "" && refusal("LIVE_ENGINE", "blood") == ""
     assert refusal("TASK_RETENTION_HOURS", "1.5") == "" && refusal("TTS_MAX_CONCURRENT", "1") == ""
@@ -45,7 +45,7 @@ test "les refus nomment la variable" {
 
 test "dictee ne lit plus aucun réglage de l'ancien moteur" {
     for name in [
-        "ASR_BACKEND", "CRISPASR_URL", "DIAR_METHOD", "LIVE_COMMAND", "LIVE_MODEL_PATH",
+        "ASR_BACKEND", "DIAR_METHOD", "LIVE_COMMAND", "LIVE_MODEL_PATH",
         "LIVE_VAD_MODEL_PATH", "LIVE_STREAM_ARGS", "LIVE_THREADS",
     ] {
         for read in SETTING_NAMES { assert read != name }

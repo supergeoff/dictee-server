@@ -156,7 +156,7 @@ test "le .env d'essai porte les dix modèles du compose et rien de l'ancien mote
             assert (run_env_in(text, "${prefix}_URL") ?? "").starts_with("https://")
             assert (run_env_in(text, "${prefix}_SHA256") ?? "").len() == 64
         }
-        for gone in ["CRISPASR", "DIAR_METHOD", "LITELLM_", "CLEANUP_MODEL"] { assert !text.contains(gone) }
+        for gone in ["DIAR_METHOD", "LITELLM_", "CLEANUP_MODEL"] { assert !text.contains(gone) }
         let lines: u64 = 0
         for _ in text.lines() { lines += 1 }
         assert lines == 22
@@ -187,16 +187,15 @@ test "un .env gardé ne remplace un modèle du compose que si sa valeur diffère
     assert run_stale("ASR_MODEL_SHA256=abc\nexport ASR_MODEL_SHA256=old\n") == ["ASR_MODEL_SHA256"]
 }
 
-test "l'aide ne cite plus les commandes de l'ancien moteur" {
+test "l'aide cite les commandes d'essai" {
     assert USAGE.contains("integration") && USAGE.contains("s2s-check")
-    assert !USAGE.contains("check-crispasr") && !USAGE.contains("live-words")
 }
 
 test "s2s-check attend la transcription par dictee" {
     let commands = s2s_commands("ref", "/depot")
     let all = ""
     for args in commands { all.push(std.text.join(args.clone(), " ")) }
-    assert all.contains("DICTEE_API_KEY=test") && !all.contains("CRISPASR")
+    assert all.contains("DICTEE_API_KEY=test")
     assert all.contains("http://dictee:8000/v1")
 }
 

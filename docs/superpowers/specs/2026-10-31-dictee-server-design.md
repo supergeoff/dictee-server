@@ -3,8 +3,8 @@
 - **Date** : 31 octobre 2026
 - **Statut** : design validé partie par partie le 31 octobre 2026
 - **Mise à jour** : 1er novembre 2026, avec les tâches enregistrées, le découpage en morceaux et la dictée en direct, livrés et décrits ci-dessous.
-- **Mise à jour** : 29 novembre 2026, à la sortie de NeMo-Speech.cpp. Les sections 3 à 8 décrivent les moteurs par rôle (CrispASR pour la transcription, un serveur de voix compatible OpenAI pour la synthèse), dont l'histoire est dans `2026-11-28-moteurs-audio-design.md`. Les sections 2 et 9 à 12 et l'annexe A, qui racontaient la première mise en service, ont été retirées.
-- **Mise à jour** : 2 janvier 2027, avec le moteur de transcription intégré (blood-stt) et le retrait de la reformulation, décrits dans `2027-01-01-moteur-blood-design.md`.
+- **Mise à jour** : 29 novembre 2026, à la sortie de NeMo-Speech.cpp. Les sections 3 à 8 décrivent les moteurs par rôle (CrispASR pour la transcription, un serveur de voix compatible OpenAI pour la synthèse), dont l'histoire est dans `../../archive/2026-11-28-moteurs-audio-design.md`. Les sections 2 et 9 à 12 et l'annexe A, qui racontaient la première mise en service, ont été retirées.
+- **Mise à jour** : 2 janvier 2027, avec le moteur de transcription intégré (blood-stt) et le retrait de la reformulation, décrits dans `../../archive/2027-01-01-moteur-blood-design.md`.
 - **Dépôt** : `supergeoff/dictee-server`, public
 
 ## 1. Objet
