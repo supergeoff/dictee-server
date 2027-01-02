@@ -358,6 +358,81 @@ test "une réunion donne les mots de chaque personne dans son tour, puis ses seg
     std.sync.Channel.release(move log)
 }
 
+/// Deux tours qui se suivent à 2 s, écoutés avec leurs marges : le second commence 1,1 s avant la fin du premier.
+layer PaddedListening(): Listening {
+    fn voiced(x: [f32]) -> Vec<bool> { Vec.filled<bool>(x.len() / 640, true) }
+    fn parts(_x: [f32]) -> Option<Vec<ears.talk.Part>> {
+        let out: Vec<ears.talk.Part> = []
+        out.push(ears.talk.Part { who: 0, from: 0, to: 200, a: 0, b: 53 })
+        out.push(ears.talk.Part { who: 1, from: 200, to: 400, a: 22, b: 103 })
+        .Some(out)
+    }
+}
+
+test "les marges d'écoute ne débordent pas sur les instants des mots" {
+    let calls_seen = std.sync.Channel.unbounded<(u64, str, bool)>()
+    let reached = std.sync.Channel.unbounded<bool>()
+    provide { std.sys.MemFs, std.tasks.PoolTasks, PaddedListening(), FakeWriter(calls_seen, reached, 0) } {
+        let written = try std.sys.Fs.write("/reunion.wav", wav_of(5))
+        assert written is .Ok(_)
+        let meetings = tokens_of(MEETINGS_AT_ONCE)
+        let calls = tokens_of(CALLS_AT_ONCE)
+        let answer = try hear_meeting(meetings, calls, "/reunion.wav", "fr", 4)
+        assert answer is .Ok(_)
+        let words = if answer is .Ok(final) { final.words.clone() } else { [] }
+        assert words.len() == 4
+        // Tout le son écouté part au Writer, marges comprises.
+        let seen = written_calls(calls_seen)
+        assert seen[0].0 == 7680 + 53 * 640 && seen[1].0 == 7680 + 81 * 640
+        for i in 0..words.len() {
+            let from: f64 = if i < 2 { 0.0 } else { 2.0 }
+            assert words[i].start >= from && words[i].end <= from + 2.0 && words[i].start <= words[i].end
+        }
+        assert words[1].end == 2.0 && words[2].start == 2.0 && words[3].end == 4.0
+        release_tokens(move meetings)
+        release_tokens(move calls)
+    }
+    std.sync.Channel.release(move calls_seen)
+    std.sync.Channel.release(move reached)
+}
+
+/// Une écoute annulée pendant sa dernière tranche, où personne ne parle : le résultat est rendu malgré tout.
+layer LateListening(reached: std.sync.Channel<bool>): Listening needs { std.tasks.Tasks } {
+    fn voiced(x: [f32]) -> Vec<bool> { Vec.filled<bool>(x.len() / 640, true) }
+    fn parts(_x: [f32]) -> Option<Vec<ears.talk.Part>> {
+        let _ = reached.try_send(true)
+        let _ = try std.tasks.sleep(std.time.seconds(10))
+        .Some([])
+    }
+}
+
+test "une réunion annulée pendant la dernière écoute, sans tour, est indisponible et non vide" {
+    let calls_seen = std.sync.Channel.unbounded<(u64, str, bool)>()
+    let never = std.sync.Channel.unbounded<bool>()
+    let reached = std.sync.Channel.unbounded<bool>()
+    let unavailable = std.sync.Channel.unbounded<bool>()
+    provide { std.sys.MemFs, std.tasks.PoolTasks, LateListening(reached), FakeWriter(calls_seen, never, 0) } {
+        let written = try std.sys.Fs.write("/reunion.wav", wav_of(1))
+        assert written is .Ok(_)
+        let meetings = tokens_of(MEETINGS_AT_ONCE)
+        let calls = tokens_of(CALLS_AT_ONCE)
+        race {
+            {
+                let heard = try hear_meeting(meetings, calls, "/reunion.wav", "fr", 4)
+                let _ = unavailable.try_send(heard is .Err(.Unavailable))
+            },
+            { let _ = try reached.recv() },
+        }
+        assert unavailable.try_recv() is .Ok(true)
+        release_tokens(move meetings)
+        release_tokens(move calls)
+    }
+    std.sync.Channel.release(move calls_seen)
+    std.sync.Channel.release(move never)
+    std.sync.Channel.release(move reached)
+    std.sync.Channel.release(move unavailable)
+}
+
 /// Une réunion, qui doit aboutir.
 fn meets(meetings: std.sync.Channel<bool>, calls: std.sync.Channel<bool>, name: str)
     needs { Writer, Listening, std.sys.Fs, std.tasks.Tasks, std.test.Asserts } {
@@ -385,8 +460,8 @@ test "au plus 2 appels au Writer et une réunion à la fois, et une dictée pass
         let written = try std.sys.Fs.write("/reunion.wav", wav_of(10))
         assert written is .Ok(_)
         let wav = wav_of(1)
-        let meetings = tokens_of(1)
-        let calls = tokens_of(2)
+        let meetings = tokens_of(MEETINGS_AT_ONCE)
+        let calls = tokens_of(CALLS_AT_ONCE)
         let good = std.sync.Channel.unbounded<bool>()
         let early: Vec<(str, bool, u64)> = []
         scope {
@@ -405,6 +480,7 @@ test "au plus 2 appels au Writer et une réunion à la fois, et une dictée pass
         for e in events(log) { seen.push((e.0.clone(), e.1, e.2)) }
         assert seen.len() == 2 * (2 * 10 + 5)
         let running: u64 = 0
+        let peak: u64 = 0
         let first: str = seen[0].0.clone()
         let first_left: u64 = 0
         let last_dictation: u64 = 0
@@ -412,7 +488,7 @@ test "au plus 2 appels au Writer et une réunion à la fois, et une dictée pass
         for i in 0..seen.len() {
             let (name, enters, threads) = (seen[i].0.clone(), seen[i].1, seen[i].2)
             if enters { running += 1 } else { running -= 1 }
-            assert running <= 2
+            peak = std.num.max(peak, running)
             if name.starts_with("d") {
                 assert threads == 4
                 last_dictation = i
@@ -422,9 +498,10 @@ test "au plus 2 appels au Writer et une réunion à la fois, et une dictée pass
                 other_started = std.num.min(other_started, i)
             }
         }
+        assert peak == CALLS_AT_ONCE
         assert first_left < other_started
         assert last_dictation < first_left
-        assert free_tokens(meetings) == 1 && free_tokens(calls) == 2
+        assert free_tokens(meetings) == MEETINGS_AT_ONCE && free_tokens(calls) == CALLS_AT_ONCE
         std.sync.Channel.release(move good)
         release_tokens(move meetings)
         release_tokens(move calls)

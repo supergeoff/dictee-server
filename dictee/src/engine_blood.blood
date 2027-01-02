@@ -236,9 +236,17 @@ priv fn hear_meeting(
                 sound, speech.view_of(), language, turn.a.to_f64() / 25.0, .Some("${turn.who}"), half_of(threads),
             )
             let .Some(found) = move heard else { fail EngineError.Unavailable }
-            for word in found { words.push(word.clone()) }
+            // Les marges écoutées autour du tour ne comptent pas dans les instants. Deux personnes peuvent se
+            // chevaucher pour de vrai : rien n'est ajusté d'un tour à l'autre.
+            let (from, to) = (turn.from.to_f64() / 100.0, turn.to.to_f64() / 100.0)
+            for word in found {
+                let (start, end) = (word.start.max(from).min(to), word.end.max(from).min(to))
+                words.push(Word { text: word.text.clone(), start, end, speaker: word.speaker.clone() })
+            }
         }
     }
+    // Une annulation pendant la dernière écoute, sans tour à écrire, ne doit pas passer pour un silence.
+    if std.tasks.scope_cancelled() { fail EngineError.Unavailable }
     final_of(move words)
 }
 
