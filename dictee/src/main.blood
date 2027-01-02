@@ -39,33 +39,60 @@ pub fn main() -> u8 needs {
     }
     // Une fréquence nulle ou négative fait échouer ffmpeg à chaque synthèse.
     let rate: u64 = if settings.tts_sample_rate > 0 { settings.tts_sample_rate.to_u64() } else { 0 }
+    provide { std.tasks.PoolTasks, ears.card.Cards.No } {
+        // Les modèles s'ouvrent avant l'écoute, puis ne changent plus.
+        let opened: Result<(FileModels, LiveModels), BadModel> = try open_models(settings.model_dir)
+        match move opened {
+            .Ok(models) => serve_models(settings, rate, move models),
+            .Err(bad) => {
+                std.sys.Stdio.eprintln("startup error: ${bad.message}")
+                1
+            },
+        }
+    }
+}
+
+/// Les modèles des fichiers et du direct.
+fn open_models(dir: str) -> (FileModels, LiveModels)
+    needs { std.sys.Fs, std.tasks.Tasks, ears.card.Cards } fails { BadModel } {
+    (open_file_models(dir)?, open_live_models(dir)?)
+}
+
+/// Sert jusqu'au signal d'arrêt, avec les modèles ouverts. Rend le code de sortie du processus.
+fn serve_models(settings: Settings, rate: u64, move models: (FileModels, LiveModels)) -> u8
+    needs {
+        std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Process, std.sys.Dns, std.sys.Env, std.tasks.Tasks, ears.card.Cards
+    } {
+    let (files, live) = move models
     provide {
-        std.tasks.PoolTasks,
         tls.Unaudited,
         http.DnsLookup,
         Store.File(settings.db_path),
-        Crispasr(settings.crispasr_url, settings.crispasr_api_key, settings.diar_method),
-        CrispasrStream(
-            settings.live_command.clone(), settings.live_model_path.clone(), settings.live_vad_model_path.clone(),
-            settings.live_max_sessions, settings.live_threads, settings.live_stream_args.clone(), "ffmpeg",
-        ),
-        WebCache.Memory,
-        OpenaiSpeech(settings.tts_url.clone(), rate, settings.tts_max_concurrent, SpeechRetry {}),
+        CohereWriter(files.asr),
     } {
-        if too_few_carriers() is .Some(limit) {
-            std.sys.Stdio.eprintln("startup error: the thread limit is $limit, at least $MIN_CARRIERS is required")
-            1
-        } else {
-            let app = App.new(settings, std.sys.temp_dir(), Tuning { short_workers: short_task_workers() })
-            // La reprise passe avant la première requête.
-            let code: u8 = if (try app.runner.resume()) is .Err(e) {
-                std.sys.Stdio.eprintln("startup error: the database cannot be read (${e.cause})")
+        provide {
+            BloodFile(files, settings.stt_threads),
+            // Au-delà de 2 fils, le direct coûte plus de processeur sans aller plus vite.
+            BloodLive(live, settings.live_max_sessions, std.num.min(settings.stt_threads, 2u64)),
+            WebCache.Memory,
+            OpenaiSpeech(settings.tts_url.clone(), rate, settings.tts_max_concurrent, SpeechRetry {}),
+        } {
+            if too_few_carriers() is .Some(limit) {
+                std.sys.Stdio.eprintln("startup error: the thread limit is $limit, at least $MIN_CARRIERS is required")
                 1
             } else {
-                serve(app)
+                let app = App.new(settings, std.sys.temp_dir(), Tuning { short_workers: short_task_workers() })
+                // La reprise passe avant la première requête.
+                let code: u8 = if (try app.runner.resume()) is .Err(e) {
+                    std.sys.Stdio.eprintln("startup error: the database cannot be read (${e.cause})")
+                    1
+                } else {
+                    serve(app)
+                }
+                app.close()
+                code
             }
-            app.close()
-            code
         }
     }
 }

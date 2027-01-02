@@ -1,0 +1,31 @@
+/// Des moteurs qui ne répondent pas, pour les tests des routes qui ne transcrivent rien.
+namespace dictee
+
+layer DeadFiles: FileTranscriber {
+    fn marks_speakers() -> bool { true }
+
+    fn stream_chunk_s() -> f64 { 15.0 }
+
+    fn transcribe_chunk(wav: [u8], language: str) -> Final fails { EngineError } {
+        fail EngineError.Unavailable
+    }
+
+    fn transcribe_speakers(path: str, language: str) -> Final fails { EngineError } {
+        fail EngineError.Unavailable
+    }
+
+    fn speakers_progress(elapsed: f64, duration: f64) -> f64 { 0.0 }
+
+    fn ready() -> bool { false }
+}
+
+layer DeadLive: LiveTranscriber {
+    fn server_vad() -> bool { false }
+
+    fn many_commits() -> bool { true }
+
+    fn session(options: LiveOptions, input: std.sync.Channel<LiveIn>, output: std.sync.Channel<LiveOut>) {
+        let _ = output.send(.Failed(.Unavailable))
+        std.sync.Channel.close(output)
+    }
+}

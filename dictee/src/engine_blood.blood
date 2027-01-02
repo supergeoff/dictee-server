@@ -42,7 +42,7 @@ const TURN_MOST: u64 = 2000
 const MEETING_READ_BYTES: u64 = 1 << 20
 const WAV_HEAD_BYTES: u64 = 4096
 
-priv fn open_file_models(dir: str) -> FileModels
+fn open_file_models(dir: str) -> FileModels
     needs { std.sys.Fs, std.tasks.Tasks, ears.card.Cards } fails { BadModel } {
     let asr = open_cohere(dir)?
     let vad = open_vad(dir)?
@@ -52,7 +52,7 @@ priv fn open_file_models(dir: str) -> FileModels
     FileModels { asr, vad, who }
 }
 
-priv fn open_live_models(dir: str) -> LiveModels needs { std.sys.Fs, std.tasks.Tasks } fails { BadModel } {
+fn open_live_models(dir: str) -> LiveModels needs { std.sys.Fs, std.tasks.Tasks } fails { BadModel } {
     let vad = unpacked(dir, "vad.onnx.gz")?
     let all: Vec<ears.session.Models> = []
     for name in LIVE_FILES {
@@ -108,7 +108,7 @@ pub shareable service Writer {
 }
 
 /// Cohere Transcribe sur le processeur.
-priv layer CohereWriter(asr: ears.cohere.Cohere): Writer needs { ears.card.Cards, std.tasks.Tasks } {
+layer CohereWriter(asr: ears.cohere.Cohere): Writer needs { ears.card.Cards, std.tasks.Tasks } {
     fn write(sound: [f32], language: str, threads: u64) -> str {
         provide { ears.par.Few(threads) } { asr.hear(sound, cohere_language(language)) }
     }
@@ -167,7 +167,7 @@ priv layer ModelsListening(models: FileModels): Listening needs { std.tasks.Task
 
 /// Le moteur de fichiers intégré. Une réunion à la fois, et deux appels à Cohere à la fois, réunions comprises ; une
 /// demande de plus attend son tour. `threads` borne les fils d'un morceau, et une réunion en prend la moitié.
-priv layer BloodFile(models: FileModels, threads: u64): FileTranscriber
+layer BloodFile(models: FileModels, threads: u64): FileTranscriber
     needs { Writer, std.sys.Fs, std.tasks.Tasks } {
     let meetings: std.sync.Channel<bool> = tokens_of(MEETINGS_AT_ONCE)
     defer release_tokens(move meetings)

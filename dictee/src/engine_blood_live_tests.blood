@@ -44,6 +44,41 @@ layer EarLive(max_sessions: u64): LiveTranscriber needs { Ear, std.tasks.Tasks }
     }
 }
 
+fn tag(event: LiveOut) -> str {
+    match event {
+        .Opened => "opened",
+        .Partial(text) => "partial:$text",
+        .Final(text) => "final:$text",
+        .Committed => "committed",
+        .Cleared => "cleared",
+        .Overloaded => "overloaded",
+        .Failed(error) => "failed:${error.class_name()}",
+    }
+}
+
+/// L'événement suivant, ou `closed` quand la session a fermé sa sortie.
+fn next(output: std.sync.Channel<LiveOut>) -> str {
+    match move try output.recv() {
+        .Ok(event) => tag(event),
+        .Err(_) => "closed",
+    }
+}
+
+/// Les événements jusqu'à `last` compris, ou jusqu'à la fermeture de la sortie.
+fn until(output: std.sync.Channel<LiveOut>, last: str) -> Vec<str> {
+    let seen: Vec<str> = []
+    loop {
+        let event = next(output)
+        let done = event == last || event == "closed"
+        seen.push(event)
+        if done { return seen }
+    }
+}
+
+fn send(input: std.sync.Channel<LiveIn>, move message: LiveIn) {
+    let _ = input.send(move message)
+}
+
 /// `tenths` dixièmes de seconde à 16 kHz, au niveau `level`.
 fn sound_at(level: u8, tenths: u64) -> LiveIn {
     let pcm: Vec<u8> = []

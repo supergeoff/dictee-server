@@ -70,7 +70,7 @@ priv layer VoiceEar(models: LiveModels, threads: u64): Ear needs { std.tasks.Tas
 
 /// Le rôle `LiveTranscriber` joué dans le processus, au plus `max_sessions` sessions à la fois, chacune sur `threads`
 /// fils au plus. La session garde le découpage au client (`server_vad` faux) et accepte plusieurs validations.
-priv layer BloodLive(models: LiveModels, max_sessions: u64, threads: u64): LiveTranscriber
+layer BloodLive(models: LiveModels, max_sessions: u64, threads: u64): LiveTranscriber
     needs { std.tasks.Tasks, std.sys.Clock } {
     let open: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
 

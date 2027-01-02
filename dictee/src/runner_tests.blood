@@ -121,7 +121,7 @@ fn rn_settings(folder: str) -> Settings fails { BadSettings } {
     let env = Map.new<str, str>()
     for name in [
         "OPENWEBUI_SERVICE_KEY", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "PUBLIC_URL",
-        "SESSION_SECRET", "CRISPASR_API_KEY",
+        "SESSION_SECRET",
     ] { env.insert(name.clone(), "x") }
     env.insert("LONG_AUDIO_SECONDS", "10")
     env.insert("DB_PATH", std.path.join(folder, "d.db"))

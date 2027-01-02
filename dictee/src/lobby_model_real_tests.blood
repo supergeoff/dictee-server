@@ -271,7 +271,7 @@ test "connexions : la vraie salle d'attente et un travailleur suivent le modèle
         provide {
             Store.File(settings.db_path), RnFake, WebCache.Memory,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            DeadLive,
         } {
             let app = App.new(settings, dir.path(), rn_tuning())
             defer app.close()
@@ -292,7 +292,7 @@ test "connexions : la vraie salle d'attente et deux travailleurs suivent le mod�
         provide {
             Store.File(settings.db_path), RnFake, WebCache.Memory,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            DeadLive,
         } {
             let app = App.new(settings, dir.path(), rn_tuning())
             defer app.close()
@@ -325,7 +325,7 @@ test "deux corps jamais finis sur deux travailleurs : une troisième requête es
         provide {
             Store.File(settings.db_path), RnFake, WebCache.Memory,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            DeadLive,
         } {
             let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 8 })?
             defer std.sys.Net.close_quiet(move listener)
@@ -384,7 +384,7 @@ test "un seul corps arrêté sur quatre travailleurs dépasse le délai sans êt
         provide {
             Store.File(settings.db_path), RnFake, WebCache.Memory,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            DeadLive,
         } {
             let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 8 })?
             defer std.sys.Net.close_quiet(move listener)
@@ -440,7 +440,7 @@ test "concurrence : des connexions muettes ou à moitié envoyées ne prennent a
         provide {
             Store.File(settings.db_path), RnFake, WebCache.Memory,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            DeadLive,
         } {
             let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 64 })?
             defer std.sys.Net.close_quiet(move listener)

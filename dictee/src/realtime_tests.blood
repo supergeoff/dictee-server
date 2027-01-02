@@ -73,7 +73,7 @@ fn test_settings(db: str) -> Settings fails { BadSettings } {
     let env = Map.new<str, str>()
     for name in [
         "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "PUBLIC_URL",
-        "SESSION_SECRET", "CRISPASR_API_KEY",
+        "SESSION_SECRET",
     ] { env.insert(name.clone(), "x") }
     env.insert("OPENWEBUI_SERVICE_KEY", "service")
     env.insert("DB_PATH", db.clone())

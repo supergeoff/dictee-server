@@ -248,7 +248,7 @@ test "qui voit quoi : les vraies clés suivent le modèle, créées, révoquées
         provide {
             Store.File(settings.db_path), RnFake, WebCache.Memory,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            DeadLive,
         } {
             let app = App.new(settings, dir.path(), rn_tuning())
             defer app.close()
@@ -267,7 +267,7 @@ test "qui voit quoi : la vraie annulation suit le modèle, par les clés de A et
         provide {
             Store.File(settings.db_path), RnFake, WebCache.Memory,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            DeadLive,
         } {
             let app = App.new(settings, dir.path(), rn_tuning())
             defer app.close()
@@ -287,7 +287,7 @@ test "qui voit quoi : la vraie annulation suit le modèle, par un email inconnu 
         provide {
             Store.File(settings.db_path), RnFake, WebCache.Memory,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            DeadLive,
         } {
             let app = App.new(settings, dir.path(), rn_tuning())
             defer app.close()
@@ -316,7 +316,7 @@ test "qui voit quoi : la tâche d'un autre répond octet pour octet comme une t�
         provide {
             Store.File(settings.db_path), RnFake, WebCache.Memory,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            DeadLive,
         } {
             let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
             defer std.sys.Net.close_quiet(move listener)
@@ -353,7 +353,7 @@ test "qui voit quoi : deux comptes qui envoient le même audio ne se rejoignent 
         provide {
             Store.File(settings.db_path), RnFake, WebCache.Memory,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            DeadLive,
         } {
             let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
             defer std.sys.Net.close_quiet(move listener)
@@ -820,8 +820,8 @@ test "session : le vrai code suit la règle, avec deux connexions à la suite" {
         let used: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
         defer vs_free(move used)
         provide {
-            Store.File(db), Crispasr("http://127.0.0.1:1", "x", "sortformer"),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            Store.File(db), DeadFiles,
+            DeadLive,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}), WebCache.Memory,
         } {
             let settings = app_settings(db, issuer)?
@@ -850,8 +850,8 @@ test "session : le vrai code suit la règle, avec un cookie modifié ou daté du
         let used: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
         defer vs_free(move used)
         provide {
-            Store.File(db), Crispasr("http://127.0.0.1:1", "x", "sortformer"),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            Store.File(db), DeadFiles,
+            DeadLive,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}), WebCache.Memory,
         } {
             let settings = app_settings(db, issuer)?
@@ -880,8 +880,8 @@ test "session : le vrai code suit la règle, avec une copie du cookie et la déc
         let used: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
         defer vs_free(move used)
         provide {
-            Store.File(db), Crispasr("http://127.0.0.1:1", "x", "sortformer"),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            Store.File(db), DeadFiles,
+            DeadLive,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}), WebCache.Memory,
         } {
             let settings = app_settings(db, issuer)?
@@ -922,8 +922,8 @@ test "un retour du fournisseur d'identité sans id_token, ou d'une demande sans 
         let used: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
         defer vs_free(move used)
         provide {
-            Store.File(db), Crispasr("http://127.0.0.1:1", "x", "sortformer"),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            Store.File(db), DeadFiles,
+            DeadLive,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}), WebCache.Memory,
         } {
             let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
@@ -958,8 +958,8 @@ test "le /login d'une session presque finie ne la prolonge pas au-delà de quato
         let used: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
         defer vs_free(move used)
         provide {
-            Store.File(db), Crispasr("http://127.0.0.1:1", "x", "sortformer"),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            Store.File(db), DeadFiles,
+            DeadLive,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}), WebCache.Memory,
         } {
             let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
@@ -995,8 +995,8 @@ test "un retour refusé ne prolonge pas la session" {
         let used: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
         defer vs_free(move used)
         provide {
-            Store.File(db), Crispasr("http://127.0.0.1:1", "x", "sortformer"),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            Store.File(db), DeadFiles,
+            DeadLive,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}), WebCache.Memory,
         } {
             let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
@@ -1035,8 +1035,8 @@ test "après la déconnexion, une copie du cookie est refusée et une autre sess
         let used: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
         defer vs_free(move used)
         provide {
-            Store.File(db), Crispasr("http://127.0.0.1:1", "x", "sortformer"),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            Store.File(db), DeadFiles,
+            DeadLive,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}), WebCache.Memory,
         } {
             let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
@@ -1081,8 +1081,8 @@ test "un state échu depuis des jours est refusé au retour du fournisseur d'ide
         let used: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
         defer vs_free(move used)
         provide {
-            Store.File(db), Crispasr("http://127.0.0.1:1", "x", "sortformer"),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            Store.File(db), DeadFiles,
+            DeadLive,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}), WebCache.Memory,
         } {
             let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?

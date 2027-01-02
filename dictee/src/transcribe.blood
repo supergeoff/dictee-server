@@ -319,8 +319,9 @@ struct DeltaFeed {
     mismatches: u64 = 0
 }
 
-/// Le delta d'un texte partiel. Le premier morceau d'une phrase perd ses espaces de tête. CrispASR n'en rend pas pour un
-/// fichier : seul un autre moteur passerait par ici, et les règles des comportements SSE-03 à SSE-05 sont prêtes pour lui.
+/// Le delta d'un texte partiel. Le premier morceau d'une phrase perd ses espaces de tête. Un moteur
+/// peut n'en rendre aucun pour un fichier : les règles des comportements SSE-03 à SSE-05 sont prêtes pour celui qui en
+/// rend.
 priv fn feed_partial(mut feed: DeltaFeed, text: str) -> Option<str> {
     if !feed.item.is_empty() { return next_delta(mut feed, text.clone()) }
     let kept = py_strip(text)

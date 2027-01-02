@@ -68,7 +68,7 @@ test "gp : LOG-09 une transcription réussie, échouée, annulée ou en flux n'�
         provide {
             Store.File(settings.db_path), RnFake, WebCache.Memory,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            DeadLive,
         } {
             let user = Accounts.upsert_user("gp", "gpmail7q@exemple.test", "Gp")?
             Accounts.save_settings(user, .Some("GPGLOSS7Q (souvent entendu : gpgloss7q bis)"), .None)?
@@ -133,7 +133,7 @@ test "LIMITE : le champ model fait paraître dans le journal jusqu'à 64 caract�
         provide {
             Store.File(settings.db_path), RnFake, WebCache.Memory,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            DeadLive,
         } {
             let listener = std.sys.Net.listen(app_loopback(), .{ backlog: 4 })?
             defer std.sys.Net.close_quiet(move listener)

@@ -159,7 +159,7 @@ test "TSK-09 et SSE-08 : un moteur saturé donne 429 à la requête qui attend c
         provide {
             Store.File(settings.db_path), RnFake, WebCache.Memory,
             OpenaiSpeech("http://127.0.0.1:1", 24000, 1, SpeechRetry {}),
-            CrispasrStream("absent", "", "", 1, 1, [], "ffmpeg"),
+            DeadLive,
         } {
             let any: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(2130706433), port: 0 }
             let listener = std.sys.Net.listen(any, .{ backlog: 4 })?
