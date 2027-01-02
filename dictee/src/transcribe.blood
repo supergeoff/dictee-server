@@ -209,7 +209,7 @@ fn handle_upload(mut c: Conn, r: Request, app: App, mut trace: Trace) -> Option<
     if params.stream { return stream_transcription(mut c, app, params, profile, scratch, mut trace)? }
 
     let task = task_for(app, caller.user_id, params, profile, form.sha256(), source)?
-    // Les temps du moteur et du LLM d'une tâche sont sur la ligne que le lanceur écrit à sa fin.
+    // Les temps du moteur d'une tâche sont sur la ligne que le lanceur écrit à sa fin.
     trace.task = task.id.clone()
     trace.audio_s = .Some(task.duration)
     if params.background {

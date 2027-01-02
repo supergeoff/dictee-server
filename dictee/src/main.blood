@@ -29,27 +29,43 @@ pub fn main() -> u8 needs {
             return 1
         },
     }
-    if (try prepare_store(settings.db_path)) is .Err(e) {
+    // Les signaux d'arrêt se bloquent avant tout autre fil, qui hérite ce masque : ouvert après ceux de `PoolTasks`, le
+    // guetteur laisserait un SIGTERM tuer le processus en pleine requête, ou se perdre si dictee est le PID 1. Un signal
+    // reçu pendant le démarrage attend : dictee s'arrête juste après l'ouverture des modèles.
+    let watched: Option<std.sys.SignalWatcher> = try std.sys.Signals.open([.Term, .Int])
+    let .Some(signals) = move watched else {
+        std.sys.Stdio.eprintln("startup error: the stop signals cannot be watched")
+        return 1
+    }
+    // Une seule sortie après l'ouverture du guetteur : tous les cas, erreurs de démarrage comprises, le ferment.
+    let code: u8 = if (try prepare_store(settings.db_path)) is .Err(e) {
         std.sys.Stdio.eprintln("startup error: the database cannot be opened (${e.cause})")
-        return 1
-    }
-    if (try std.sys.Fs.make_dir_all(settings.tasks_dir())).is_err() {
+        1
+    } else if (try std.sys.Fs.make_dir_all(settings.tasks_dir())).is_err() {
         std.sys.Stdio.eprintln("startup error: the database folder is not writable")
-        return 1
-    }
-    // Une fréquence nulle ou négative fait échouer ffmpeg à chaque synthèse.
-    let rate: u64 = if settings.tts_sample_rate > 0 { settings.tts_sample_rate.to_u64() } else { 0 }
-    provide { std.tasks.PoolTasks, ears.card.Cards.No } {
-        // Les modèles s'ouvrent avant l'écoute, puis ne changent plus.
-        let opened: Result<(FileModels, LiveModels), BadModel> = try open_models(settings.model_dir)
-        match move opened {
-            .Ok(models) => serve_models(settings, rate, move models),
-            .Err(bad) => {
-                std.sys.Stdio.eprintln("startup error: ${bad.message}")
-                1
-            },
+        1
+    } else {
+        // Une fréquence nulle ou négative fait échouer ffmpeg à chaque synthèse.
+        let rate: u64 = if settings.tts_sample_rate > 0 { settings.tts_sample_rate.to_u64() } else { 0 }
+        provide { std.tasks.PoolTasks, ears.card.Cards.No } {
+            // Les modèles s'ouvrent avant l'écoute, puis ne changent plus.
+            let opened: Result<(FileModels, LiveModels), BadModel> = try open_models(settings.model_dir)
+            match move opened {
+                .Ok(models) => serve_models(settings, rate, move models, signals),
+                .Err(bad) => {
+                    std.sys.Stdio.eprintln("startup error: ${bad.message}")
+                    1
+                },
+            }
         }
     }
+    let _ = try std.sys.Signals.close(move signals)
+    // Comme uvicorn, le programme se renvoie le signal une fois arrêté. Un PID 1, qui l'ignore, sort avec `code`.
+    if code == 130 || code == 143 {
+        let number: i32 = if code == 130 { 2 } else { 15 }
+        let _ = try std.sys.Process.kill(std.os.current_pid().to_u64(), number)
+    }
+    code
 }
 
 /// Les modèles des fichiers et du direct.
@@ -59,7 +75,9 @@ fn open_models(dir: str) -> (FileModels, LiveModels)
 }
 
 /// Sert jusqu'au signal d'arrêt, avec les modèles ouverts. Rend le code de sortie du processus.
-fn serve_models(settings: Settings, rate: u64, move models: (FileModels, LiveModels)) -> u8
+fn serve_models(
+    settings: Settings, rate: u64, move models: (FileModels, LiveModels), signals: std.sys.SignalWatcher,
+) -> u8
     needs {
         std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random,
         std.sys.TlsRoots, std.sys.Process, std.sys.Dns, std.sys.Env, std.tasks.Tasks, ears.card.Cards
@@ -88,7 +106,7 @@ fn serve_models(settings: Settings, rate: u64, move models: (FileModels, LiveMod
                     std.sys.Stdio.eprintln("startup error: the database cannot be read (${e.cause})")
                     1
                 } else {
-                    serve(app)
+                    serve(app, signals)
                 }
                 app.close()
                 code
@@ -111,16 +129,11 @@ pub fn healthy(url: str) -> bool
 
 /// Écoute jusqu'à SIGTERM ou SIGINT, puis laisse finir les requêtes en cours. Rend le code de sortie d'un processus
 /// arrêté par ce signal.
-fn serve(app: App) -> u8 needs { World, std.sys.Signals } {
+fn serve(app: App, signals: std.sys.SignalWatcher) -> u8 needs { World, std.sys.Signals } {
     let address: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(0), port: PORT }
     let opened: Option<std.os.Fd> = try std.sys.Net.listen(address, .{ backlog: 2048 })
     let .Some(listener) = move opened else {
         std.sys.Stdio.eprintln("startup error: port $PORT is not available")
-        return 1
-    }
-    let watched: Option<std.sys.SignalWatcher> = try std.sys.Signals.open([.Term, .Int])
-    let .Some(signals) = move watched else {
-        std.sys.Net.close_quiet(move listener)
         return 1
     }
     let ready = std.sync.Channel.unbounded<Guest>()
@@ -163,14 +176,10 @@ fn serve(app: App) -> u8 needs { World, std.sys.Signals } {
         std.tasks.Task.cancel(move serving)
         code
     }
-    let _ = try std.sys.Signals.close(move signals)
     std.sync.Channel.close_drain(move ready) { move guest => guest.dismiss() }
     std.sync.Channel.close_drain(move back) { move guest => guest.dismiss() }
     let _ = std.sync.Atomic.into_inner(move busy)
     let _ = std.sync.Atomic.into_inner(move owed)
-    // Comme uvicorn, le programme se renvoie le signal une fois arrêté. Un PID 1, qui l'ignore, sort avec `code`.
-    let number: i32 = if code == 130 { 2 } else { 15 }
-    let _ = try std.sys.Process.kill(std.os.current_pid().to_u64(), number)
     code
 }
 
