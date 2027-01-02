@@ -121,8 +121,8 @@ test "les fichiers embarqués sont ceux de dictee/assets" {
         assert web_asset_bytes(HTMX_JS) == asset("htmx/htmx.min.js")?
         assert std.text.from_utf8_lossy(asset("htmx/LICENSE")?).contains("Zero-Clause BSD")
     }
-    assert web_asset_text(HTMX_JS).contains("version:\"2.0.11\"")
-    assert web_asset_text(ICON_SVG).starts_with("<svg")
+    assert std.text.from_utf8_lossy(web_asset_bytes(HTMX_JS)).contains("version:\"2.0.11\"")
+    assert std.text.from_utf8_lossy(web_asset_bytes(ICON_SVG)).starts_with("<svg")
     let png = web_asset_bytes(TOUCH_ICON_PNG)
     // La largeur et la hauteur de l'en-tête IHDR : 180 pixels.
     assert png[19] == 180 && png[23] == 180 && png[18] == 0 && png[22] == 0

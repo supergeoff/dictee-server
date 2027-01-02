@@ -187,11 +187,6 @@ pub fn web_asset_bytes(encoded: str) -> Vec<u8> {
     decoded ?? []
 }
 
-/// Le texte d'un fichier embarqué.
-pub fn web_asset_text(encoded: str) -> str {
-    std.text.from_utf8_lossy(web_asset_bytes(encoded))
-}
-
 fn asset_reply(asset: Asset) -> Reply {
     let (media, body): (str, Vec<u8>) = match asset {
         .Icon => ("image/svg+xml", web_asset_bytes(ICON_SVG)),
