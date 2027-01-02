@@ -27,6 +27,12 @@ La version Python reste au tag `pre-blood`.
 
 Trois rôles audio passent chacun par un moteur, que trois variables du `.env` nomment. Une valeur absente ou vide vaut le moteur du tableau. Chaque rôle n'a aujourd'hui qu'un moteur : un autre nom arrête dictee au démarrage, avec le nom de la variable. Un ancien `.env` qui porte `STT_ENGINE=crispasr` ou `LIVE_ENGINE=crispasr-stream` empêche donc le démarrage. La couche qui sépare les routes des moteurs permet d'en brancher d'autres sans toucher aux routes.
 
+**Mise à niveau.** Un ancien `.env` porte des variables `ASR_MODEL_URL`, `ASR_MODEL_SHA256`, `DIAR_MODEL_URL`, `DIAR_MODEL_SHA256`, `VAD_MODEL_URL` et `VAD_MODEL_SHA256` qui désignent les modèles de l'ancien moteur. Si le compose du déploiement reprend ces noms pour `dictee-models`, les anciens fichiers sont téléchargés et dictee refuse de démarrer. Avant de déployer :
+
+1. retirez ou remplacez ces six variables, ou écrivez les valeurs en toutes lettres dans le compose ;
+2. retirez `STT_ENGINE` et `LIVE_ENGINE` ;
+3. déployez dictee, avec `DICTEE_API_KEY` renseignée pour s2s, avant le nouveau `s2s/conversation.yaml`.
+
 | Variable | Rôle | Valeur | Moteur |
 |---|---|---|---|
 | `STT_ENGINE` | Transcription de fichier et locuteurs | `blood` | Dans le processus de dictee : Cohere Transcribe 2 Nano écrit le texte, Nemotron 3 Diarization sépare les locuteurs et silero repère la voix |
